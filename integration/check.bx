@@ -65,7 +65,9 @@ fn call(port: Int, path: String, extra: String) -> String {
 }
 
 fn main() -> ! {
-  if not observe.trace_from_env() {
+  // Spans, metrics and log records, all to the collector the environment
+  // names (the metrics only when flushed: the interval is an hour).
+  if not observe.from_env() {
     panic("set OTEL_EXPORTER_OTLP_ENDPOINT")
   }
   observe.describe("orders_total", "Orders taken, by city.")
@@ -76,6 +78,12 @@ fn main() -> ! {
   observe.record("basket_dollars", 42.5)
   observe.set("kitchen_open", 1.0)
   observe.describe("kitchen_open", "1 when the kitchen takes orders.")
+  observe.describe("upload_bytes", "Upload sizes, in bytes.")
+  observe.describe("lookup_seconds", "Time to look an order up, in seconds.")
+  observe.native("upload_bytes", 2.0)
+  observe.record("upload_bytes", 3.0)
+  observe.objectives("lookup_seconds", [0.5], [0.05])
+  observe.summarize("lookup_seconds", 0.25)
 
   spawn http.serve(54361, observe.wrap(shop))
   observe.serve_metrics(54362)
@@ -84,8 +92,11 @@ fn main() -> ! {
   assert(first.starts_with("HTTP/1.1 200"))
   let second = call(54361, "/broken", "")
   assert(second.starts_with("HTTP/1.1 503"))
+  let s = observe.span("nightly close")
+  observe.log_with("warn", "card retried", [observe.text("city", "montreal"), observe.int("tries", 2)])
+  s.end()
   if not observe.flush() {
-    panic("the collector didn't take the spans")
+    panic("the collector didn't take the spans, metrics or log records")
   }
 
   let page = call(54362, "/metrics", "")

@@ -599,7 +599,7 @@ fn test_percent_encoding_round_trips() {
 fn test_the_resource_says_where_the_program_runs() {
   var o = observe.options("shop")
   o.resource = ["host.name", "set-by-me", "region", "qc"]
-  let t = observe.Target(false, "localhost", 4318, "/v1/traces", o)
+  let t = observe.Target(false, "localhost", 4318, "/v1/traces", o, "traces")
   let j = observe.otlp_json(t, [])
   assert(j.contains('{"key":"service.name","value":{"stringValue":"shop"}}'))
   assert(j.contains('{"key":"process.runtime.name","value":{"stringValue":"binx"}}'))
@@ -612,7 +612,7 @@ fn test_the_resource_says_where_the_program_runs() {
   assert(j.contains('{"key":"region","value":{"stringValue":"qc"}}'))
   o.detect = false
   o.service = ""
-  let plain_json = observe.otlp_json(observe.Target(false, "localhost", 4318, "/v1/traces", o), [])
+  let plain_json = observe.otlp_json(observe.Target(false, "localhost", 4318, "/v1/traces", o, "traces"), [])
   assert(plain_json.contains('"stringValue":"unknown_service"}'))
   assert(not plain_json.contains("process.pid"))
 }

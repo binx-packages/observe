@@ -1,0 +1,776 @@
+// Logs and metrics over OTLP: the records and points a pretend collector
+// receives (JSON, so a test can read them; protobuf read back field by
+// field), how the environment sets them up, temporality, and the parts
+// every signal shares (paths, gRPC methods, names, partial success).
+// Each test runs as a program of its own, with its own port.
+
+import env
+import net
+import observe
+
+// ---------------------------------------------------------------- the pretend collector
+
+// Listens on `port`, sends each whole request to `got`, and answers 200
+// with `body`.
+fn collector(port: Int, body: String, got: Channel[String], ready: Channel[Bool]) {
+  let l = net.listen(port) ?? panic("port {port} is taken")
+  ready.send(true)
+  while true {
+    let c = l.accept() ?? panic("accept failed")
+    var data = ""
+    while not complete(data) {
+      match c.read_within(5000) {
+        some(part) -> data = data + part
+        none -> break
+      }
+    }
+    if complete(data) {
+      got.send(data)
+      let _ = c.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body.len()}\r\nConnection: close\r\n\r\n{body}")
+    }
+    c.close()
+  }
+}
+
+fn complete(data: String) -> Bool {
+  match data.find("\r\n\r\n") {
+    some(end) -> {
+      let head = data.slice(0, end)
+      let at = head.find("Content-Length: ") ?? -1
+      if at < 0 {
+        return true
+      }
+      let rest = head.slice(at + 16, head.len())
+      data.len() - end - 4 >= (rest.slice(0, rest.find("\r\n") ?? rest.len()).to_int() ?? 0)
+    }
+    none -> false
+  }
+}
+
+fn started(ready: Channel[Bool]) {
+  let _ = ready.receive_within(5000) ?? panic("the collector didn't start")
+}
+
+fn json(service: String) -> observe.Options {
+  var o = observe.options(service)
+  o.protocol = "http/json"
+  o
+}
+
+// Simulated network failures (`binx test --faults`): a request can then
+// be lost, and a test checks only what must hold even so.
+fn faults() -> Bool {
+  (env.get("BINX_FAULTS") ?? "") != ""
+}
+
+fn patience(ms: Int) -> Int {
+  if faults() { 60000 } else { ms }
+}
+
+// The next request's body (the head cut off), or "" when none came.
+fn next_body(got: Channel[String], ms: Int) -> String {
+  let r = got.receive_within(patience(ms)) ?? ""
+  match r.find("\r\n\r\n") {
+    some(at) -> r.slice(at + 4, r.len())
+    none -> ""
+  }
+}
+
+fn count_of(text: String, part: String) -> Int {
+  text.split(part).len() - 1
+}
+
+fn metric(line: String) -> Bool {
+  for l in observe.metrics_text().split("\n") {
+    if l == line {
+      return true
+    }
+  }
+  false
+}
+
+// ---------------------------------------------------------------- logs
+
+fn test_log_records_reach_the_collector_with_their_span() {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54400, "\{}", got, ready)
+  started(ready)
+  assert(observe.logs_with("http://127.0.0.1:54400", json("orders")))
+  observe.info("outside any span")
+  let s = observe.span("checkout")
+  observe.log_with("warn", "card retried", [observe.text("city", "montreal"), observe.int("tries", 2)])
+  s.end()
+  if not observe.flush_logs() {
+    assert(faults())
+    return
+  }
+  let request = got.receive_within(patience(5000)) ?? panic("nothing arrived")
+  assert(request.starts_with("POST /v1/logs HTTP/1.1\r\n"))
+  assert(request.contains('"service.name","value":{"stringValue":"orders"}'))
+  assert(request.contains('"scopeLogs":[{"scope":{"name":"observe","version":"0.1.0"},"logRecords":['))
+  assert(request.contains('"severityNumber":9,"severityText":"INFO","body":{"stringValue":"outside any span"},"attributes":[]}'))
+  assert(request.contains('"severityNumber":13,"severityText":"WARN","body":{"stringValue":"card retried"}'))
+  assert(request.contains('{"key":"city","value":{"stringValue":"montreal"}},{"key":"tries","value":{"intValue":"2"}}'))
+  assert(request.contains('"flags":1,"traceId":"' + s.trace_id + '","spanId":"' + s.span_id + '"'))
+  assert_eq(count_of(request, '"traceId"'), 1)
+  assert(metric("observe_log_records_exported_total 2"))
+  assert(metric("# HELP observe_log_records_exported_total Log records the collector received."))
+}
+
+fn test_records_for_a_collector_that_isnt_there_are_counted() {
+  var o = json("orders")
+  o.retry_first_ms = 20
+  o.retry_max_ms = 50
+  o.export_timeout_ms = 300
+  // Nothing listens on this port.
+  assert(observe.logs_with("http://127.0.0.1:54414", o))
+  observe.warn("lost")
+  assert(not observe.flush_logs())
+  assert(metric("# HELP observe_log_records_dropped_total Log records not sent, by why."))
+  assert(observe.metrics_text().contains("\nobserve_log_records_dropped_total\{reason="))
+}
+
+fn test_the_level_skips_less_severe_records() {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54401, "\{}", got, ready)
+  started(ready)
+  assert(observe.logs_with("http://127.0.0.1:54401", json("orders")))
+  observe.debug("skipped: below info")
+  observe.log("trace", "skipped too")
+  observe.log_level("WARN")
+  observe.info("skipped now")
+  observe.warn("kept")
+  observe.log("fatal", "kept too")
+  // A level by another name is always written.
+  observe.log("notice", "kept, as NOTICE")
+  if not observe.flush_logs() {
+    assert(faults())
+    return
+  }
+  let body = next_body(got, 5000)
+  assert_eq(count_of(body, '"severityText"'), 3)
+  assert(body.contains('"severityNumber":21,"severityText":"FATAL"'))
+  assert(body.contains('"timeUnixNano":"'))
+  assert(body.contains('"severityText":"NOTICE","body":{"stringValue":"kept, as NOTICE"}'))
+  assert(not body.contains("skipped"))
+  // Severity 0 has no severityNumber.
+  assert(not body.contains('"severityNumber":0'))
+}
+
+fn test_a_failure_is_logged_as_an_exception() {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54402, "\{}", got, ready)
+  started(ready)
+  assert(observe.logs_with("http://127.0.0.1:54402", json("orders")))
+  match busy() {
+    ok(_) -> panic("it fails")
+    err(e) -> observe.log_failure(e)
+  }
+  if not observe.flush_logs() {
+    assert(faults())
+    return
+  }
+  let body = next_body(got, 5000)
+  assert(body.contains('"severityNumber":17,"severityText":"ERROR","body":{"stringValue":"the bank took too long"}'))
+  assert(body.contains('{"key":"exception.type","value":{"stringValue":"Unavailable"}},{"key":"exception.message","value":{"stringValue":"the bank took too long"}}'))
+}
+
+fn busy() -> Int! {
+  Unavailable("the bank took too long")
+}
+
+fn test_without_an_exporter_records_are_printed() {
+  // Printed to the test's output: nothing to send them to.
+  observe.info("order shipped")
+  let r = observe.LogRecord(1797689225123000000, 9, "INFO", "order shipped", [observe.text("city", "montreal"), observe.text("note", "two words"), observe.text("q", 'say "hi"'), observe.text("empty", ""), observe.text("a=b", "c")], "", "", true)
+  assert_eq(observe.log_line(r), 'time=2026-12-19T14:07:05.123Z level=INFO msg="order shipped" city=montreal note="two words" q="say \\"hi\\"" empty="" "a=b"=c')
+  var traced = r
+  traced.attrs = []
+  traced.body = "ok"
+  traced.trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+  traced.span_id = "00f067aa0ba902b7"
+  assert_eq(observe.log_line(traced), "time=2026-12-19T14:07:05.123Z level=INFO msg=ok trace_id=4bf92f3577b34da6a3ce929d0e0e4736 span_id=00f067aa0ba902b7")
+  // A control character is quoted, as JSON writes it.
+  assert_eq(observe.logfmt("a\tb"), '"a\\tb"')
+}
+
+fn test_severities_have_opentelemetrys_numbers_and_names() {
+  let levels = ["trace", "debug", "info", "warn", "warning", "error", "fatal", "notice"]
+  let numbers = [1, 5, 9, 13, 13, 17, 21, 0]
+  let names = ["TRACE", "DEBUG", "INFO", "WARN", "WARN", "ERROR", "FATAL", "NOTICE"]
+  var i = 0
+  while i < levels.len() {
+    let n = observe.severity_of(levels[i])
+    assert_eq(n, numbers[i])
+    assert_eq(observe.severity_text(n, levels[i]), names[i])
+    i += 1
+  }
+  assert_eq(observe.severity_of("Error"), 17)
+}
+
+fn test_log_records_as_protobuf_read_back() {
+  var o = observe.options("orders")
+  o.attr_count = 1
+  o.attr_length = 4
+  let t = observe.Target(false, "localhost", 4318, "/v1/logs", o, "logs")
+  let traced = observe.LogRecord(7, 13, "WARN", "card retried", [observe.text("city", "montreal"), observe.int("tries", 2)], "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", false)
+  let plain = observe.LogRecord(8, 0, "", "x", [], "", "", true)
+  let batch = observe.logs_proto(t, [traced, plain])
+  let resource_logs = field(batch, 1)
+  let resource = field(resource_logs, 1)
+  assert((field(field(field(resource, 1), 2), 1).to_string() ?? "").len() > 0)
+  let scope_logs = field(resource_logs, 2)
+  assert_eq(field(field(scope_logs, 1), 1).to_string() ?? "", "observe")
+  let records = all_fields(scope_logs, 2)
+  assert_eq(records.len(), 2)
+  let r = records[0]
+  assert_eq(observe.pb_read_varint(field(r, 2), 0).value, 13)
+  assert_eq(field(r, 3).to_string() ?? "", "WARN")
+  // The body and the one attribute kept are cut to 4 bytes; one dropped.
+  assert_eq(field(field(r, 5), 1).to_string() ?? "", "card")
+  assert_eq(all_fields(r, 6).len(), 1)
+  assert_eq(field(field(field(r, 6), 2), 1).to_string() ?? "", "mont")
+  assert_eq(observe.pb_read_varint(field(r, 7), 0).value, 1)
+  assert_eq(field(r, 8).hex(), "00000000")
+  assert_eq(field(r, 9).hex(), "4bf92f3577b34da6a3ce929d0e0e4736")
+  assert_eq(field(r, 10).hex(), "00f067aa0ba902b7")
+  assert_eq(field(r, 1).hex(), "0700000000000000")
+  assert_eq(field(r, 11).hex(), "0700000000000000")
+  // No span, no severity: those fields are left out.
+  let p = records[1]
+  assert(absent(p, 2) and absent(p, 3) and absent(p, 8) and absent(p, 9) and absent(p, 10))
+  // The same in JSON: cut, limited, the sampled flag 0.
+  let j = observe.logs_json(t, [traced])
+  assert(j.contains('"body":{"stringValue":"card"},"attributes":[{"key":"city","value":{"stringValue":"mont"}}],"droppedAttributesCount":1,"flags":0,"traceId"'))
+}
+
+fn test_logs_and_metrics_come_from_the_environment() -> ! {
+  assert(not observe.logs_from_env())
+  assert(not observe.metrics_from_env())
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54403/")?
+  env.set("OTEL_LOGS_EXPORTER", "none")?
+  assert(not observe.logs_from_env())
+  env.set("OTEL_LOGS_EXPORTER", "otlp")?
+  assert_eq(observe.signal_endpoint("metrics") ?? "", "http://127.0.0.1:54403/v1/metrics")
+  env.set("OTEL_METRICS_EXPORTER", " NONE ")?
+  assert(not observe.metrics_from_env())
+  env.set("OTEL_SDK_DISABLED", "TRUE")?
+  assert(not observe.logs_from_env())
+  env.set("OTEL_SDK_DISABLED", "false")?
+  assert_eq(observe.signal_endpoint("logs") ?? "", "http://127.0.0.1:54403/v1/logs")
+  env.set("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://127.0.0.1:54404/custom")?
+  assert_eq(observe.signal_endpoint("logs") ?? "", "http://127.0.0.1:54404/custom")
+
+  // The batch settings: OTEL_BLRP_*; the limits: the log record ones, or
+  // the general ones.
+  env.set("OTEL_BLRP_SCHEDULE_DELAY", "250")?
+  env.set("OTEL_BLRP_EXPORT_TIMEOUT", "4000")?
+  env.set("OTEL_BLRP_MAX_QUEUE_SIZE", "100")?
+  env.set("OTEL_BLRP_MAX_EXPORT_BATCH_SIZE", "10")?
+  env.set("OTEL_ATTRIBUTE_COUNT_LIMIT", "5")?
+  env.set("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", "9")?
+  var o = observe.logs_options_from_env()
+  assert_eq(o.delay_ms, 250)
+  assert_eq(o.export_timeout_ms, 4000)
+  assert_eq(o.max_queue, 100)
+  assert_eq(o.max_batch, 10)
+  assert_eq(o.attr_count, 5)
+  assert_eq(o.attr_length, 9)
+  env.set("OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT", "3")?
+  env.set("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", "7")?
+  o = observe.logs_options_from_env()
+  assert_eq(o.attr_count, 3)
+  assert_eq(o.attr_length, 7)
+
+  // Each signal's own headers, certificate, timeout, protocol and
+  // compression win over the general ones; unknown values keep defaults.
+  env.set("OTEL_EXPORTER_OTLP_HEADERS", "team=general")?
+  env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
+  env.set("OTEL_EXPORTER_OTLP_COMPRESSION", "gzip")?
+  env.set("OTEL_EXPORTER_OTLP_TIMEOUT", "3000")?
+  env.set("OTEL_EXPORTER_OTLP_CERTIFICATE", "/etc/general.pem")?
+  o = observe.signal_options_from_env("METRICS")
+  assert_eq(o.headers.join(","), "team,general")
+  assert_eq(o.protocol, "http/json")
+  assert_eq(o.compression, "gzip")
+  assert_eq(o.timeout_ms, 3000)
+  assert_eq(o.ca_file, "/etc/general.pem")
+  env.set("OTEL_EXPORTER_OTLP_METRICS_HEADERS", "team=metrics")?
+  env.set("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "GRPC")?
+  env.set("OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", "zstd")?
+  env.set("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", "2000")?
+  env.set("OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE", "/etc/metrics.pem")?
+  o = observe.signal_options_from_env("METRICS")
+  assert_eq(o.headers.join(","), "team,metrics")
+  assert_eq(o.protocol, "grpc")
+  assert_eq(o.compression, "none")
+  assert_eq(o.timeout_ms, 2000)
+  assert_eq(o.ca_file, "/etc/metrics.pem")
+  env.set("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "carrier pigeon")?
+  assert_eq(observe.signal_options_from_env("METRICS").protocol, "http/protobuf")
+
+  // Both start, then a bad temporality is refused.
+  env.set("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "http/json")?
+  env.set("OTEL_METRICS_EXPORTER", "otlp")?
+  env.set("OTEL_METRIC_EXPORT_INTERVAL", "3600000")?
+  env.set("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "sideways")?
+  assert(not observe.metrics_from_env())
+  env.set("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "Delta")?
+  assert(observe.metrics_from_env())
+  assert(observe.logs_from_env())
+  assert(observe.running("observe.metric_exporter"))
+  assert(observe.running("observe.log_exporter"))
+}
+
+fn test_from_env_starts_whatever_the_environment_asks_for() -> ! {
+  assert(not observe.from_env())
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54405")?
+  env.set("OTEL_TRACES_EXPORTER", "none")?
+  env.set("OTEL_METRICS_EXPORTER", "none")?
+  assert(observe.from_env())
+  assert(observe.running("observe.log_exporter"))
+  assert(not observe.running("observe.metric_exporter"))
+}
+
+fn test_a_bad_address_starts_nothing() {
+  assert(not observe.logs_to("carrier pigeon", "orders"))
+  assert(not observe.metrics_to("carrier pigeon", "orders"))
+  assert(not observe.metrics_with("http://127.0.0.1:54406", observe.options("orders"), 1000, "sideways"))
+  assert(not observe.running("observe.log_exporter"))
+  assert(not observe.running("observe.metric_exporter"))
+  // Nothing to flush or shut down is fine.
+  assert(observe.flush_logs())
+  assert(observe.flush_metrics())
+  assert(observe.shutdown())
+}
+
+// ---------------------------------------------------------------- metrics
+
+fn test_metrics_reach_the_collector_as_otlp() {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54407, "\{}", got, ready)
+  started(ready)
+  observe.count_with("orders_total", ["city", "montreal"], 3)
+  observe.set("queue_depth", 7.5)
+  observe.buckets("payment_seconds", [0.1, 1.0])
+  observe.record("payment_seconds", 0.05)
+  observe.record("payment_seconds", 2.0)
+  observe.objectives("lookup_seconds", [0.5], [0.05])
+  observe.summarize("lookup_seconds", 0.25)
+  observe.native("upload_bytes", 2.0)
+  observe.record("upload_bytes", 3.0)
+  observe.record("upload_bytes", 0.0)
+  observe.watch_counter("cache_hits_total", "Hits.", fn() => 42.0)
+  observe.watch_gauge("cache_entries", "Entries.", fn() => 9.0)
+  assert(observe.metrics_with("http://127.0.0.1:54407", json("orders"), 3600000, "cumulative"))
+  // A second start keeps the first exporter.
+  assert(observe.metrics_to("http://127.0.0.1:54407", "orders"))
+  if not observe.flush_metrics() {
+    assert(faults())
+    return
+  }
+  let request = got.receive_within(patience(5000)) ?? panic("nothing arrived")
+  assert(request.starts_with("POST /v1/metrics HTTP/1.1\r\n"))
+  assert(request.contains('"scopeMetrics":[{"scope":{"name":"observe","version":"0.1.0"},"metrics":['))
+  // A counter: its name without _total, a cumulative monotonic sum.
+  assert(request.contains('{"name":"orders","description":"","unit":"","sum":{"dataPoints":[{"attributes":[{"key":"city","value":{"stringValue":"montreal"}}],"startTimeUnixNano":"'))
+  assert(request.contains('"asDouble":3.0}],"aggregationTemporality":2,"isMonotonic":true}}'))
+  assert(request.contains('{"name":"queue_depth","description":"","unit":"","gauge":{"dataPoints":[{"attributes":[],"startTimeUnixNano":"'))
+  assert(request.contains('"asDouble":7.5}]}}'))
+  // A classic histogram: counts per bucket, +Inf last; its unit from _seconds.
+  assert(request.contains('{"name":"payment_seconds","description":"","unit":"s","histogram":{"dataPoints":'))
+  assert(request.contains('"count":"2","sum":2.05,"bucketCounts":["1","0","1"],"explicitBounds":[0.1,1.0]}],"aggregationTemporality":2}}'))
+  assert(request.contains('{"name":"lookup_seconds","description":"","unit":"s","summary":{"dataPoints":'))
+  assert(request.contains('"count":"1","sum":0.25,"quantileValues":[{"quantile":0.5,"value":0.25}]}]}}'))
+  // A native histogram: an exponential one (index = Prometheus key - 1).
+  assert(request.contains('{"name":"upload_bytes","description":"","unit":"By","exponentialHistogram":{"dataPoints":'))
+  assert(request.contains('"count":"2","sum":3.0,"scale":0,"zeroCount":"1","positive":{"offset":1,"bucketCounts":["1"]},"negative":{"offset":0,"bucketCounts":[]},"zeroThreshold":'))
+  assert(request.contains('{"name":"cache_hits","description":"Hits.","unit":"","sum":{"dataPoints":[{"attributes":[],"startTimeUnixNano":"'))
+  assert(request.contains('"asDouble":42.0}],"aggregationTemporality":2,"isMonotonic":true}}'))
+  assert(request.contains('{"name":"cache_entries","description":"Entries.","unit":"","gauge":'))
+  // The program's own metrics too.
+  assert(request.contains('{"name":"binx_processes","description":"Processes alive now, main included.","unit":"","gauge":'))
+  assert(request.contains('{"name":"binx_processes_started","description":"Processes started since the program began.","unit":"","sum":'))
+  assert(metric("# HELP observe_metric_points_exported_total Metric points the collector received."))
+}
+
+fn test_metrics_are_sent_every_interval_without_flush() {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54408, "\{}", got, ready)
+  started(ready)
+  observe.count("ticks_total")
+  assert(observe.metrics_with("http://127.0.0.1:54408", json("orders"), 200, "cumulative"))
+  let first = next_body(got, 5000)
+  if first == "" {
+    assert(faults())
+    return
+  }
+  assert(first.contains('"name":"ticks"'))
+  let second = next_body(got, 5000)
+  assert(faults() or second.contains('"name":"ticks"'))
+  // Shut down, it sends once more, then stops.
+  assert(observe.shutdown() or faults())
+  assert(not observe.running("observe.metric_exporter"))
+}
+
+fn test_delta_sends_the_change_since_the_last_send() {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54409, "\{}", got, ready)
+  started(ready)
+  observe.count_with("orders_total", ["city", "montreal"], 3)
+  observe.buckets("payment_seconds", [1.0])
+  observe.record("payment_seconds", 0.5)
+  observe.native("upload_bytes", 2.0)
+  observe.record("upload_bytes", 3.0)
+  var hits = 10.0
+  observe.watch_counter("hits_total", "Hits.", fn() => 10.0)
+  observe.set("queue_depth", 4.0)
+  assert(observe.metrics_with("http://127.0.0.1:54409", json("orders"), 3600000, "delta"))
+  if not observe.flush_metrics() {
+    assert(faults())
+    return
+  }
+  let first = next_body(got, 5000)
+  assert(first.contains('"asDouble":3.0}],"aggregationTemporality":1,"isMonotonic":true}}'))
+  // With simulated failures, a request whose answer was lost comes again:
+  // the next body may be that one.
+  if faults() {
+    return
+  }
+  observe.count_with("orders_total", ["city", "montreal"], 2)
+  observe.record("payment_seconds", 2.0)
+  observe.record("upload_bytes", 3.0)
+  observe.record("upload_bytes", 5.0)
+  if not observe.flush_metrics() {
+    assert(faults())
+    return
+  }
+  let second = next_body(got, 5000)
+  // The counter: 2 more; the histogram: the one new value.
+  assert(second.contains('"asDouble":2.0}],"aggregationTemporality":1,"isMonotonic":true}}'))
+  assert(second.contains('"count":"1","sum":2.0,"bucketCounts":["0","1"],"explicitBounds":[1.0]}],"aggregationTemporality":1}}'))
+  assert(second.contains('"count":"2","sum":8.0,"scale":0,"zeroCount":"0","positive":{"offset":1,"bucketCounts":["1","1"]}'))
+  // A watched counter that didn't move: 0. A gauge stays as it is.
+  assert(second.contains('{"name":"hits","description":"Hits.","unit":"","sum":{"dataPoints":[{"attributes":[],"startTimeUnixNano":"'))
+  assert(second.contains('"asDouble":0.0}],"aggregationTemporality":1,"isMonotonic":true}}'))
+  assert(second.contains('"asDouble":4.0}]}}'))
+  assert_eq(hits, 10.0)
+}
+
+fn test_lowmemory_keeps_counters_read_when_sent_cumulative() {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54410, "\{}", got, ready)
+  started(ready)
+  observe.count("orders_total")
+  observe.watch_counter("hits_total", "Hits.", fn() => 10.0)
+  assert(observe.metrics_with("http://127.0.0.1:54410", json("orders"), 3600000, "LowMemory"))
+  if not observe.flush_metrics() {
+    assert(faults())
+    return
+  }
+  let body = next_body(got, 5000)
+  assert(body.contains('{"name":"orders","description":"","unit":"","sum":'))
+  assert(body.contains('"asDouble":1.0}],"aggregationTemporality":1,"isMonotonic":true}}'))
+  assert(body.contains('"asDouble":10.0}],"aggregationTemporality":2,"isMonotonic":true}}'))
+}
+
+fn test_a_counter_that_started_again_sends_its_new_value() {
+  // A counter read when sent that went down (its source started again):
+  // the delta is its value now, not a negative change.
+  let r = observe.Registry({}, [], {}, {}, 0)
+  var sent = r
+  sent.sent = {"hits_total\n": observe.value_series(10.0)}
+  sent.sent_ms = 500
+  let m = observe.plain_otlp(sent, observe.Plain("hits_total", "", "counter", [], 4.0), "delta", 0, 1000)
+  assert_eq(m.points[0].value, 4.0)
+  assert_eq(m.points[0].start_ns, 500000000)
+  assert_eq(m.temporality, 1)
+  let up = observe.plain_otlp(sent, observe.Plain("hits_total", "", "counter", [], 12.0), "delta", 0, 1000)
+  assert_eq(up.points[0].value, 2.0)
+  // Not sent before: all of it, from the start.
+  let fresh = observe.plain_otlp(r, observe.Plain("hits_total", "", "counter", [], 4.0), "delta", 100, 1000)
+  assert_eq(fresh.points[0].value, 4.0)
+  assert_eq(fresh.points[0].start_ns, 100000000)
+}
+
+fn test_a_partial_success_counts_rejected_points_and_records() {
+  assert_eq(observe.rejected_of('{"partialSuccess":{"rejectedDataPoints":"4"}}'), 4)
+  assert_eq(observe.rejected_of('{"partialSuccess":{"rejectedLogRecords":"2"}}'), 2)
+  assert_eq(observe.rejected_of('{"partialSuccess":{"rejectedDataPoints":5}}'), 5)
+  assert_eq(observe.rejected_of('{"partialSuccess":{"rejectedLogRecords":6}}'), 6)
+  assert_eq(observe.rejected_of('{"partialSuccess":{}}'), 0)
+  // Numbers for something else: none refused.
+  assert_eq(observe.rejected_of('{"partialSuccess":{"errorMessage":"fine"},"other":1}'), 0)
+}
+
+fn test_rejected_metric_points_are_counted() {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54411, '{"partialSuccess":{"rejectedDataPoints":"1"}}', got, ready)
+  started(ready)
+  observe.count("orders_total")
+  assert(observe.metrics_with("http://127.0.0.1:54411", json("orders"), 3600000, "cumulative"))
+  // Some were refused: the flush says so.
+  assert(not observe.flush_metrics())
+  if faults() {
+    return
+  }
+  assert(metric('observe_metric_points_dropped_total{reason="rejected by the collector"} 1'))
+  assert(metric("# HELP observe_metric_points_dropped_total Metric points not sent, by why."))
+}
+
+fn test_metrics_as_protobuf_read_back() {
+  var r = observe.Registry({}, [], {}, {}, 0)
+  var f = observe.new_family("counter")
+  var s = observe.new_series(f)
+  s.value = 3.0
+  s.labels = ["city", "montreal"]
+  s.created_ms = 1000
+  s.ex = observe.Exemplar("4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", 1.0, 1500)
+  f.series["a"] = s
+  r.families["orders_total"] = f
+  r.order = ["orders_total"]
+  var h = observe.new_family("histogram")
+  h.bounds = [1.0]
+  var hs = observe.new_series(h)
+  hs.counts = [1]
+  hs.count = 3
+  hs.sum = 4.5
+  hs.bucket_ex = [observe.no_exemplar(), observe.Exemplar("4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", 2.0, 1600)]
+  h.series["b"] = hs
+  r.families["pay_seconds"] = h
+  r.order.push("pay_seconds")
+  let metrics = observe.otlp_metrics(r, "cumulative", 2000)
+  let o = observe.options("orders")
+  let batch = observe.metrics_proto_otlp(o, metrics)
+  let scope_metrics = field(field(batch, 1), 2)
+  assert_eq(field(field(scope_metrics, 1), 1).to_string() ?? "", "observe")
+  let all = all_fields(scope_metrics, 2)
+  assert_eq(all.len(), metrics.len())
+  var orders = observe.pb_empty()
+  var pay = observe.pb_empty()
+  for m in all {
+    let name = field(m, 1).to_string() ?? ""
+    if name == "orders" {
+      orders = m
+    }
+    if name == "pay_seconds" {
+      pay = m
+    }
+  }
+  // The sum: a point, cumulative (2), monotonic.
+  let sum = field(orders, 7)
+  assert_eq(observe.pb_read_varint(field(sum, 2), 0).value, 2)
+  assert_eq(observe.pb_read_varint(field(sum, 3), 0).value, 1)
+  let p = field(sum, 1)
+  assert_eq(field(field(field(p, 7), 2), 1).to_string() ?? "", "montreal")
+  assert_eq(field(p, 2).hex(), "00ca9a3b00000000")
+  assert_eq(field(p, 4).hex(), observe.pb_le(observe.float_bits(3.0), 8).hex())
+  let ex = field(p, 5)
+  assert_eq(field(ex, 5).hex(), "4bf92f3577b34da6a3ce929d0e0e4736")
+  assert_eq(field(ex, 4).hex(), "00f067aa0ba902b7")
+  // The histogram: its unit, counts and bounds packed, its exemplar.
+  assert_eq(field(pay, 3).to_string() ?? "", "s")
+  let hp = field(field(pay, 9), 1)
+  assert_eq(field(hp, 4).hex(), "0300000000000000")
+  assert_eq(field(hp, 6).hex(), "01000000000000000200000000000000")
+  assert_eq(field(hp, 7).hex(), observe.pb_le(observe.float_bits(1.0), 8).hex())
+  assert_eq(all_fields(hp, 8).len(), 1)
+  // The program's own: a gauge and a sum.
+  var gauges = 0
+  for m in all {
+    match observe.pb_field(m, 5) {
+      some(_) -> gauges += 1
+      none -> {}
+    }
+  }
+  assert(gauges > 0)
+}
+
+fn test_exponential_and_summary_points_as_protobuf() {
+  var p = observe.point(["city", "montreal"], 1, 2, 0.0)
+  p.count = 3
+  p.sum = 7.0
+  p.scale = -1
+  p.zero_count = 1
+  p.zero_threshold = 0.001
+  p.positive_offset = -2
+  p.positive = [1, 0, 1]
+  p.exemplars = [observe.Exemplar("4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", 2.0, 1)]
+  let e = observe.point_proto("exponential_histogram", p)
+  assert_eq(field(field(field(e, 1), 2), 1).to_string() ?? "", "montreal")
+  assert_eq(observe.pb_read_varint(field(e, 6), 0).value, 1)
+  assert_eq(field(e, 7).hex(), "0100000000000000")
+  let positive = field(e, 8)
+  assert_eq(observe.pb_read_varint(field(positive, 1), 0).value, 3)
+  assert_eq(field(positive, 2).hex(), "010001")
+  assert_eq(all_fields(e, 11).len(), 1)
+  assert_eq(field(e, 14).hex(), observe.pb_le(observe.float_bits(0.001), 8).hex())
+  var q = observe.point([], 1, 2, 0.0)
+  q.count = 2
+  q.sum = 1.5
+  q.quantiles = [0.5, 0.9]
+  q.values = [0.7, 0.8]
+  let sp = observe.point_proto("summary", q)
+  let qs = all_fields(sp, 6)
+  assert_eq(qs.len(), 2)
+  assert_eq(field(qs[1], 2).hex(), observe.pb_le(observe.float_bits(0.8), 8).hex())
+  // The whole metric: an exponential histogram (10) and a summary (11),
+  // each with a temporality only where OTLP has one.
+  let ms = [
+    observe.OtlpMetric("upload_bytes", "", "By", "exponential_histogram", false, 1, [p]),
+    observe.OtlpMetric("lookup_seconds", "", "s", "summary", false, 0, [q])
+  ]
+  let batch = observe.metrics_proto_otlp(observe.options("orders"), ms)
+  let all = all_fields(field(field(batch, 1), 2), 2)
+  assert_eq(observe.pb_read_varint(field(field(all[0], 10), 2), 0).value, 1)
+  assert(absent(field(all[1], 11), 2))
+  // And in JSON.
+  let j = observe.metrics_json(observe.options("orders"), ms)
+  assert(j.contains('"exponentialHistogram":{"dataPoints":[{"attributes":[{"key":"city","value":{"stringValue":"montreal"}}],"startTimeUnixNano":"1000000","timeUnixNano":"2000000","count":"3","sum":7.0,"scale":-1,"zeroCount":"1","positive":{"offset":-2,"bucketCounts":["1","0","1"]},"negative":{"offset":0,"bucketCounts":[]},"zeroThreshold":0.001,"exemplars":[{"timeUnixNano":"1000000","asDouble":2.0,"spanId":"00f067aa0ba902b7","traceId":"4bf92f3577b34da6a3ce929d0e0e4736"}]}],"aggregationTemporality":1}'))
+  assert(j.contains('"summary":{"dataPoints":[{"attributes":[],"startTimeUnixNano":"1000000","timeUnixNano":"2000000","count":"2","sum":1.5,"quantileValues":[{"quantile":0.5,"value":0.7},{"quantile":0.9,"value":0.8}]}]}'))
+}
+
+fn test_a_native_histogram_that_changed_its_schema_starts_again() {
+  var f = observe.new_family("histogram")
+  f.native.on = true
+  var before = observe.new_series(f)
+  before.count = 5
+  before.nh.schema = 3
+  var now = observe.new_series(f)
+  now.count = 7
+  now.sum = 1.0
+  now.created_ms = 9
+  now.nh.schema = 2
+  now.nh.positive = {2: 4, 5: 3}
+  let p = observe.histogram_point(f, now, before, observe.point([], 1, 2, 0.0))
+  // Everything, from when it was made: the old one can't be subtracted.
+  assert_eq(p.count, 7)
+  assert_eq(p.start_ns, 9000000)
+  assert_eq(p.positive_offset, 1)
+  assert_eq(p.positive.len(), 4)
+  assert_eq(p.positive[0] + p.positive[3] * 10, 34)
+  assert_eq(p.positive[1] + p.positive[2], 0)
+  assert_eq(observe.dense({}, {}).counts.len(), 0)
+}
+
+fn test_doubles_in_json_have_names_for_infinity_and_nan() {
+  assert_eq(observe.double_json(1.0 / 0.0), '"Infinity"')
+  assert_eq(observe.double_json(-1.0 / 0.0), '"-Infinity"')
+  assert_eq(observe.double_json(0.0 / 0.0), '"NaN"')
+  assert_eq(observe.double_json(2.5), "2.5")
+  assert_eq(observe.doubles_json([1.0, 1.0 / 0.0]), '1.0,"Infinity"')
+  assert_eq(observe.ints_json([1, 22]), '"1","22"')
+}
+
+fn test_names_and_units_follow_opentelemetrys_prometheus_rules() {
+  assert_eq(observe.otlp_name("orders_total", "counter"), "orders")
+  assert_eq(observe.otlp_name("orders_total", "gauge"), "orders_total")
+  assert_eq(observe.otlp_name("orders", "counter"), "orders")
+  assert_eq(observe.unit_of("payment_seconds"), "s")
+  assert_eq(observe.unit_of("sent_bytes_total"), "By")
+  assert_eq(observe.unit_of("orders_total"), "")
+  assert(observe.delta_for("delta", true))
+  assert(not observe.delta_for("lowmemory", true))
+  assert(observe.delta_for("lowmemory", false))
+  assert(not observe.delta_for("cumulative", false))
+}
+
+// ---------------------------------------------------------------- shared by every signal
+
+fn test_each_signal_has_its_path_method_and_names() {
+  assert_eq(observe.with_signal_path("http://c:4318", "logs"), "http://c:4318/v1/logs")
+  assert_eq(observe.with_signal_path("http://c:4318/", "metrics"), "http://c:4318/v1/metrics")
+  assert_eq(observe.with_signal_path("http://c:4318/v1/logs", "logs"), "http://c:4318/v1/logs")
+  assert_eq(observe.grpc_path("traces"), "/opentelemetry.proto.collector.trace.v1.TraceService/Export")
+  assert_eq(observe.grpc_path("metrics"), "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export")
+  assert_eq(observe.grpc_path("logs"), "/opentelemetry.proto.collector.logs.v1.LogsService/Export")
+  assert_eq(observe.exporter_name("traces"), "observe.exporter")
+  assert_eq(observe.exporter_name("logs"), "observe.log_exporter")
+  assert_eq(observe.exporter_name("metrics"), "observe.metric_exporter")
+  assert_eq(observe.inbox_name("traces"), "observe.spans")
+  assert_eq(observe.inbox_name("logs"), "observe.logs")
+  assert_eq(observe.counted("traces", "exported"), "observe_spans_exported_total")
+  assert_eq(observe.counted("logs", "dropped"), "observe_log_records_dropped_total")
+  assert_eq(observe.counted("metrics", "exported"), "observe_metric_points_exported_total")
+  let t = observe.signal_target("https://c:4318", observe.options("orders"), "logs") ?? panic("not an address")
+  assert_eq(t.signal, "logs")
+  assert_eq(t.path, "/v1/logs")
+  assert(t.https)
+}
+
+fn test_spans_and_log_records_wait_in_their_own_queues() {
+  let spans: Channel[String] = channel()
+  let logs: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(2)
+  spawn collector(54412, "\{}", spans, ready)
+  spawn collector(54413, "\{}", logs, ready)
+  started(ready)
+  started(ready)
+  assert(observe.trace_with("http://127.0.0.1:54412", json("orders")))
+  assert(observe.logs_with("http://127.0.0.1:54413", json("orders")))
+  let s = observe.span("checkout")
+  observe.info("inside")
+  s.end()
+  if not observe.flush() {
+    assert(faults())
+    return
+  }
+  let a = next_body(spans, 5000)
+  let b = next_body(logs, 5000)
+  assert(a.contains('"name":"checkout"') and not a.contains("inside"))
+  assert(b.contains('"stringValue":"inside"') and not b.contains("checkout"))
+  // Shutting down stops both, and the metric exporter that never started
+  // is fine.
+  assert(observe.shutdown())
+  assert(not observe.running("observe.exporter"))
+  assert(not observe.running("observe.log_exporter"))
+}
+
+// ---------------------------------------------------------------- protobuf reading
+
+fn field(msg: Bytes, n: Int) -> Bytes {
+  observe.pb_field(msg, n) ?? panic("field {n} is missing")
+}
+
+fn absent(msg: Bytes, n: Int) -> Bool {
+  match observe.pb_field(msg, n) {
+    some(_) -> false
+    none -> true
+  }
+}
+
+// Every occurrence of field n.
+fn all_fields(msg: Bytes, n: Int) -> List[Bytes] {
+  var out: List[Bytes] = []
+  var at = 0
+  while at < msg.len() {
+    let key = observe.pb_read_varint(msg, at)
+    let wire = key.value & 7
+    var start = key.next
+    var end = key.next
+    if wire == 0 {
+      end = observe.pb_read_varint(msg, start).next
+    } else if wire == 1 {
+      end = start + 8
+    } else if wire == 5 {
+      end = start + 4
+    } else {
+      let len = observe.pb_read_varint(msg, start)
+      start = len.next
+      end = len.next + len.value
+    }
+    if key.value >> 3 == n {
+      out.push(msg.slice(start, end))
+    }
+    at = end
+  }
+  out
+}

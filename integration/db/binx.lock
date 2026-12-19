@@ -1,0 +1,10 @@
+{
+  "comment": "Written by binx: the exact version of every package. Commit it.",
+  "packages": {
+    "github.com/binx-packages/postgres": {
+      "version": "main",
+      "commit": "68eab3c7417dc27e9e3abbe10f1f9f73a52a5406",
+      "sha256": "8fd7c8ecb728df2f4adf081a39edca3e922454618cab19ef202d317ec56a2ce8"
+    }
+  }
+}

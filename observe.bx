@@ -51,6 +51,8 @@ enum Metric {
   Unregister(name: String)
   Scrape(reply: Channel[String], open: Bool)
   ScrapeProto(reply: Channel[Bytes])
+  // Every metric as one OTLP request, for the metric exporter.
+  ScrapeOtlp(reply: Channel[OtlpPage], o: Options, as_json: Bool, temporality: String)
 }
 
 // One metric with its HELP text and every set of labels it was seen with.
@@ -472,6 +474,10 @@ type Registry {
   // Names in the order first seen.
   order: List[String]
   watchers: Map[String, Watcher]
+  // For OTLP's delta temporality: each series as last sent, by family and
+  // labels, and when.
+  sent: Map[String, Series]
+  sent_ms: Int
 }
 
 // A metric read at each scrape.
@@ -484,7 +490,7 @@ type Watcher {
 // The registry: the one process that holds every metric.
 fn registry() {
   let inbox: Channel[Metric] = channel_named("observe.metrics")
-  var r = Registry({}, [], {})
+  var r = Registry({}, [], {}, {}, time.now_ms())
   for m in inbox {
     r = apply(r, m)
   }
@@ -609,6 +615,14 @@ fn apply(reg: Registry, m: Metric) -> Registry {
     }
     Scrape(reply, open) -> reply.send(render(r, open))
     ScrapeProto(reply) -> reply.send(render_proto(r))
+    ScrapeOtlp(reply, o, as_json, temporality) -> {
+      let now = time.now_ms()
+      let metrics = otlp_metrics(r, temporality, now)
+      reply.send(OtlpPage(if as_json { metrics_json(o, metrics).to_bytes() } else { metrics_proto_otlp(o, metrics) }, points_in(metrics)))
+      if temporality != "cumulative" {
+        r = remember_sent(r, now)
+      }
+    }
   }
   r
 }
@@ -683,6 +697,10 @@ fn fresh(name: String, kind: String) -> Family {
   if name.ends_with("_body_size_bytes") and name.starts_with("http_server_") {
     f.bounds = exponential_buckets(100.0, 10.0, 7)
   }
+  // OpenTelemetry's advice for database calls: 1 ms to 10 s.
+  if name == "db_client_operation_duration_seconds" {
+    f.bounds = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0]
+  }
   f
 }
 
@@ -696,7 +714,12 @@ fn known_help(name: String) -> String {
     "http_server_response_body_size_bytes" -> "Size of HTTP response bodies, in bytes."
     "observe_spans_exported_total" -> "Spans the collector received."
     "observe_spans_dropped_total" -> "Spans not sent, by why."
+    "observe_log_records_exported_total" -> "Log records the collector received."
+    "observe_log_records_dropped_total" -> "Log records not sent, by why."
+    "observe_metric_points_exported_total" -> "Metric points the collector received."
+    "observe_metric_points_dropped_total" -> "Metric points not sent, by why."
     "observe_metric_errors_total" -> "Metric calls refused, by metric and reason."
+    "db_client_operation_duration_seconds" -> "Time a database statement took, in seconds."
     _ -> ""
   }
 }
@@ -2040,9 +2063,15 @@ type Done {
   message: String
 }
 
+// What an exporter queues: a span, or a log record.
+enum Item {
+  SpanItem(done: Done)
+  LogItem(record: LogRecord)
+}
+
 // What the exporter process receives.
 enum Export {
-  Add(done: Done)
+  Add(item: Item)
   // Answer on `reply` once every span added before this has been sent.
   Flush(reply: Channel[Bool])
   // From the sender: it's done with the last batch (`ok`: it arrived).
@@ -2110,13 +2139,15 @@ fn options(service: String) -> Options {
   Options(service, [], [], "", 10000, 5000, 30000, 2048, 512, 5000, 30000, 128, -1, 128, 128, 128, 128, true, "http/protobuf", "none")
 }
 
-// Where spans go: an OTLP/HTTP endpoint, and how.
+// Where telemetry goes: an OTLP endpoint, and how.
 type Target {
   https: Bool
   host: String
   port: Int
   path: String
   o: Options
+  // What it carries: "traces", "metrics" or "logs".
+  signal: String
 }
 
 // W3C trace context, as it comes in a `traceparent` header.
@@ -2349,21 +2380,33 @@ fn decide(trace_id: String, parent: Bool?) -> Bool {
 
 // The endpoint's /v1/traces, unless it already ends there.
 fn with_traces_path(base: String) -> String {
-  if base.ends_with("/v1/traces") {
+  with_signal_path(base, "traces")
+}
+
+// The endpoint's /v1/<signal> (OTEL_EXPORTER_OTLP_ENDPOINT's rule), unless
+// it already ends there.
+fn with_signal_path(base: String, signal: String) -> String {
+  if base.ends_with("/v1/{signal}") {
     return base
   }
   if base.ends_with("/") {
-    return base + "v1/traces"
+    return base + "v1/{signal}"
   }
-  base + "/v1/traces"
+  base + "/v1/{signal}"
 }
 
 // "http://collector:4318/v1/traces" -> where to connect, and what to ask.
 fn target_of(endpoint: String, o: Options) -> Target? {
-  match url_target(with_traces_path(endpoint), o) {
+  signal_target(endpoint, o, "traces")
+}
+
+// The same, for one signal: "traces", "metrics" or "logs".
+fn signal_target(endpoint: String, o: Options, signal: String) -> Target? {
+  match url_target(with_signal_path(endpoint, signal), o) {
     some(t) -> {
       // A batch can't be larger than the queue.
       var fixed = t
+      fixed.signal = signal
       if fixed.o.max_batch > fixed.o.max_queue {
         fixed.o.max_batch = fixed.o.max_queue
       }
@@ -2371,6 +2414,30 @@ fn target_of(endpoint: String, o: Options) -> Target? {
     }
     none -> none
   }
+}
+
+// The names one signal's exporter goes by: its process, its mailbox, and
+// what its counters count.
+fn exporter_name(signal: String) -> String {
+  match signal {
+    "logs" -> "observe.log_exporter"
+    "metrics" -> "observe.metric_exporter"
+    _ -> "observe.exporter"
+  }
+}
+
+fn inbox_name(signal: String) -> String {
+  if signal == "logs" { "observe.logs" } else { "observe.spans" }
+}
+
+// observe_spans_exported_total, observe_log_records_dropped_total...
+fn counted(signal: String, what: String) -> String {
+  let unit = match signal {
+    "logs" -> "log_records"
+    "metrics" -> "metric_points"
+    _ -> "spans"
+  }
+  "observe_{unit}_{what}_total"
 }
 
 // "https://host:port/path" -> where to connect, and the path to ask for.
@@ -2400,7 +2467,7 @@ fn url_target(url: String, o: Options) -> Target? {
   if host == "" or port <= 0 or port > 65535 {
     return none
   }
-  Target(https, host, port, if path == "" { "/" } else { path }, o)
+  Target(https, host, port, if path == "" { "/" } else { path }, o, "traces")
 }
 
 // "a=1, b=two" -> ["a", "1", "b", "two"] (OpenTelemetry's lists of pairs).
@@ -2422,40 +2489,65 @@ fn pairs(text: String) -> List[String] {
 }
 
 fn start_exporter(t: Target) {
-  if not running("observe.exporter") {
-    start_once("observe.exporter", fn() => exporter(t))
+  let name = exporter_name(t.signal)
+  if not running(name) {
+    start_once(name, fn() => exporter(t))
   }
 }
 
 /*
-  Sends every span ended so far to the collector now, and waits for its
-  answer: call it before a program ends, or spans of its last seconds are
-  lost. true if they all arrived (or there's no tracing). Waits at most a
-  minute; observe.flush_within(ms) chooses.
+  Sends every span ended so far, every log record written and the
+  metrics, to the collector now, and waits for its answers: call it
+  before a program ends, or what its last seconds made is lost. true if
+  it all arrived (or nothing is sent anywhere). Waits at most a minute for
+  each; observe.flush_within(ms) chooses.
 */
 fn flush() -> Bool {
   flush_within(60000)
 }
 
 fn flush_within(ms: Int) -> Bool {
-  ask_exporter(ms, false)
+  let spans = ask_exporter(ms, false)
+  let logs = ask_signal(ms, false, "logs")
+  let metrics = ask_metrics(false)
+  spans and logs and metrics
 }
 
 /*
-  Flushes, then stops sending spans: the ones that end afterwards are
-  dropped. For the end of a program, or before trace_to with another
-  collector.
+  Flushes, then stops sending: spans that end and records written
+  afterwards are dropped, and metrics are no longer sent. For the end of a
+  program, or before trace_to with another collector.
 */
 fn shutdown() -> Bool {
-  ask_exporter(60000, true)
+  let spans = ask_exporter(60000, true)
+  let logs = ask_signal(60000, true, "logs")
+  let metrics = ask_metrics(true)
+  spans and logs and metrics
+}
+
+/*
+  Traces, metrics and logs, each from OpenTelemetry's environment
+  variables (trace_from_env, metrics_from_env, logs_from_env): one call
+  in `main` sends whatever the environment asks for, as Go's autoexport
+  does. true if any of them started.
+*/
+fn from_env() -> Bool {
+  let traces = trace_from_env()
+  let metrics = metrics_from_env()
+  let logs = logs_from_env()
+  traces or metrics or logs
 }
 
 fn ask_exporter(ms: Int, stop: Bool) -> Bool {
-  if not running("observe.exporter") {
+  ask_signal(ms, stop, "traces")
+}
+
+fn ask_signal(ms: Int, stop: Bool, signal: String) -> Bool {
+  if not running(exporter_name(signal)) {
     return true
   }
   let reply: Channel[Bool] = channel(1)
-  let inbox: Channel[Export] = channel_named("observe.spans")
+  let inbox: Channel[Export] = channel_named(inbox_name(signal))
   inbox.send(if stop { Shutdown(reply) } else { Flush(reply) })
   reply.receive_within(ms) ?? false
 }
@@ -2475,10 +2567,10 @@ type Waiter {
   memory, never a growing one.
 */
 fn exporter(t: Target) {
-  let inbox: Channel[Export] = channel_named("observe.spans")
-  let work: Channel[List[Done]] = channel()
+  let inbox: Channel[Export] = channel_named(inbox_name(t.signal))
+  let work: Channel[List[Item]] = channel()
   spawn sender(t, work)
-  var queue: List[Done] = []
+  var queue: List[Item] = []
   var oldest = 0
   var busy = false
   var full = 0
@@ -2491,8 +2583,8 @@ fn exporter(t: Target) {
       let now = time.now_ms()
       if waiters.len() > 0 or queue.len() >= t.o.max_batch or now >= oldest + t.o.delay_ms {
         let n = if queue.len() < t.o.max_batch { queue.len() } else { t.o.max_batch }
-        var batch: List[Done] = []
-        var rest: List[Done] = []
+        var batch: List[Item] = []
+        var rest: List[Item] = []
         var i = 0
         for d in queue {
           if i < n {
@@ -2512,7 +2604,7 @@ fn exporter(t: Target) {
     // Spans dropped because the queue was full: counted once per turn,
     // not once each, so a flood of them costs the registry little.
     if full > 0 {
-      count_with("observe_spans_dropped_total", ["reason", "queue full"], full)
+      count_with(counted(t.signal, "dropped"), ["reason", "queue full"], full)
       full = 0
     }
 
@@ -2526,7 +2618,7 @@ fn exporter(t: Target) {
       // Shutting down: give up the name before answering, so a span that
       // ends once shutdown() has returned finds no exporter, and isn't sent.
       if done_stop {
-        process.unregister("observe.exporter")
+        process.unregister(exporter_name(t.signal))
         work.close()
       }
       for w in waiters {
@@ -2575,8 +2667,8 @@ fn exporter(t: Target) {
 }
 
 // The sender: sends each batch it's given, then tells the exporter.
-fn sender(t: Target, work: Channel[List[Done]]) {
-  let inbox: Channel[Export] = channel_named("observe.spans")
+fn sender(t: Target, work: Channel[List[Item]]) {
+  let inbox: Channel[Export] = channel_named(inbox_name(t.signal))
   while true {
     match work.receive() {
       some(batch) -> inbox.send(Sent(deliver(t, batch)))
@@ -2616,23 +2708,30 @@ type Answer {
   last reason: a program never stops or slows down because its collector
   is away.
 */
-fn deliver(t: Target, batch: List[Done]) -> Bool {
-  let body = encode_batch(t, batch)
+fn deliver(t: Target, batch: List[Item]) -> Bool {
+  send_counted(t, encode_batch(t, batch), batch.len())
+}
+
+/*
+  Sends one encoded request of `n` items (spans, log records or metric
+  points) with OTLP's retries, and counts them as exported or dropped.
+*/
+fn send_counted(t: Target, body: Bytes, n: Int) -> Bool {
   let started = time.now_ms()
   var wait = t.o.retry_first_ms
   while true {
     let a = post(t, body)
     if a.why == "" {
-      let rejected = if a.json { rejected_spans(a.body.to_string() ?? "") } else { rejected_spans_proto(a.body) }
+      let rejected = min(n, if a.json { rejected_of(a.body.to_string() ?? "") } else { rejected_of_proto(a.body) })
       if rejected > 0 {
-        count_with("observe_spans_dropped_total", ["reason", "rejected by the collector"], rejected)
+        count_with(counted(t.signal, "dropped"), ["reason", "rejected by the collector"], rejected)
       }
-      count_with("observe_spans_exported_total", [], batch.len() - rejected)
+      count_with(counted(t.signal, "exported"), [], n - rejected)
       return rejected == 0
     }
     let pause = if a.retry_after_ms >= 0 { a.retry_after_ms } else { jitter(wait) }
     if not retryable(a) or time.now_ms() + pause - started > t.o.export_timeout_ms {
-      count_with("observe_spans_dropped_total", ["reason", a.why], batch.len())
+      count_with(counted(t.signal, "dropped"), ["reason", a.why], n)
       return false
     }
     time.sleep(pause)
@@ -2641,9 +2740,24 @@ fn deliver(t: Target, batch: List[Done]) -> Bool {
 }
 
 // The batch as the options say: protobuf or JSON, gzipped or not.
-fn encode_batch(t: Target, batch: List[Done]) -> Bytes {
-  let raw = if t.o.protocol == "http/json" { otlp_json(t, batch).to_bytes() } else { otlp_proto(t, batch) }
-  // gRPC compresses its message itself, in its framing.
+fn encode_batch(t: Target, batch: List[Item]) -> Bytes {
+  var spans: List[Done] = []
+  var logs: List[LogRecord] = []
+  for item in batch {
+    match item {
+      SpanItem(d) -> spans.push(d)
+      LogItem(r) -> logs.push(r)
+    }
+  }
+  if t.signal == "logs" {
+    return encoded(t, if t.o.protocol == "http/json" { logs_json(t, logs).to_bytes() } else { logs_proto(t, logs) })
+  }
+  encoded(t, if t.o.protocol == "http/json" { otlp_json(t, spans).to_bytes() } else { otlp_proto(t, spans) })
+}
+
+// A request's body, gzipped when the options say (gRPC compresses its
+// message itself, in its framing).
+fn encoded(t: Target, raw: Bytes) -> Bytes {
   if t.o.compression == "gzip" and t.o.protocol != "grpc" { gzip.compress(raw) } else { raw }
 }
 
@@ -2658,14 +2772,16 @@ fn jitter(ms: Int) -> Int {
   ms - half + math.random_int(0, 2 * half)
 }
 
-// The collector's partial success: how many spans it refused (0 when it
-// took them all, or didn't say).
+// The collector's partial success: how many spans, metric points or log
+// records it refused (0 when it took them all, or didn't say).
 type Partial {
   partialSuccess: Rejected?
 }
 
 type Rejected {
   rejectedSpans: String?
+  rejectedDataPoints: String?
+  rejectedLogRecords: String?
 }
 
 type PartialNumber {
@@ -2674,15 +2790,18 @@ type PartialNumber {
 
 type RejectedNumber {
   rejectedSpans: Int?
+  rejectedDataPoints: Int?
+  rejectedLogRecords: Int?
 }
 
-fn rejected_spans(body: String) -> Int {
+fn rejected_of(body: String) -> Int {
   // OTLP's JSON writes 64-bit counts as text ("3"), some servers as numbers.
   let as_text: Partial? = json.decode(body)
   match as_text {
     some(p) -> {
       match p.partialSuccess {
-        some(r) -> return (r.rejectedSpans ?? "0").to_int() ?? 0
+        // One of them is set: the one for the signal sent.
+        some(r) -> return count_text(r.rejectedSpans) + count_text(r.rejectedDataPoints) + count_text(r.rejectedLogRecords)
         none -> return 0
       }
     }
@@ -2690,9 +2809,13 @@ fn rejected_spans(body: String) -> Int {
   }
   let as_number: PartialNumber? = json.decode(body)
   match as_number {
-    some(p) -> p.partialSuccess.rejectedSpans ?? 0
+    some(p) -> (p.partialSuccess.rejectedSpans ?? 0) + (p.partialSuccess.rejectedDataPoints ?? 0) + (p.partialSuccess.rejectedLogRecords ?? 0)
     none -> 0
   }
+}
+
+fn count_text(n: String?) -> Int {
+  (n ?? "0").to_int() ?? 0
 }
 
 // One POST to the collector, within timeout_ms.
@@ -3260,10 +3383,11 @@ fn pb_id(field: Int, hex: String) -> Bytes {
 }
 
 /*
-  Reads rejected_spans from an ExportTraceServiceResponse: field 1
-  (partial_success), and in it field 1. 0 for anything it can't read.
+  Reads how many were refused from an Export...ServiceResponse: field 1
+  (partial_success), and in it field 1 (rejected_spans, rejected_data_points
+  or rejected_log_records). 0 for anything it can't read.
 */
-fn rejected_spans_proto(body: Bytes) -> Int {
+fn rejected_of_proto(body: Bytes) -> Int {
   match pb_field(body, 1) {
     some(partial) -> {
       match pb_field(partial, 1) {
@@ -3356,8 +3480,12 @@ fn pb_fields(msg: Bytes, field: Int) -> List[Bytes] {
   and goaway, and HPACK to read the answer's headers.
 */
 
-fn grpc_path() -> String {
-  "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+fn grpc_path(signal: String) -> String {
+  match signal {
+    "metrics" -> "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export"
+    "logs" -> "/opentelemetry.proto.collector.logs.v1.LogsService/Export"
+    _ -> "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+  }
 }
 
 // gRPC's status codes, by number, for observe_spans_dropped_total.
@@ -3421,7 +3549,7 @@ fn hp_new(name: String, value: String) -> Bytes {
 // The call's headers: POST, the path, the authority, gRPC's own.
 fn grpc_headers(t: Target) -> Bytes {
   var out = pb_list([131, if t.https { 135 } else { 134 }])
-  out = out + hp_named(4, grpc_path()) + hp_named(1, "{t.host}:{t.port}") + hp_named(31, "application/grpc")
+  out = out + hp_named(4, grpc_path(t.signal)) + hp_named(1, "{t.host}:{t.port}") + hp_named(31, "application/grpc")
   out = out + hp_new("te", "trailers") + hp_named(58, "grpc-binx-observe/0.1.0")
   out = out + hp_new("grpc-timeout", "{min(t.o.timeout_ms, 99999999)}m")
   out = out + hp_new("grpc-accept-encoding", "gzip")
@@ -4259,7 +4387,7 @@ fn finish(s: Span, status: Int, message: String) {
   }
   if s.sampled and running("observe.exporter") {
     let inbox: Channel[Export] = channel_named("observe.spans")
-    inbox.send(Add(Done(s, time.now().ns, status, message)))
+    inbox.send(Add(SpanItem(Done(s, time.now().ns, status, message))))
   }
 }
 
@@ -4929,4 +5057,962 @@ fn looks_like_id(part: String) -> Bool {
     i += 1
   }
   true
+}
+
+// ---------------------------------------------------------------- database clients
+
+/*
+  The pair of functions a database client calls around each statement:
+  observe.db_start before it, observe.db_end after. The postgres package
+  takes them, as Go's pgx takes a tracer:
+
+    let db = postgres.pool(url, 10)?.traced(observe.db_start, observe.db_end)
+
+  Each statement becomes a client span (in the current trace) and a value
+  of db_client_operation_duration_seconds, as OpenTelemetry's database
+  conventions name them. Any client can use them: `attrs` are
+  OpenTelemetry's attribute names and values, in pairs (db.system.name,
+  db.namespace, db.operation.name, db.query.text, server.address,
+  server.port...).
+*/
+fn db_start(attrs: List[String]) -> String {
+  let op = value_of(attrs, "db.operation.name") ?? ""
+  let target = value_of(attrs, "db.namespace") ?? ""
+  let system = value_of(attrs, "db.system.name") ?? "database"
+
+  // OpenTelemetry's name: "SELECT shop", "SELECT", "shop", or the system.
+  var name = system
+  if op != "" and target != "" {
+    name = "{op} {target}"
+  } else if op != "" {
+    name = op
+  } else if target != "" {
+    name = target
+  }
+
+  let s = client_span(name)
+  json.encode(DbToken(s.name, s.trace_id, s.span_id, s.parent_id, s.remote_parent, s.start_ns, s.state, s.sampled, s.root, attrs))
+}
+
+/*
+  Ends the statement db_start began. `outcome` is in pairs:
+  db.response.returned_rows, and for a failure error.type,
+  db.response.status_code and error.message.
+*/
+fn db_end(token: String, outcome: List[String]) {
+  let t: DbToken? = json.decode(token)
+  match t {
+    none -> {}
+    some(d) -> db_finish(d, outcome)
+  }
+}
+
+fn db_finish(d: DbToken, outcome: List[String]) {
+  var s = Span(d.name, d.trace_id, d.span_id, d.parent_id, d.remote, 3, d.start_ns, [], [], [], d.state, d.sampled, d.root)
+  var all = d.attrs
+  for x in outcome {
+    all.push(x)
+  }
+  var i = 0
+  while i + 1 < all.len() {
+    if all[i] != "error.message" {
+      s.attrs.push(db_attribute(all[i], all[i + 1]))
+    }
+    i += 2
+  }
+
+  let failure = value_of(outcome, "error.type")
+
+  // The duration, by the conventions' attributes (an exemplar links it to
+  // this span: it is still the current one).
+  var labels: List[String] = []
+  for key in ["db.system.name", "db.namespace", "db.operation.name", "server.address", "server.port", "db.response.status_code", "error.type"] {
+    match value_of(all, key) {
+      some(v) -> {
+        labels.push(key.replace(".", "_"))
+        labels.push(v)
+      }
+      none -> {}
+    }
+  }
+  let seconds = (time.now().ns - d.start_ns).to_float() / 1000000000.0
+  record_with("db_client_operation_duration_seconds", labels, seconds)
+
+  match failure {
+    none -> end(s)
+    some(kind) -> {
+      let message = value_of(outcome, "error.message") ?? kind
+      fail(event_with(s, "exception", [text("exception.type", kind), text("exception.message", message)]), message)
+    }
+  }
+}
+
+// A span between db_start and db_end, as text: the client keeps it.
+type DbToken {
+  name: String
+  trace_id: String
+  span_id: String
+  parent_id: String
+  remote: Bool
+  start_ns: Int
+  state: String
+  sampled: Bool
+  root: Bool
+  attrs: List[String]
+}
+
+// The attribute, with the type the conventions give it.
+fn db_attribute(key: String, value: String) -> Attribute {
+  if key == "server.port" or key == "db.response.returned_rows" {
+    match value.to_int() {
+      some(n) -> return int(key, n)
+      none -> {}
+    }
+  }
+  text(key, value)
+}
+
+// ---------------------------------------------------------------- logs
+
+// One log record, as OpenTelemetry's logs carry it.
+type LogRecord {
+  time_ns: Int
+  // OpenTelemetry's severity: 1 trace, 5 debug, 9 info, 13 warn, 17
+  // error, 21 fatal (0: unknown).
+  severity: Int
+  severity_text: String
+  body: String
+  attrs: List[Attribute]
+  // The span current when it was written ("" outside a span): a log line
+  // links to its trace, and a trace shows its logs.
+  trace_id: String
+  span_id: String
+  sampled: Bool
+}
+
+/*
+  Writes a log record: "trace", "debug", "info", "warn", "error" or "fatal",
+  as OpenTelemetry (and Go's slog) name them. It carries the current span,
+  so the collector links it to its trace.
+
+    observe.log("warn", "payment retried")
+    observe.log_with("info", "order shipped", [observe.text("city", "montreal"), observe.int("items", 3)])
+
+  With logs_to (or logs_from_env), records go to the collector, in batches,
+  as spans do. Without, each is printed as a line, as Go's slog prints:
+  time=2026-12-19T14:07:05.123Z level=INFO msg="order shipped" city=montreal
+*/
+fn log(level: String, message: String) {
+  log_with(level, message, [])
+}
+
+fn log_with(level: String, message: String, attrs: List[Attribute]) {
+  let severity = severity_of(level)
+  // A level by another name (severity 0) is always written.
+  if severity > 0 and severity < severity_of(process.get(key_log_level()) ?? "info") {
+    return
+  }
+  let span = process.get(key_span()) ?? ""
+  let trace = if span == "" { "" } else { process.get(key_trace()) ?? "" }
+  let r = LogRecord(time.now().ns, severity, severity_text(severity, level), message, attrs, trace, span, (process.get(key_sampled()) ?? "1") == "1")
+  if running(exporter_name("logs")) {
+    let inbox: Channel[Export] = channel_named(inbox_name("logs"))
+    inbox.send(Add(LogItem(r)))
+  } else {
+    print(log_line(r))
+  }
+}
+
+// Shortcuts: observe.info("order shipped").
+fn info(message: String) {
+  log("info", message)
+}
+
+fn warn(message: String) {
+  log("warn", message)
+}
+
+fn debug(message: String) {
+  log("debug", message)
+}
+
+// Logs a failure at "error", with its kind and message as OpenTelemetry's
+// exception attributes.
+fn log_failure(e: Error) {
+  log_with("error", e.message, [text("exception.type", kind_name(e.kind)), text("exception.message", e.message)])
+}
+
+/*
+  The least severe level written: "info" by default, so debug and trace
+  records are skipped (as Go's slog does). Like trace_to, call it in
+  `main`: processes started afterwards inherit it.
+*/
+fn log_level(level: String) {
+  process.put(key_log_level(), level.lower())
+}
+
+fn key_log_level() -> String {
+  "observe.log_level"
+}
+
+fn severity_of(level: String) -> Int {
+  match level.lower() {
+    "trace" -> 1
+    "debug" -> 5
+    "info" -> 9
+    "warn" -> 13
+    "warning" -> 13
+    "error" -> 17
+    "fatal" -> 21
+    _ -> 0
+  }
+}
+
+fn severity_text(severity: Int, level: String) -> String {
+  match severity {
+    1 -> "TRACE"
+    5 -> "DEBUG"
+    9 -> "INFO"
+    13 -> "WARN"
+    17 -> "ERROR"
+    21 -> "FATAL"
+    _ -> level.upper()
+  }
+}
+
+// The record as one line, in the form of Go's slog text handler.
+fn log_line(r: LogRecord) -> String {
+  let at = time.utc_moment(r.time_ns).format("YYYY-MM-DD[T]HH:mm:ss.SSS") + "Z"
+  var line = "time={at} level={r.severity_text} msg={logfmt(r.body)}"
+  for a in r.attrs {
+    line = line + " {logfmt_key(a.key)}={logfmt(a.values.join(","))}"
+  }
+  if r.trace_id != "" {
+    line = line + " trace_id={r.trace_id} span_id={r.span_id}"
+  }
+  line
+}
+
+// A value as logfmt writes it: quoted (as JSON quotes) when it's empty or
+// holds a space, a quote, = or a control character.
+fn logfmt(v: String) -> String {
+  if v == "" {
+    return '""'
+  }
+  var i = 0
+  while i < v.len() {
+    let b = v.byte(i)
+    if b <= 32 or b == 34 or b == 61 or b == 127 {
+      return json.encode(v)
+    }
+    i += 1
+  }
+  v
+}
+
+fn logfmt_key(k: String) -> String {
+  logfmt(k)
+}
+
+/*
+  Sends log records to an OpenTelemetry collector, at its /v1/logs, as
+  trace_to sends spans: batched, retried, and never in the program's way
+  (OpenTelemetry's batch log processor: a batch every second, at most 512
+  records in one, 2048 waiting). false if the address isn't one.
+*/
+fn logs_to(endpoint: String, service: String) -> Bool {
+  var o = options(service)
+  o.delay_ms = 1000
+  logs_with(endpoint, o)
+}
+
+fn logs_with(endpoint: String, o: Options) -> Bool {
+  match signal_target(endpoint, o, "logs") {
+    some(t) -> {
+      start_exporter(t)
+      true
+    }
+    none -> false
+  }
+}
+
+/*
+  The same, from OpenTelemetry's environment variables:
+  OTEL_EXPORTER_OTLP_LOGS_ENDPOINT (or OTEL_EXPORTER_OTLP_ENDPOINT's
+  /v1/logs), the _LOGS_ forms of the headers, certificate, timeout,
+  protocol and compression, OTEL_BLRP_* for batches and
+  OTEL_LOGRECORD_ATTRIBUTE_*_LIMIT. false when no endpoint is set,
+  OTEL_LOGS_EXPORTER is "none", or OTEL_SDK_DISABLED is true.
+*/
+fn logs_from_env() -> Bool {
+  match signal_endpoint("logs") {
+    some(endpoint) -> logs_with(endpoint, logs_options_from_env())
+    none -> false
+  }
+}
+
+fn logs_options_from_env() -> Options {
+  var o = signal_options_from_env("LOGS")
+  o.delay_ms = env_ms("OTEL_BLRP_SCHEDULE_DELAY", 1000)
+  o.export_timeout_ms = env_ms("OTEL_BLRP_EXPORT_TIMEOUT", 30000)
+  o.max_queue = env_count("OTEL_BLRP_MAX_QUEUE_SIZE", 2048)
+  o.max_batch = env_count("OTEL_BLRP_MAX_EXPORT_BATCH_SIZE", 512)
+  let count = env_ms("OTEL_ATTRIBUTE_COUNT_LIMIT", 128)
+  o.attr_count = env_ms("OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT", count)
+  let length = env_count("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", -1)
+  o.attr_length = env_count("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", length)
+  o
+}
+
+// Sends every log record written so far now, and waits for the answer.
+fn flush_logs() -> Bool {
+  ask_signal(60000, false, "logs")
+}
+
+/*
+  The endpoint for one signal from the environment: its own variable, or
+  the general one with /v1/<signal>. none when neither is set, the
+  signal's exporter is "none", or the SDK is disabled.
+*/
+fn signal_endpoint(signal: String) -> String? {
+  if (env.get("OTEL_SDK_DISABLED") ?? "").lower() == "true" {
+    return none
+  }
+  let upper = signal.upper()
+  if (env.get("OTEL_{upper}_EXPORTER") ?? "").trim().lower() == "none" {
+    return none
+  }
+  let own = env.get("OTEL_EXPORTER_OTLP_{upper}_ENDPOINT") ?? ""
+  if own != "" {
+    return own
+  }
+  let base = env.get("OTEL_EXPORTER_OTLP_ENDPOINT") ?? ""
+  if base == "" {
+    return none
+  }
+  with_signal_path(base, signal)
+}
+
+/*
+  The options the environment sets for one signal ("LOGS", "METRICS"):
+  its own headers, certificate, timeout, protocol and compression, or
+  the general ones.
+*/
+fn signal_options_from_env(upper: String) -> Options {
+  var o = options_from_env()
+  o.headers = pairs(env.get("OTEL_EXPORTER_OTLP_{upper}_HEADERS") ?? env.get("OTEL_EXPORTER_OTLP_HEADERS") ?? "")
+  o.ca_file = env.get("OTEL_EXPORTER_OTLP_{upper}_CERTIFICATE") ?? env.get("OTEL_EXPORTER_OTLP_CERTIFICATE") ?? ""
+  o.timeout_ms = env_ms("OTEL_EXPORTER_OTLP_{upper}_TIMEOUT", env_ms("OTEL_EXPORTER_OTLP_TIMEOUT", 10000))
+  let protocol = (env.get("OTEL_EXPORTER_OTLP_{upper}_PROTOCOL") ?? env.get("OTEL_EXPORTER_OTLP_PROTOCOL") ?? "").trim().lower()
+  o.protocol = if protocol == "http/json" or protocol == "grpc" { protocol } else { "http/protobuf" }
+  let compression = (env.get("OTEL_EXPORTER_OTLP_{upper}_COMPRESSION") ?? env.get("OTEL_EXPORTER_OTLP_COMPRESSION") ?? "").trim().lower()
+  o.compression = if compression == "gzip" { "gzip" } else { "none" }
+  o
+}
+
+/*
+  Log records as OTLP's protobuf (ExportLogsServiceRequest): field
+  numbers from opentelemetry/proto/logs/v1/logs.proto.
+*/
+fn logs_proto(t: Target, logs: List[LogRecord]) -> Bytes {
+  let resource = pb_message(1, pb_attrs(1, limit_attrs(resource_of(t.o), -1).kept, -1))
+  let scope = pb_message(1, pb_string(1, "observe") + pb_string(2, "0.1.0"))
+  var records = pb_empty()
+  for r in logs {
+    let a = limit_attrs(r.attrs, t.o.attr_count)
+    var out = pb_fixed64(1, r.time_ns) + pb_uint(2, r.severity) + pb_string(3, r.severity_text)
+    out = out + pb_message(5, pb_string(1, cut(r.body, t.o.attr_length)))
+    out = out + pb_attrs(6, a.kept, t.o.attr_length) + pb_uint(7, a.dropped)
+    if r.trace_id != "" {
+      out = out + pb_fixed32(8, if r.sampled { 1 } else { 0 }) + pb_id(9, r.trace_id) + pb_id(10, r.span_id)
+    }
+    records = records + pb_message(2, out + pb_fixed64(11, r.time_ns))
+  }
+  pb_message(1, resource + pb_message(2, scope + records))
+}
+
+// The same, as OTLP's JSON.
+fn logs_json(t: Target, logs: List[LogRecord]) -> String {
+  let resource = attributes_json(resource_of(t.o), -1, -1)
+  var records = ""
+  for r in logs {
+    let a = attributes_json(r.attrs, t.o.attr_count, t.o.attr_length)
+    var one = '{"timeUnixNano":"' + "{r.time_ns}" + '","observedTimeUnixNano":"' + "{r.time_ns}" + '"'
+    if r.severity > 0 {
+      one = one + ',"severityNumber":' + "{r.severity}"
+    }
+    one = one + ',"severityText":' + json.encode(r.severity_text) + ',"body":{"stringValue":' + json.encode(cut(r.body, t.o.attr_length)) + '},"attributes":[' + a.json + "]" + dropped_json("droppedAttributesCount", a.dropped)
+    if r.trace_id != "" {
+      one = one + ',"flags":' + (if r.sampled { "1" } else { "0" }) + ',"traceId":"' + r.trace_id + '","spanId":"' + r.span_id + '"'
+    }
+    records = records + (if records == "" { "" } else { "," }) + one + "}"
+  }
+  '{"resourceLogs":[{"resource":{"attributes":[' + resource.json + ']},"scopeLogs":[{"scope":{"name":"observe","version":"0.1.0"},"logRecords":[' + records + ']}]}]}'
+}
+
+// ---------------------------------------------------------------- metrics over OTLP
+
+/*
+  Sends every metric to an OpenTelemetry collector, at its /v1/metrics,
+  every `interval_ms` (OpenTelemetry's periodic reader: once a minute by
+  default), as `service`. For a backend that takes OTLP and doesn't scrape
+  (Grafana Cloud, Honeycomb, Datadog, the Collector's own pipelines). The
+  same metrics stay on the Prometheus page too.
+*/
+fn metrics_to(endpoint: String, service: String) -> Bool {
+  metrics_with(endpoint, options(service), 60000, "cumulative")
+}
+
+/*
+  The same, with your options, how often, and the temporality, as
+  OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE names it:
+  "cumulative" (totals since the start, the default), "delta" (counters
+  and histograms as the change since the last send) or "lowmemory" (delta
+  for counters and histograms you update, cumulative for the ones read
+  when sent).
+*/
+fn metrics_with(endpoint: String, o: Options, interval_ms: Int, temporality: String) -> Bool {
+  let which = temporality.lower()
+  if which != "cumulative" and which != "delta" and which != "lowmemory" {
+    return false
+  }
+  match signal_target(endpoint, o, "metrics") {
+    some(t) -> {
+      let name = exporter_name("metrics")
+      if not running(name) {
+        start_once(name, fn() => metric_exporter(t, max(interval_ms, 1), which))
+      }
+      true
+    }
+    none -> false
+  }
+}
+
+/*
+  The same, from OpenTelemetry's environment variables:
+  OTEL_EXPORTER_OTLP_METRICS_ENDPOINT (or OTEL_EXPORTER_OTLP_ENDPOINT's
+  /v1/metrics), the _METRICS_ forms of the headers, certificate, timeout,
+  protocol and compression, OTEL_METRIC_EXPORT_INTERVAL and _TIMEOUT, and
+  OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE. false when no
+  endpoint is set, OTEL_METRICS_EXPORTER is "none", or OTEL_SDK_DISABLED
+  is true.
+*/
+fn metrics_from_env() -> Bool {
+  match signal_endpoint("metrics") {
+    some(endpoint) -> {
+      var o = signal_options_from_env("METRICS")
+      o.export_timeout_ms = env_ms("OTEL_METRIC_EXPORT_TIMEOUT", 30000)
+      let temporality = (env.get("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE") ?? "").trim().lower()
+      metrics_with(endpoint, o, env_count("OTEL_METRIC_EXPORT_INTERVAL", 60000), if temporality == "" { "cumulative" } else { temporality })
+    }
+    none -> false
+  }
+}
+
+// Sends the metrics now, and waits for the answer.
+fn flush_metrics() -> Bool {
+  ask_metrics(false)
+}
+
+fn ask_metrics(stop: Bool) -> Bool {
+  if not running(exporter_name("metrics")) {
+    return true
+  }
+  let reply: Channel[Bool] = channel(1)
+  let inbox: Channel[Export] = channel_named("observe.metric_asks")
+  inbox.send(if stop { Shutdown(reply) } else { Flush(reply) })
+  reply.receive_within(60000) ?? false
+}
+
+// The metric exporter: every `interval_ms`, or when asked, sends them all.
+fn metric_exporter(t: Target, interval_ms: Int, temporality: String) {
+  let inbox: Channel[Export] = channel_named("observe.metric_asks")
+  var next = time.now_ms() + interval_ms
+  while true {
+    let ask = inbox.receive_within(max(1, next - time.now_ms()))
+    let ok = send_metrics(t, temporality)
+    next = time.now_ms() + interval_ms
+    match ask {
+      some(m) -> {
+        match m {
+          Flush(reply) -> reply.send(ok)
+          Shutdown(reply) -> {
+            process.unregister(exporter_name("metrics"))
+            reply.send(ok)
+            return
+          }
+          _ -> {}
+        }
+      }
+      none -> {}
+    }
+  }
+}
+
+fn send_metrics(t: Target, temporality: String) -> Bool {
+  let reply: Channel[OtlpPage] = channel(1)
+  send(ScrapeOtlp(reply, t.o, t.o.protocol == "http/json", temporality))
+  let page = reply.receive() ?? OtlpPage(pb_empty(), 0)
+  send_counted(t, encoded(t, page.body), page.points)
+}
+
+// One OTLP request's body, and how many points it holds.
+type OtlpPage {
+  body: Bytes
+  points: Int
+}
+
+// One metric as OTLP has it.
+type OtlpMetric {
+  name: String
+  description: String
+  unit: String
+  // "sum", "gauge", "histogram", "exponential_histogram" or "summary".
+  data: String
+  monotonic: Bool
+  // AggregationTemporality: 1 delta, 2 cumulative (0 for gauges and
+  // summaries, which have none).
+  temporality: Int
+  points: List[OtlpPoint]
+}
+
+type OtlpPoint {
+  labels: List[String]
+  start_ns: Int
+  time_ns: Int
+  // Sums and gauges.
+  value: Float
+  // Histograms and summaries.
+  count: Int
+  sum: Float
+  bounds: List[Float]
+  counts: List[Int]
+  // Exponential histograms: the scale, the zero bucket, and the dense
+  // bucket counts from each offset.
+  scale: Int
+  zero_count: Int
+  zero_threshold: Float
+  positive_offset: Int
+  positive: List[Int]
+  negative_offset: Int
+  negative: List[Int]
+  // Summaries.
+  quantiles: List[Float]
+  values: List[Float]
+  exemplars: List[Exemplar]
+}
+
+fn point(labels: List[String], start_ms: Int, now: Int, value: Float) -> OtlpPoint {
+  OtlpPoint(labels, start_ms * 1000000, now * 1000000, value, 0, 0.0, [], [], 0, 0, 0.0, 0, [], 0, [], [], [], [])
+}
+
+fn points_in(metrics: List[OtlpMetric]) -> Int {
+  var n = 0
+  for m in metrics {
+    n += m.points.len()
+  }
+  n
+}
+
+/*
+  The registry as OTLP metrics. Prometheus's names stay, without a
+  counter's _total (OpenMetrics' family name, as OpenTelemetry's
+  Prometheus rules say); _seconds and _bytes give the unit.
+*/
+fn otlp_metrics(r: Registry, temporality: String, now: Int) -> List[OtlpMetric] {
+  var out: List[OtlpMetric] = []
+  let started = os.usage().started_ms
+  for p in runtime_list() {
+    out.push(plain_otlp(r, p, temporality, started, now))
+  }
+  for name in r.order {
+    match r.families[name] {
+      some(f) -> out.push(family_otlp(r, name, f, temporality, now))
+      none -> {}
+    }
+    match r.watchers[name] {
+      some(w) -> {
+        let read = w.read
+        out.push(plain_otlp(r, Plain(name, w.help, w.kind, [], read()), temporality, started, now))
+      }
+      none -> {}
+    }
+  }
+  out
+}
+
+// Counters and histograms you update are sent as deltas under "delta" and
+// "lowmemory"; the ones read when sent (watched, the program's own) only
+// under "delta".
+fn delta_for(temporality: String, read_when_sent: Bool) -> Bool {
+  temporality == "delta" or (temporality == "lowmemory" and not read_when_sent)
+}
+
+fn otlp_name(name: String, kind: String) -> String {
+  if kind == "counter" and name.ends_with("_total") { name.slice(0, name.len() - 6) } else { name }
+}
+
+fn unit_of(name: String) -> String {
+  let base = name.replace("_total", "")
+  if base.ends_with("_seconds") {
+    return "s"
+  }
+  if base.ends_with("_bytes") {
+    return "By"
+  }
+  ""
+}
+
+fn plain_otlp(r: Registry, p: Plain, temporality: String, started: Int, now: Int) -> OtlpMetric {
+  if p.kind != "counter" {
+    return OtlpMetric(p.name, p.help, unit_of(p.name), "gauge", false, 0, [point(p.labels, started, now, p.value)])
+  }
+  let delta = delta_for(temporality, true)
+  var value = p.value
+  var start = started
+  if delta {
+    match r.sent["{p.name}\n"] {
+      some(before) -> {
+        value = if p.value >= before.value { p.value - before.value } else { p.value }
+        start = r.sent_ms
+      }
+      none -> {}
+    }
+  }
+  OtlpMetric(otlp_name(p.name, "counter"), p.help, unit_of(p.name), "sum", true, if delta { 1 } else { 2 }, [point(p.labels, start, now, value)])
+}
+
+fn family_otlp(r: Registry, name: String, f: Family, temporality: String, now: Int) -> OtlpMetric {
+  let delta = delta_for(temporality, false) and (f.kind == "counter" or f.kind == "histogram")
+  var points: List[OtlpPoint] = []
+  for key in f.series.keys() {
+    let s = f.series[key] ?? new_series(f)
+    let before: Series? = if delta { r.sent["{name}\n{key}"] } else { none }
+    var start = s.created_ms
+    match before {
+      some(_) -> start = r.sent_ms
+      none -> {}
+    }
+    var p = point(s.labels, start, now, s.value)
+    match f.kind {
+      "counter" -> {
+        match before {
+          some(b) -> p.value = if s.value >= b.value { s.value - b.value } else { s.value }
+          none -> {}
+        }
+        if s.ex.trace_id != "" {
+          p.exemplars = [s.ex]
+        }
+      }
+      "histogram" -> p = histogram_point(f, s, before, p)
+      "summary" -> {
+        let fresh = if f.goals.quantiles.len() > 0 { quantiles_now(f.goals, s, now) } else { s }
+        p.count = fresh.count
+        p.sum = fresh.sum
+        if f.goals.quantiles.len() > 0 {
+          let head = fresh.summary.streams[fresh.summary.head]
+          for q in f.goals.quantiles {
+            p.quantiles.push(q)
+            p.values.push(stream_query(f.goals, head, q))
+          }
+        }
+      }
+      _ -> {}
+    }
+    points.push(p)
+  }
+  let data = match f.kind {
+    "counter" -> "sum"
+    "histogram" -> if f.native.on { "exponential_histogram" } else { "histogram" }
+    "summary" -> "summary"
+    _ -> "gauge"
+  }
+  let t = if data == "gauge" or data == "summary" { 0 } else if delta { 1 } else { 2 }
+  OtlpMetric(otlp_name(name, f.kind), f.help, unit_of(name), data, f.kind == "counter", t, points)
+}
+
+/*
+  A histogram's point: its classic buckets (OTLP counts each bucket on its
+  own, +Inf last), or its native buckets as an exponential histogram
+  (Prometheus's key k is OpenTelemetry's index k - 1). With `before`, the
+  change since then; a native histogram that changed its schema or zero
+  bucket since starts again.
+*/
+fn histogram_point(f: Family, s: Series, before: Series?, p: OtlpPoint) -> OtlpPoint {
+  var out = p
+  var b = new_series(f)
+  var has_before = false
+  match before {
+    some(x) -> {
+      b = x
+      has_before = not f.native.on or (x.nh.schema == s.nh.schema and x.nh.zero_threshold == s.nh.zero_threshold)
+    }
+    none -> {}
+  }
+  if not has_before {
+    out.start_ns = s.created_ms * 1000000
+  }
+  out.count = s.count - if has_before { b.count } else { 0 }
+  out.sum = s.sum - if has_before { b.sum } else { 0.0 }
+  if f.native.on {
+    out.scale = s.nh.schema
+    out.zero_threshold = s.nh.zero_threshold
+    out.zero_count = s.nh.zero_count - if has_before { b.nh.zero_count } else { 0 }
+    let pos = dense(s.nh.positive, if has_before { b.nh.positive } else { {} })
+    let neg = dense(s.nh.negative, if has_before { b.nh.negative } else { {} })
+    out.positive_offset = pos.offset
+    out.positive = pos.counts
+    out.negative_offset = neg.offset
+    out.negative = neg.counts
+    out.exemplars = s.nh_ex
+    return out
+  }
+  out.bounds = f.bounds
+  // The registry keeps one count per limit; the +Inf bucket is the rest.
+  var i = 0
+  var below = 0
+  while i < s.counts.len() {
+    below += s.counts[i] - if has_before and i < b.counts.len() { b.counts[i] } else { 0 }
+    out.counts.push(s.counts[i] - if has_before and i < b.counts.len() { b.counts[i] } else { 0 })
+    i += 1
+  }
+  out.counts.push(out.count - below)
+  for ex in s.bucket_ex {
+    if ex.trace_id != "" {
+      out.exemplars.push(ex)
+    }
+  }
+  out
+}
+
+// Native buckets as OTLP's: one count per index from the first to the
+// last, empty ones included, less what `before` had.
+type Dense {
+  offset: Int
+  counts: List[Int]
+}
+
+fn dense(m: Map[Int, Int], before: Map[Int, Int]) -> Dense {
+  let keys = sort_ints(m.keys())
+  if keys.len() == 0 {
+    return Dense(0, [])
+  }
+  var counts: List[Int] = []
+  var k = keys[0]
+  while k <= keys[keys.len() - 1] {
+    counts.push((m[k] ?? 0) - (before[k] ?? 0))
+    k += 1
+  }
+  Dense(keys[0] - 1, counts)
+}
+
+// A series holding only a value: a watched or the program's own counter,
+// as last sent.
+fn value_series(v: Float) -> Series {
+  var out = new_series(new_family("gauge"))
+  out.value = v
+  out
+}
+
+// After a delta send: every series as it was sent, for the next one.
+fn remember_sent(reg: Registry, now: Int) -> Registry {
+  var r = reg
+  var sent: Map[String, Series] = {}
+  for name in r.order {
+    match r.families[name] {
+      some(f) -> {
+        for key in f.series.keys() {
+          match f.series[key] {
+            some(s) -> sent["{name}\n{key}"] = s
+            none -> {}
+          }
+        }
+      }
+      none -> {}
+    }
+    match r.watchers[name] {
+      some(w) -> {
+        let read = w.read
+        sent["{name}\n"] = value_series(read())
+      }
+      none -> {}
+    }
+  }
+  for p in runtime_list() {
+    sent["{p.name}\n"] = value_series(p.value)
+  }
+  r.sent = sent
+  r.sent_ms = now
+  r
+}
+
+/*
+  The metrics as OTLP's protobuf (ExportMetricsServiceRequest): field
+  numbers from opentelemetry/proto/metrics/v1/metrics.proto.
+*/
+fn metrics_proto_otlp(o: Options, metrics: List[OtlpMetric]) -> Bytes {
+  let resource = pb_message(1, pb_attrs(1, limit_attrs(resource_of(o), -1).kept, -1))
+  let scope = pb_message(1, pb_string(1, "observe") + pb_string(2, "0.1.0"))
+  var all = pb_empty()
+  for m in metrics {
+    var points = pb_empty()
+    for p in m.points {
+      points = points + pb_message(1, point_proto(m.data, p))
+    }
+    let temporality = if m.temporality > 0 { pb_uint(2, m.temporality) } else { pb_empty() }
+    let data = match m.data {
+      "sum" -> pb_message(7, points + temporality + pb_uint(3, if m.monotonic { 1 } else { 0 }))
+      "histogram" -> pb_message(9, points + temporality)
+      "exponential_histogram" -> pb_message(10, points + temporality)
+      "summary" -> pb_message(11, points)
+      _ -> pb_message(5, points)
+    }
+    all = all + pb_message(2, pb_string(1, m.name) + pb_string(2, m.description) + pb_string(3, m.unit) + data)
+  }
+  pb_message(1, resource + pb_message(2, scope + all))
+}
+
+fn point_proto(data: String, p: OtlpPoint) -> Bytes {
+  let attrs = labels_as_attrs(p.labels)
+  let times = pb_fixed64(2, p.start_ns) + pb_fixed64(3, p.time_ns)
+  var exemplars = pb_empty()
+  for ex in p.exemplars {
+    exemplars = exemplars + pb_message(if data == "histogram" { 8 } else if data == "exponential_histogram" { 11 } else { 5 }, otlp_exemplar_proto(ex))
+  }
+  match data {
+    "histogram" -> {
+      var counts = pb_empty()
+      for c in p.counts {
+        counts = counts + pb_le(c, 8)
+      }
+      var bounds = pb_empty()
+      for b in p.bounds {
+        bounds = bounds + pb_le(float_bits(b), 8)
+      }
+      pb_attrs(9, attrs, -1) + times + pb_fixed64(4, p.count) + pb_double(5, p.sum) + pb_message(6, counts) + pb_message(7, bounds) + exemplars
+    }
+    "exponential_histogram" -> {
+      pb_attrs(1, attrs, -1) + times + pb_fixed64(4, p.count) + pb_double(5, p.sum) + pb_sint(6, p.scale) + pb_fixed64(7, p.zero_count) + pb_message(8, buckets_proto(p.positive_offset, p.positive)) + pb_message(9, buckets_proto(p.negative_offset, p.negative)) + exemplars + pb_double(14, p.zero_threshold)
+    }
+    "summary" -> {
+      var quantiles = pb_empty()
+      var i = 0
+      while i < p.quantiles.len() {
+        quantiles = quantiles + pb_message(6, pb_double(1, p.quantiles[i]) + pb_double(2, p.values[i]))
+        i += 1
+      }
+      pb_attrs(7, attrs, -1) + times + pb_fixed64(4, p.count) + pb_double(5, p.sum) + quantiles
+    }
+    _ -> pb_attrs(7, attrs, -1) + times + pb_double(4, p.value) + exemplars
+  }
+}
+
+fn buckets_proto(offset: Int, counts: List[Int]) -> Bytes {
+  var packed = pb_empty()
+  for c in counts {
+    packed = packed + pb_varint(c)
+  }
+  pb_sint(1, offset) + pb_message(2, packed)
+}
+
+fn otlp_exemplar_proto(ex: Exemplar) -> Bytes {
+  pb_fixed64(2, ex.at_ms * 1000000) + pb_double(3, ex.value) + pb_id(4, ex.span_id) + pb_id(5, ex.trace_id)
+}
+
+fn labels_as_attrs(labels: List[String]) -> List[Attribute] {
+  var out: List[Attribute] = []
+  var i = 0
+  while i + 1 < labels.len() {
+    out.push(text(labels[i], labels[i + 1]))
+    i += 2
+  }
+  out
+}
+
+// The same, as OTLP's JSON.
+fn metrics_json(o: Options, metrics: List[OtlpMetric]) -> String {
+  let resource = attributes_json(resource_of(o), -1, -1)
+  var all = ""
+  for m in metrics {
+    var points = ""
+    for p in m.points {
+      points = points + (if points == "" { "" } else { "," }) + point_json(m.data, p)
+    }
+    let key = match m.data {
+      "exponential_histogram" -> "exponentialHistogram"
+      _ -> m.data
+    }
+    var data = '{"dataPoints":[' + points + "]"
+    if m.temporality > 0 {
+      data = data + ',"aggregationTemporality":' + "{m.temporality}"
+    }
+    if m.data == "sum" {
+      data = data + ',"isMonotonic":' + (if m.monotonic { "true" } else { "false" })
+    }
+    let one = '{"name":' + json.encode(m.name) + ',"description":' + json.encode(m.description) + ',"unit":' + json.encode(m.unit) + ',"' + key + '":' + data + "}}"
+    all = all + (if all == "" { "" } else { "," }) + one
+  }
+  '{"resourceMetrics":[{"resource":{"attributes":[' + resource.json + ']},"scopeMetrics":[{"scope":{"name":"observe","version":"0.1.0"},"metrics":[' + all + ']}]}]}'
+}
+
+fn point_json(data: String, p: OtlpPoint) -> String {
+  var out = '{"attributes":[' + attributes_json(labels_as_attrs(p.labels), -1, -1).json + '],"startTimeUnixNano":"' + "{p.start_ns}" + '","timeUnixNano":"' + "{p.time_ns}" + '"'
+  match data {
+    "histogram" -> {
+      out = out + ',"count":"' + "{p.count}" + '","sum":' + double_json(p.sum) + ',"bucketCounts":[' + ints_json(p.counts) + '],"explicitBounds":[' + doubles_json(p.bounds) + "]"
+    }
+    "exponential_histogram" -> {
+      out = out + ',"count":"' + "{p.count}" + '","sum":' + double_json(p.sum) + ',"scale":' + "{p.scale}" + ',"zeroCount":"' + "{p.zero_count}" + '"'
+      out = out + ',"positive":{"offset":' + "{p.positive_offset}" + ',"bucketCounts":[' + ints_json(p.positive) + ']},"negative":{"offset":' + "{p.negative_offset}" + ',"bucketCounts":[' + ints_json(p.negative) + ']},"zeroThreshold":' + double_json(p.zero_threshold)
+    }
+    "summary" -> {
+      var q = ""
+      var i = 0
+      while i < p.quantiles.len() {
+        q = q + (if q == "" { "" } else { "," }) + '{"quantile":' + double_json(p.quantiles[i]) + ',"value":' + double_json(p.values[i]) + "}"
+        i += 1
+      }
+      out = out + ',"count":"' + "{p.count}" + '","sum":' + double_json(p.sum) + ',"quantileValues":[' + q + "]"
+    }
+    _ -> out = out + ',"asDouble":' + double_json(p.value)
+  }
+  if p.exemplars.len() > 0 {
+    var e = ""
+    for ex in p.exemplars {
+      e = e + (if e == "" { "" } else { "," }) + '{"timeUnixNano":"' + "{ex.at_ms * 1000000}" + '","asDouble":' + double_json(ex.value) + ',"spanId":"' + ex.span_id + '","traceId":"' + ex.trace_id + '"}'
+    }
+    out = out + ',"exemplars":[' + e + "]"
+  }
+  out + "}"
+}
+
+// A double in OTLP's JSON: infinity and NaN as text.
+fn double_json(x: Float) -> String {
+  if x.is_nan() {
+    return '"NaN"'
+  }
+  if x > 1.7976931348623157e308 {
+    return '"Infinity"'
+  }
+  if x < -1.7976931348623157e308 {
+    return '"-Infinity"'
+  }
+  "{x}"
+}
+
+fn doubles_json(xs: List[Float]) -> String {
+  var out: List[String] = []
+  for x in xs {
+    out.push(double_json(x))
+  }
+  out.join(",")
+}
+
+// 64-bit counts, as OTLP's JSON writes them: as text.
+fn ints_json(xs: List[Int]) -> String {
+  var out: List[String] = []
+  for x in xs {
+    out.push('"' + "{x}" + '"')
+  }
+  out.join(",")
 }

@@ -426,12 +426,12 @@ fn test_a_partial_success_counts_the_rejected_spans() {
 }
 
 fn test_partial_success_counts_are_read_as_text_or_numbers() {
-  assert_eq(observe.rejected_spans('{"partialSuccess":{"rejectedSpans":"7"}}'), 7)
-  assert_eq(observe.rejected_spans('{"partialSuccess":{"rejectedSpans":4}}'), 4)
-  assert_eq(observe.rejected_spans('{"partialSuccess":{}}'), 0)
-  assert_eq(observe.rejected_spans('{}'), 0)
-  assert_eq(observe.rejected_spans(""), 0)
-  assert_eq(observe.rejected_spans('{"partialSuccess":{"rejectedSpans":true}}'), 0)
+  assert_eq(observe.rejected_of('{"partialSuccess":{"rejectedSpans":"7"}}'), 7)
+  assert_eq(observe.rejected_of('{"partialSuccess":{"rejectedSpans":4}}'), 4)
+  assert_eq(observe.rejected_of('{"partialSuccess":{}}'), 0)
+  assert_eq(observe.rejected_of('{}'), 0)
+  assert_eq(observe.rejected_of(""), 0)
+  assert_eq(observe.rejected_of('{"partialSuccess":{"rejectedSpans":true}}'), 0)
 }
 
 // ---------------------------------------------------------------- the queue
@@ -890,4 +890,104 @@ fn test_tracing_can_be_turned_off() -> ! {
   env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")?
   env.set("OTEL_SDK_DISABLED", "TRUE")?
   assert(not observe.trace_from_env())
+}
+
+// ---------------------------------------------------------------- database statements
+
+fn select_attrs() -> List[String] {
+  ["db.system.name", "postgresql", "db.namespace", "shop", "db.operation.name", "SELECT", "db.query.text", "select * from orders where city = $1", "server.address", "db.montreal.local", "server.port", "5432"]
+}
+
+fn test_a_database_statement_becomes_a_client_span() {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54363, 200, got, ready)
+  started(ready)
+  assert(observe.trace_with("http://127.0.0.1:54363", json("shop")))
+
+  let outer = observe.span("checkout")
+  let token = observe.db_start(select_attrs())
+  // The statement's span is the current one while it runs.
+  let during = observe.traceparent() ?? ""
+  assert(during.starts_with("00-{outer.trace_id}-"))
+  assert(not during.contains(outer.span_id))
+  observe.db_end(token, ["db.response.returned_rows", "3"])
+  assert_eq(observe.traceparent() ?? "", "00-{outer.trace_id}-{outer.span_id}-01")
+  outer.end()
+
+  // Its duration, by the conventions' attributes, with OpenTelemetry's
+  // buckets.
+  let page = observe.metrics_text()
+  assert(page.contains("# HELP db_client_operation_duration_seconds Time a database statement took, in seconds.\n"))
+  assert(page.contains('db_client_operation_duration_seconds_count{db_system_name="postgresql",db_namespace="shop",db_operation_name="SELECT",server_address="db.montreal.local",server_port="5432"} 1' + "\n"))
+  assert(page.contains('db_client_operation_duration_seconds_bucket{db_system_name="postgresql",db_namespace="shop",db_operation_name="SELECT",server_address="db.montreal.local",server_port="5432",le="0.001"}'))
+
+  if not delivered() {
+    return
+  }
+  let request = got.receive_within(patience(5000)) ?? panic("nothing arrived")
+  assert(request.contains('"parentSpanId":"' + outer.span_id + '","flags":257,"name":"SELECT shop","kind":3'))
+  assert(request.contains('{"key":"db.query.text","value":{"stringValue":"select * from orders where city = $1"}}'))
+  assert(request.contains('{"key":"server.port","value":{"intValue":"5432"}}'))
+  assert(request.contains('{"key":"db.response.returned_rows","value":{"intValue":"3"}}'))
+}
+
+fn test_a_failed_statement_is_an_error_with_its_code() {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54364, 200, got, ready)
+  started(ready)
+  assert(observe.trace_with("http://127.0.0.1:54364", json("shop")))
+
+  let token = observe.db_start(["db.system.name", "postgresql", "db.namespace", "shop", "db.operation.name", "INSERT", "server.port", "not a port"])
+  observe.db_end(token, ["error.type", "23505", "db.response.status_code", "23505", "error.message", "postgres: duplicate key [23505]"])
+  // It started the trace: ending it ended the trace.
+  assert(missing(observe.trace_id()))
+
+  assert(observe.metrics_text().contains('db_client_operation_duration_seconds_count{db_system_name="postgresql",db_namespace="shop",db_operation_name="INSERT",server_port="not a port",db_response_status_code="23505",error_type="23505"} 1' + "\n"))
+
+  if not delivered() {
+    return
+  }
+  let request = got.receive_within(patience(5000)) ?? panic("nothing arrived")
+  assert(request.contains('"name":"INSERT shop","kind":3'))
+  assert(request.contains('{"key":"error.type","value":{"stringValue":"23505"}}'))
+  assert(request.contains('{"key":"db.response.status_code","value":{"stringValue":"23505"}}'))
+  // A port that isn't a number stays text.
+  assert(request.contains('{"key":"server.port","value":{"stringValue":"not a port"}}'))
+  assert(request.contains('"name":"exception","attributes":[{"key":"exception.type","value":{"stringValue":"23505"}},{"key":"exception.message","value":{"stringValue":"postgres: duplicate key [23505]"}}]'))
+  assert(request.contains('"status":{"code":2,"message":"postgres: duplicate key [23505]"}'))
+  // The message is the status, not an attribute.
+  assert(not request.contains('"key":"error.message"'))
+}
+
+fn missing(v: String?) -> Bool {
+  match v {
+    some(_) -> false
+    none -> true
+  }
+}
+
+// The name of the span db_start begins for `attrs`.
+fn named(attrs: List[String]) -> String {
+  let token = observe.db_start(attrs)
+  observe.db_end(token, [])
+  token.split('"name":"')[1].split('"')[0]
+}
+
+fn test_a_statement_s_name_follows_the_conventions() {
+  assert_eq(named(["db.operation.name", "SELECT", "db.namespace", "shop"]), "SELECT shop")
+  assert_eq(named(["db.operation.name", "SELECT"]), "SELECT")
+  assert_eq(named(["db.namespace", "shop"]), "shop")
+  assert_eq(named(["db.system.name", "postgresql"]), "postgresql")
+  assert_eq(named([]), "database")
+  assert(missing(observe.trace_id()))
+}
+
+fn test_a_token_that_isn_t_one_is_ignored() {
+  let s = observe.span("work")
+  observe.db_end("not a token", ["error.type", "Failed"])
+  // Nothing changed: the current span is still the same.
+  assert_eq(observe.traceparent() ?? "", "00-{s.trace_id}-{s.span_id}-01")
+  s.end()
 }

@@ -1,0 +1,47 @@
+// The postgres package's statements, traced by observe.db_start and
+// observe.db_end, against a real PostgreSQL, with the spans going to a
+// real OpenTelemetry Collector. ../../test.sh runs it and checks what the
+// collector received.
+
+import env
+import fs
+import observe
+import postgres
+
+fn main() -> ! {
+  let url = env.get("DATABASE_URL") ?? panic("DATABASE_URL is not set")
+  observe.trace_from_env()
+
+  let db = postgres.pool(url, 2)?.traced(observe.db_start, observe.db_end)
+  let report = observe.span("nightly report")
+
+  // A transaction: BEGIN, its statements and COMMIT are each a span.
+  db.transaction(fn(tx: postgres.Conn) -> ! {
+    tx.run("create table if not exists stores (city text primary key, sales int)")?
+    tx.exec("insert into stores values ($1, $2), ($3, $4) on conflict do nothing", ["Montreal", "1200", "Quebec", "800"])?
+  })?
+
+  // A query, a prepared statement and a COPY.
+  let rows = db.query("select city, sales from stores order by city", [])?
+  let mine = db.acquire()?
+  let top = mine.prepare("select city from stores where sales > $1")?
+  let _ = top.fetch(["1000"])?
+  mine.close()
+  let csv = db.copy_out("copy stores to stdout with (format csv)")?
+
+  // A statement that fails: its span is an error, with the SQLSTATE.
+  let twice: Int! = db.exec("insert into stores values ($1, $2)", ["Montreal", "1"])
+  match twice {
+    ok(_) -> panic("the second Montreal should have been refused")
+    err(e) -> print("refused as expected: {e.message}")
+  }
+
+  report.end()
+  fs.write("metrics-db.txt", observe.metrics_text())?
+  db.close()
+
+  if not observe.flush() {
+    panic("the spans didn't reach the collector")
+  }
+  print("trace {report.trace_id}: {rows.len()} stores, {csv.split("\n").len() - 1} lines copied, spans sent")
+}

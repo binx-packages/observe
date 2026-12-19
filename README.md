@@ -1,6 +1,6 @@
 # observe
 
-Prometheus metrics and OpenTelemetry traces for [BinX](https://github.com/binx-lang/compiler) programs, written in BinX.
+Prometheus metrics, and OpenTelemetry traces, metrics and logs, for [BinX](https://github.com/binx-lang/compiler) programs, written in BinX.
 
 ```sh
 binx add github.com/binx-packages/observe
@@ -12,7 +12,7 @@ import observe
 
 fn main() {
   observe.serve_metrics(9464)        // Prometheus scrapes :9464/metrics
-  observe.trace_from_env()           // OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318
+  observe.from_env()                 // OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318
   http.serve(8080, observe.wrap(app))
 }
 ```
@@ -22,9 +22,10 @@ That's enough for a service to pass an SRE checklist on its first day:
 - **Every request is measured:** a server span joined to the caller's trace (W3C `traceparent`), and Prometheus's `http_server_requests_total` and `http_server_request_duration_seconds`, by method, route and status.
 - **The program's own health:** processes alive, started, crashed and stopped, processes waiting for a turn, memory and uptime, straight from BinX's scheduler. Most languages can't show these without an agent.
 - **A trace follows the work into every process** a request starts, with nothing to pass along: no `context` parameter on every function.
-- **Your own metrics:** counters, gauges, histograms (classic and native) and summaries, with labels, exemplars linking them to traces, and a Pushgateway for jobs that end.
-- **Never in the way:** if the collector is down, spans are retried, then dropped and counted. The program never waits on it and never stops because of it.
-- **Checked against the real tools:** every line is run by the tests, which also run under 50 process orders and a network that fails. Then the spans go to a real OpenTelemetry Collector, and a real Prometheus scrapes the metrics in each of its three formats.
+- **Your own metrics:** counters, gauges, histograms (classic and native) and summaries, with labels, exemplars linking them to traces, and a Pushgateway for jobs that end. Prometheus scrapes them, and they can also go to any OTLP backend.
+- **Logs tied to traces:** a log line written inside a span carries its trace and span ids, so a trace shows its logs and a log line opens its trace.
+- **Never in the way:** if the collector is down, spans, metrics and log records are retried, then dropped and counted. The program never waits on it and never stops because of it.
+- **Checked against the real tools:** every line is run by the tests, which also run under 50 process orders and a network that fails. Then spans, metrics and log records go to a real OpenTelemetry Collector in seven ways, and a real Prometheus scrapes the metrics in each of its three formats.
 
 An example: [examples/shop.bx](examples/shop.bx).
 
@@ -42,11 +43,15 @@ An example: [examples/shop.bx](examples/shop.bx).
 - [Traces](#traces)
 - [Attributes, events and links](#attributes-events-and-links)
 - [Calling other services](#calling-other-services)
+- [Database statements](#database-statements)
 - [Baggage](#baggage)
 - [Sending traces](#sending-traces)
 - [What the collector is told about the program](#what-the-collector-is-told-about-the-program)
 - [Limits](#limits)
 - [Sampling](#sampling)
+- [Metrics over OTLP](#metrics-over-otlp)
+- [Logs](#logs)
+- [Everything from the environment](#everything-from-the-environment)
 - [When the collector fails](#when-the-collector-fails)
 - [How it works](#how-it-works)
 - [Tests](#tests)
@@ -291,6 +296,23 @@ s.end()
 
 `traceparent` is read exactly as [W3C Trace Context](https://www.w3.org/TR/trace-context/) says: version `00` with its exact length, a later version by its first four fields, and version `ff`, upper-case hex or all-zero ids refused.
 
+## Database statements
+
+`observe.db_start` and `observe.db_end` are the pair of functions a database client calls around each statement. The [postgres package](https://github.com/binx-packages/postgres#tracing) takes them, as Go's pgx takes a tracer (otelpgx):
+
+```
+let db = postgres.pool(url, 10)?.traced(observe.db_start, observe.db_end)
+```
+
+Each statement then becomes:
+
+- **A client span** in the current trace, named as OpenTelemetry's database conventions say (`SELECT shop`: the operation and the database), with `db.system.name`, `db.namespace`, `db.operation.name`, `db.query.text`, `server.address`, `server.port` and `db.response.returned_rows`. A failed one is an error, with `error.type` and `db.response.status_code` (the SQLSTATE, like `23505`) and an `exception` event.
+- **A value of `db_client_operation_duration_seconds`**, a histogram with the same labels (`db_system_name`, `db_namespace`, `db_operation_name`, `server_address`, `server_port`, and `error_type` for failures), in OpenTelemetry's buckets, 1 ms to 10 s. Its exemplars point at the statement's span.
+
+**What's never sent:** the values. `db.query.text` is the SQL with its `$1`, `$2`; the values given for them stay out, and so does PostgreSQL's error detail, which quotes them ("Key (email)=(...) already exists"). `test.sh` checks both against a real PostgreSQL and a real Collector.
+
+**Another client** can use the same pair: `db_start` takes OpenTelemetry's attribute names and values in pairs and gives a token; `db_end` takes the token and what happened, in pairs (`db.response.returned_rows`, or `error.type`, `db.response.status_code` and `error.message`).
+
 ## Baggage
 
 Values that go with every call and message, to every service down the line: a tenant, a customer tier, a test flag. They're [W3C Baggage](https://www.w3.org/TR/baggage/), so services in other languages read them too.
@@ -393,9 +415,100 @@ For the other ways OpenTelemetry samples, `observe.sampler(name, ratio)`, with t
 
 An unknown name changes nothing, and gives `false`. Remote samplers (`jaeger_remote`) aren't supported.
 
+## Metrics over OTLP
+
+Prometheus scrapes the metrics page. A backend that takes OTLP and doesn't scrape (Grafana Cloud, Honeycomb, Datadog, New Relic, the Collector's own pipelines) gets the same metrics pushed to it:
+
+```
+observe.metrics_to("http://collector:4318", "orders")    // every minute, or:
+observe.metrics_from_env()
+```
+
+They go to the address's `/v1/metrics`, the same ways spans do (protobuf, JSON, gzip, gRPC, HTTPS), every minute, as OpenTelemetry's periodic reader sends them. The Prometheus page keeps working: it's the same registry. `observe.flush()` sends them at once too (and `observe.flush_metrics()` only them).
+
+What each becomes, by OpenTelemetry's rules for Prometheus metrics:
+
+| Prometheus | OTLP |
+|---|---|
+| A counter `orders_total` | A monotonic sum `orders` (the `_total` goes, as in OpenMetrics), with its exemplar |
+| A gauge | A gauge |
+| A histogram | A histogram: each bucket's own count, `+Inf` last, and each bucket's exemplar |
+| A native histogram | An exponential histogram, at the same scale (Prometheus's bucket key `k` is OpenTelemetry's index `k - 1`) |
+| A summary | A summary, with its quantiles |
+| `watch_gauge`, `watch_counter`, the program's own | Read when sent: a gauge, or a monotonic sum |
+
+A name ending in `_seconds` gets the unit `s`, in `_bytes` the unit `By`. Labels become attributes; the start time is when the series was made.
+
+`observe.metrics_with(endpoint, options, interval_ms, temporality)` chooses how often, and the temporality:
+
+| Temporality | Counters and histograms are sent as |
+|---|---|
+| `"cumulative"` (the default) | Their totals since they were made. What Prometheus, Grafana and most backends want. |
+| `"delta"` | What changed since the last send: Datadog and New Relic prefer it. Gauges stay as they are. |
+| `"lowmemory"` | Delta for the ones you update, cumulative for those read when sent (OpenTelemetry's own choice of the name). |
+
+A native histogram that changed its scale since the last send (it had too many buckets) is sent whole, from when it was made, since the two can't be subtracted. A counter read when sent that went down (its source started again) sends its new value.
+
+| Variable | What it does |
+|---|---|
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | The full address for metrics; otherwise `OTEL_EXPORTER_OTLP_ENDPOINT` + `/v1/metrics`. |
+| `OTEL_METRIC_EXPORT_INTERVAL` | How often, in ms (60000). |
+| `OTEL_METRIC_EXPORT_TIMEOUT` | The longest one send may take, retries included, in ms (30000). |
+| `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` | `cumulative`, `delta` or `lowmemory`. |
+| `OTEL_EXPORTER_OTLP_METRICS_HEADERS`, `_CERTIFICATE`, `_TIMEOUT`, `_PROTOCOL`, `_COMPRESSION` | As for traces; the general `OTEL_EXPORTER_OTLP_*` ones otherwise. |
+| `OTEL_METRICS_EXPORTER` | `none`: metrics aren't pushed (the Prometheus page still works). |
+
+Points that arrived are counted as `observe_metric_points_exported_total`, the others as `observe_metric_points_dropped_total`, by why.
+
+## Logs
+
+```
+observe.info("order shipped")
+observe.warn("payment retried")
+observe.log_with("error", "card declined", [observe.text("city", "montreal"), observe.int("cents", 4599)])
+observe.log_failure(e)       // a failure, with exception.type and exception.message
+```
+
+Levels are OpenTelemetry's (and Go's `slog`): `trace`, `debug`, `info`, `warn`, `error`, `fatal`, with severity numbers 1, 5, 9, 13, 17 and 21. `observe.log_level("warn")` skips anything less severe; the default is `info`. Like `trace_to`, call it in `main`: processes started afterwards inherit it. A level by another name (`"notice"`) is always written, with its name upper-cased and no number. (There's no `observe.error`: `error` is BinX's own.)
+
+A record written inside a span carries the span's trace and span ids, so the collector links it to its trace, in every process the request started.
+
+**Where records go.** Without an exporter, each is printed as a line, in the form of Go's `slog` text handler:
+
+```
+time=2026-12-19T14:07:05.123Z level=WARN msg="card retried" city=montreal tries=2 trace_id=4bf92f3577b34da6a3ce929d0e0e4736 span_id=00f067aa0ba902b7
+```
+
+With one, they go to the collector instead, in batches, the way spans do:
+
+```
+observe.logs_to("http://collector:4318", "orders")    // or:
+observe.logs_from_env()
+```
+
+They go to `/v1/logs`, the same ways spans do. OpenTelemetry's batch log processor's defaults: a batch every second, at most 512 records in one, 2048 waiting (past that, new ones are dropped and counted). `observe.flush()` sends them too (and `observe.flush_logs()` only them).
+
+| Variable | What it does |
+|---|---|
+| `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` | The full address for logs; otherwise `OTEL_EXPORTER_OTLP_ENDPOINT` + `/v1/logs`. |
+| `OTEL_BLRP_SCHEDULE_DELAY`, `OTEL_BLRP_EXPORT_TIMEOUT`, `OTEL_BLRP_MAX_QUEUE_SIZE`, `OTEL_BLRP_MAX_EXPORT_BATCH_SIZE` | The batches (1000, 30000, 2048, 512). |
+| `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT`, `OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT` | A record's attributes, at most, and their length (the general `OTEL_ATTRIBUTE_*` ones otherwise). The message is cut to the same length. |
+| `OTEL_EXPORTER_OTLP_LOGS_HEADERS`, `_CERTIFICATE`, `_TIMEOUT`, `_PROTOCOL`, `_COMPRESSION` | As for traces. |
+| `OTEL_LOGS_EXPORTER` | `none`: records are printed, not sent. |
+
+Records that arrived are counted as `observe_log_records_exported_total`, the others as `observe_log_records_dropped_total`, by why.
+
+## Everything from the environment
+
+```
+observe.from_env()
+```
+
+starts traces, metrics and logs, each if the environment asks for it, as Go's `autoexport` does: `OTEL_EXPORTER_OTLP_ENDPOINT` sends all three, `OTEL_TRACES_EXPORTER=none`, `OTEL_METRICS_EXPORTER=none` or `OTEL_LOGS_EXPORTER=none` turns one off, and `OTEL_SDK_DISABLED=true` all of them. It gives `true` if any started. `observe.flush()` and `observe.shutdown()` cover all three.
+
 ## When the collector fails
 
-The program never waits for the collector and never stops because of it:
+The program never waits for the collector and never stops because of it. What follows is said of spans; metrics and log records are sent and retried the same way, and counted under their own names.
 
 - **Memory stays bounded.** A separate process sends the batches, so spans keep being taken while one is on its way. At most `max_queue` (2048) wait; past that, new spans are dropped and counted as `observe_spans_dropped_total{reason="queue full"}`. A slow or absent collector costs a fixed amount of memory, never a growing one.
 - **Retries follow OTLP's rules.** A connection that fails or breaks, an answer cut short, and HTTP 429, 502, 503 and 504 are tried again. The wait is `Retry-After` when the collector gives one; otherwise 5 s, growing by half each time up to 30 s, each wait 50% shorter or longer at random, so many programs don't retry at the same moment. All tries together take at most 30 s (`OTEL_BSP_EXPORT_TIMEOUT`).
@@ -407,14 +520,14 @@ The program never waits for the collector and never stops because of it:
 ## How it works
 
 - **Metrics** are kept by one process, the registry, started the first time a metric is used. Every other process sends its counts there through a named channel. BinX processes share no memory, so there's no lock to wait on, and a count costs about the same as sending one message.
-- **Spans** go to another process, the exporter, which keeps them in a bounded queue and hands batches to a third, the sender, which does the network work. Your request never waits for either.
+- **Spans** go to another process, the exporter, which keeps them in a bounded queue and hands batches to a third, the sender, which does the network work. Your request never waits for either. **Log records** have an exporter and a sender of their own, so a flood of logs never delays spans. **Metrics over OTLP** come from a third exporter, which asks the registry for every metric at each interval.
 - **Ids** come from `math.random`, as OpenTelemetry's SDKs use a fast generator (ids must be unique, not secret). Under `binx test --seed`, they're the same in every run, so a replayed test samples the same traces.
 - **The current trace** is a set of process values (`observe.trace`, `observe.span`, `observe.sampled`, `observe.tracestate`), visible in `process.values()`.
-- **gRPC** is a small HTTP/2 client in the package, for the one call OTLP makes (`TraceService/Export`): flow control, settings, pings and goaway, HPACK (with Huffman and its tables) to read the answer, gzip in gRPC's framing, and gRPC's retry rules (`UNAVAILABLE` and the other temporary codes; `RESOURCE_EXHAUSTED` only when the server says when, with RetryInfo, as Go's exporter does).
+- **gRPC** is a small HTTP/2 client in the package, for the calls OTLP makes (`TraceService`, `MetricsService` and `LogsService/Export`): flow control, settings, pings and goaway, HPACK (with Huffman and its tables) to read the answer, gzip in gRPC's framing, and gRPC's retry rules (`UNAVAILABLE` and the other temporary codes; `RESOURCE_EXHAUSTED` only when the server says when, with RetryInfo, as Go's exporter does).
 - **Protobuf** is written by the package itself, field by field from OTLP's `.proto` files: no code generator, no library. Compression is BinX's `gzip` module.
-- No C code: everything is BinX over `net`, `tls`, `json` and `gzip`. The package needs the `network` permission, and `env` for `trace_from_env`.
+- No C code: everything is BinX over `net`, `tls`, `json` and `gzip`. The package needs the `network` permission, and `env` for the `*_from_env` functions.
 
-Not yet: sending metrics over OTLP (use Prometheus's scrape, or the Collector's Prometheus receiver), logs over OTLP, and spans for outgoing HTTP calls made for you (BinX's standard library has no HTTP client yet: use `client_span` and `headers`).
+Not yet: spans for outgoing HTTP calls made for you (BinX's standard library has no HTTP client yet: use `client_span` and `headers`).
 
 ## Tests
 
@@ -422,11 +535,12 @@ Not yet: sending metrics over OTLP (use Prometheus's scrape, or the Collector's 
 ./test.sh
 ```
 
-1. The tests, with every line of the package run (`binx test --coverage --min 100`): metrics in their three formats (protobuf read back field by field), summaries' error bounds over 10,000 values, native histograms against 16 built by Go's own client, a pretend Pushgateway, spans and W3C trace context, protobuf byte by byte (and a batch read back field by field), HPACK against header blocks from Go's own encoder, whole HTTP/2 conversations scripted frame by frame, and sending spans to pretend collectors over HTTP and HTTPS that answer, fail, stay silent or aren't HTTP.
+1. The tests, with every line of the package run (`binx test --coverage --min 100`): metrics in their three formats (protobuf read back field by field), summaries' error bounds over 10,000 values, native histograms against 16 built by Go's own client, a pretend Pushgateway, spans and W3C trace context, protobuf byte by byte (and a batch read back field by field), HPACK against header blocks from Go's own encoder, whole HTTP/2 conversations scripted frame by frame, sending spans to pretend collectors over HTTP and HTTPS that answer, fail, stay silent or aren't HTTP, and log records and metrics over OTLP (every kind of metric, read back from protobuf; the three temporalities; the environment).
 2. The same tests under 50 orders of their processes, then 50 more with a network that delays, splits, breaks and refuses (`binx test --seeds 50 --faults all`). Each failure replays with its seed.
-3. A small shop sends its spans to a **real OpenTelemetry Collector** (Docker) five times: as protobuf, gzipped protobuf, gzipped JSON, gRPC and gzipped gRPC. The script checks every span: trace and parent ids, kinds, attributes, the error status.
+3. A small shop sends its spans, metrics and log records to a **real OpenTelemetry Collector** (Docker) seven times: as protobuf, gzipped protobuf, gzipped JSON, gRPC, gzipped gRPC, HTTPS and gRPC over TLS. The script checks every span (trace and parent ids, kinds, attributes, the error status), every kind of metric (sum, gauge, histogram, exponential histogram, summary) and the log record with its severity and attributes.
 4. Its `/metrics` page goes through **Prometheus's `promtool check metrics`**, which must find no problem.
-5. A **real Prometheus** scrapes another program three times over, in protobuf, OpenMetrics and plain text, and the script checks what it stored from each: counters, histograms, the native histogram and its median, summaries' percentiles, gauges, exemplars linked to their traces. The program also pushes to a **real Pushgateway**, which must show its group.
+5. The **postgres package's statements**, traced by `db_start` and `db_end`, against a **real PostgreSQL**: a transaction, a query, a prepared statement, a COPY and a refused insert must each reach the Collector as a span in the program's trace, with no value in any of them, and be measured.
+6. A **real Prometheus** scrapes another program three times over, in protobuf, OpenMetrics and plain text, and the script checks what it stored from each: counters, histograms, the native histogram and its median, summaries' percentiles, gauges, exemplars linked to their traces. The program also pushes to a **real Pushgateway**, which must show its group.
 
 CI runs it on every change, with the pinned versions and the latest ones of the Collector and Prometheus, and once a week.
 

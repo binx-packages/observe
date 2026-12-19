@@ -1,6 +1,7 @@
 # The OpenTelemetry Collector of test.sh: receives OTLP over HTTP (JSON or
 # protobuf) and gRPC, plain and over TLS (with the test certificate in this
-# folder), and prints every span in full, for the script to check.
+# folder), and prints every span, metric and log record in full, for the
+# script to check.
 receivers:
   otlp:
     protocols:
@@ -28,5 +29,11 @@ exporters:
 service:
   pipelines:
     traces:
+      receivers: [otlp, otlp/tls]
+      exporters: [debug]
+    metrics:
+      receivers: [otlp, otlp/tls]
+      exporters: [debug]
+    logs:
       receivers: [otlp, otlp/tls]
       exporters: [debug]

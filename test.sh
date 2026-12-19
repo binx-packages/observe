@@ -2,18 +2,20 @@
 # Runs the package's tests, with every line required (100% coverage), then
 # checks it against the real tools, in Docker: spans sent to a real
 # OpenTelemetry Collector, a real Prometheus server scraping a BinX
-# program (OpenMetrics, gzip, exemplars), a real Pushgateway, and the
-# /metrics pages checked by Prometheus's own promtool.
+# program (OpenMetrics, gzip, exemplars), a real Pushgateway, the
+# /metrics pages checked by Prometheus's own promtool, and the postgres
+# package's statements traced against a real PostgreSQL.
 # ./test.sh [binx test arguments]
 #
-# Versions: OTEL_COLLECTOR=0.142.0, PROMETHEUS=v3.8.1 and
-# PUSHGATEWAY=v1.11.2 by default.
+# Versions: OTEL_COLLECTOR=0.142.0, PROMETHEUS=v3.8.1, PUSHGATEWAY=v1.11.2
+# and POSTGRES=17 by default.
 set -eu
 cd "$(dirname "$0")"
 
 collector_version=${OTEL_COLLECTOR:-0.142.0}
 prometheus_version=${PROMETHEUS:-v3.8.1}
 pushgateway_version=${PUSHGATEWAY:-v1.11.2}
+postgres_version=${POSTGRES:-17}
 
 # The tests: pretend collectors in the tests themselves, every line run.
 binx test --coverage --min 100 "$@"
@@ -38,14 +40,15 @@ docker run -d --name "$name" -p 127.0.0.1:54318:4318 -p 127.0.0.1:54317:4317 \
   "otel/opentelemetry-collector:$collector_version" >/dev/null
 prom=binx-observe-prometheus
 gateway=binx-observe-pushgateway
+pg=binx-observe-postgres
 shop=""
 cleanup() {
   if [ -n "$shop" ]; then
     kill "$shop" 2>/dev/null
     wait "$shop" 2>/dev/null || true
   fi
-  docker rm -f "$name" "$prom" "$gateway" >/dev/null 2>&1
-  rm -f integration/metrics.txt integration/metrics-prometheus.txt integration/shop.log
+  docker rm -f "$name" "$prom" "$gateway" "$pg" >/dev/null 2>&1
+  rm -f integration/metrics.txt integration/metrics-prometheus.txt integration/shop.log integration/db/metrics-db.txt
 }
 trap cleanup EXIT
 i=0
@@ -78,7 +81,9 @@ echo "integration/check.bx (OpenTelemetry Collector $collector_version)"
 sleep 1
 logs=$(docker logs "$name" 2>&1)
 expect() {
-  if ! printf '%s\n' "$logs" | grep -q -- "$1"; then
+  # grep -c reads it all (grep -q stops at the first match, and printf then
+  # writes into a closed pipe).
+  if [ "$(printf '%s\n' "$logs" | grep -c -- "$1")" -eq 0 ]; then
     echo "  the collector didn't receive: $1"
     printf '%s\n' "$logs" | tail -80
     exit 1
@@ -124,6 +129,85 @@ echo "  ok: protobuf, gzipped protobuf, gzipped JSON, gRPC, gzipped gRPC, HTTPS 
 spans=$(printf '%s\n' "$logs" | grep -c '^Span #' || true)
 [ "$spans" -ge 28 ] || { echo "  expected 28 spans, the collector got $spans"; exit 1; }
 echo "  ok: $spans spans"
+
+# Metrics and log records, over the same seven ways.
+expect 'Metric #0'
+expect 'Name: orders$'
+expect 'Description: Orders taken, by city.'
+expect 'DataType: Sum'
+expect 'IsMonotonic: true'
+expect 'AggregationTemporality: Cumulative'
+expect 'Name: basket_dollars'
+expect 'DataType: Histogram'
+expect 'ExplicitBounds #2: 100.000000'
+expect 'Name: upload_bytes'
+expect 'DataType: ExponentialHistogram'
+expect 'Name: lookup_seconds'
+expect 'DataType: Summary'
+expect 'QuantileValue #0: Quantile 0.500000, Value 0.250000'
+expect 'Name: kitchen_open'
+expect 'DataType: Gauge'
+expect 'Name: binx_processes_started'
+expect '-> city: Str(montreal)'
+expect 'LogRecord #0'
+expect 'SeverityText: WARN'
+expect 'SeverityNumber: Warn(13)'
+expect 'Body: Str(card retried)'
+expect 'tries: Int(2)'
+records=$(printf '%s\n' "$logs" | grep -c 'Body: Str(card retried)' || true)
+[ "$records" -eq 7 ] || { echo "  expected the log record from all 7 runs, the collector got $records"; exit 1; }
+counters=$(printf '%s\n' "$logs" | grep -c -- '-> Name: orders$' || true)
+[ "$counters" -eq 7 ] || { echo "  expected orders from all 7 runs, the collector got $counters"; exit 1; }
+echo "  ok: metrics and log records arrived all 7 ways"
+
+# ---------------------------------------------------------------- a real PostgreSQL
+
+# integration/db/db.bx runs statements of every kind through the postgres
+# package, traced by observe.db_start and observe.db_end: each must reach
+# the collector as a client span in the program's trace, and be measured.
+echo "integration/db/db.bx (PostgreSQL $postgres_version)"
+docker rm -f "$pg" >/dev/null 2>&1 || true
+docker run -d --name "$pg" -p 127.0.0.1:54432:5432 -e POSTGRES_PASSWORD=montreal \
+  -e POSTGRES_DB=shop "postgres:$postgres_version-alpine" >/dev/null
+i=0
+until docker exec "$pg" psql -qtA -h 127.0.0.1 -U postgres -d shop -c 'select 1' >/dev/null 2>&1; do
+  i=$((i + 1)); [ "$i" -gt 120 ] && { docker logs "$pg"; exit 1; }
+  sleep 0.5
+done
+out=$(cd integration/db && DATABASE_URL='postgres://postgres:montreal@127.0.0.1:54432/shop?sslmode=disable' \
+  OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:54318 OTEL_SERVICE_NAME=shop-db binx run db.bx)
+echo "  $out" | tail -1
+trace=$(printf '%s\n' "$out" | sed -n 's/^trace \([0-9a-f]*\):.*/\1/p')
+sleep 1
+logs=$(docker logs "$name" 2>&1 | sed -n '/service.name: Str(shop-db)/,$p')
+expect 'service.name: Str(shop-db)'
+expect 'Name           : nightly report'
+for op in BEGIN CREATE INSERT COMMIT SELECT COPY; do
+  expect "Name           : $op shop"
+done
+expect 'db.system.name: Str(postgresql)'
+expect 'db.namespace: Str(shop)'
+expect 'db.query.text: Str(select city, sales from stores order by city)'
+expect 'db.query.text: Str(select city from stores where sales > $1)'
+expect 'server.port: Int(54432)'
+expect 'db.response.returned_rows: Int(2)'
+expect 'error.type: Str(23505)'
+expect 'db.response.status_code: Str(23505)'
+expect 'Status message : postgres: duplicate key value'
+# Every statement's span is in the program's one trace: the report, then
+# BEGIN, CREATE, INSERT, COMMIT, the query, the prepared statement, COPY and
+# the refused INSERT.
+in_trace=$(printf '%s\n' "$logs" | grep -c "Trace ID       : $trace" || true)
+[ "$in_trace" -eq 9 ] || { echo "  expected 9 spans in trace $trace, found $in_trace"; exit 1; }
+echo "  ok: $in_trace spans in trace $trace"
+# The parameter (1000) and the values inserted never reach the collector.
+# Nor does a value quoted in an error's detail ("Key (city)=(Montreal)").
+if [ "$(printf '%s\n' "$logs" | grep -c "Str(1000)\|Montreal")" -gt 0 ]; then
+  echo "  a value reached the collector"; exit 1
+fi
+echo "  ok: no value in any span, not even in an error"
+grep -q 'db_client_operation_duration_seconds_count{db_system_name="postgresql",db_namespace="shop",db_operation_name="INSERT",server_address="127.0.0.1",server_port="54432",db_response_status_code="23505",error_type="23505"} 1' integration/db/metrics-db.txt
+echo "  ok: db_client_operation_duration_seconds, the failure by its SQLSTATE"
 
 # ---------------------------------------------------------------- promtool
 

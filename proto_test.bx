@@ -224,18 +224,18 @@ fn bytes(h: String) -> Bytes {
 
 fn test_a_protobuf_partial_success_is_read() {
   // partial_success { rejected_spans: 7, error_message: "x" }
-  assert_eq(observe.rejected_spans_proto(bytes("0a05" + "0807" + "1201" + "78")), 7)
-  assert_eq(observe.rejected_spans_proto(bytes("0a00")), 0)
-  assert_eq(observe.rejected_spans_proto(bytes("")), 0)
+  assert_eq(observe.rejected_of_proto(bytes("0a05" + "0807" + "1201" + "78")), 7)
+  assert_eq(observe.rejected_of_proto(bytes("0a00")), 0)
+  assert_eq(observe.rejected_of_proto(bytes("")), 0)
   // Unknown fields of every wire type are skipped.
-  assert_eq(observe.rejected_spans_proto(bytes("0801" + "11" + "0000000000000000" + "1d" + "00000000" + "0a02" + "0803")), 3)
+  assert_eq(observe.rejected_of_proto(bytes("0801" + "11" + "0000000000000000" + "1d" + "00000000" + "0a02" + "0803")), 3)
   // Broken: cut short, a length past the end, a varint that never ends,
   // a wire type that doesn't exist.
-  assert_eq(observe.rejected_spans_proto(bytes("0a05" + "08")), 0)
-  assert_eq(observe.rejected_spans_proto(bytes("11" + "0000")), 0)
-  assert_eq(observe.rejected_spans_proto(bytes("ffffffffffffffffffffff")), 0)
-  assert_eq(observe.rejected_spans_proto(bytes("0f")), 0)
-  assert_eq(observe.rejected_spans_proto(bytes("0a02" + "08")), 0)
+  assert_eq(observe.rejected_of_proto(bytes("0a05" + "08")), 0)
+  assert_eq(observe.rejected_of_proto(bytes("11" + "0000")), 0)
+  assert_eq(observe.rejected_of_proto(bytes("ffffffffffffffffffffff")), 0)
+  assert_eq(observe.rejected_of_proto(bytes("0f")), 0)
+  assert_eq(observe.rejected_of_proto(bytes("0a02" + "08")), 0)
 }
 
 // ---------------------------------------------------------------- sent to a collector

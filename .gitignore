@@ -8,3 +8,4 @@
 /.compiler/
 /integration/metrics-prometheus.txt
 /integration/shop.log
+/integration/db/metrics-db.txt
