@@ -41,3 +41,16 @@ cd testdata/nativegen && go run . > ../native-vectors.txt
 ## Prometheus
 
 `prometheus.yml` is the configuration of the Prometheus server `../test.sh` starts: it scrapes `integration/scrape.bx` three times, once in each format (protobuf, OpenMetrics and plain text), so Prometheus itself reads every page this package can serve.
+
+## OTLP vectors
+
+`otlp-vectors.txt` holds whole OTLP requests as **OpenTelemetry's official Go types** (`go.opentelemetry.io/proto/otlp` v1.12.0, marshalled by `google.golang.org/protobuf`) write them. `otlp_bytes_test.bx` builds the same requests with observe and requires the very same bytes. One request a line, `name|hex`:
+
+| Name | What it is |
+|---|---|
+| `traces` | Three spans: a server span with a remote parent, every attribute type, an event, a link and an error status; an internal span with nothing set; a client span past its attribute limit, with an Ok status |
+| `logs` | A record in a span with attributes, one outside any span, and one of an unknown level with an empty message |
+| `metrics` | A sum with an exemplar, a gauge at 0, a histogram, an exponential histogram and a summary |
+| `metrics_zeros` | The same kinds holding nothing, -0.0 and empty buckets: every field proto3 leaves out at 0, and the ones it still writes |
+
+`otlpgen/main.go` made them: `cd testdata/otlpgen && go run . > ../otlp-vectors.txt`.

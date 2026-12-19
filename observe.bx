@@ -5421,7 +5421,8 @@ fn logs_proto(t: Target, logs: List[LogRecord]) -> Bytes {
   for r in logs {
     let a = limit_attrs(r.attrs, t.o.attr_count)
     var out = pb_fixed64(1, r.time_ns) + pb_uint(2, r.severity) + pb_string(3, r.severity_text)
-    out = out + pb_message(5, pb_string(1, cut(r.body, t.o.attr_length)))
+    // The body is an AnyValue: its one field is written even when empty.
+    out = out + pb_message(5, scalar_proto("s", r.body, t.o.attr_length))
     out = out + pb_attrs(6, a.kept, t.o.attr_length) + pb_uint(7, a.dropped)
     if r.trace_id != "" {
       out = out + pb_fixed32(8, if r.sampled { 1 } else { 0 }) + pb_id(9, r.trace_id) + pb_id(10, r.span_id)
@@ -5872,9 +5873,16 @@ fn metrics_proto_otlp(o: Options, metrics: List[OtlpMetric]) -> Bytes {
   pb_message(1, resource + pb_message(2, scope + all))
 }
 
+/*
+  A point, as Go's protobuf library writes it: fields in the order of
+  their numbers, and a oneof (the value of a gauge or sum) after all the
+  others. A field holding 0 (or an empty list) is left out, except a
+  oneof's value and a histogram's sum, which is optional: those are always
+  written.
+*/
 fn point_proto(data: String, p: OtlpPoint) -> Bytes {
   let attrs = labels_as_attrs(p.labels)
-  let times = pb_fixed64(2, p.start_ns) + pb_fixed64(3, p.time_ns)
+  let times = pb_fixed64_set(2, p.start_ns) + pb_fixed64_set(3, p.time_ns)
   var exemplars = pb_empty()
   for ex in p.exemplars {
     exemplars = exemplars + pb_message(if data == "histogram" { 8 } else if data == "exponential_histogram" { 11 } else { 5 }, otlp_exemplar_proto(ex))
@@ -5889,21 +5897,21 @@ fn point_proto(data: String, p: OtlpPoint) -> Bytes {
       for b in p.bounds {
         bounds = bounds + pb_le(float_bits(b), 8)
       }
-      pb_attrs(9, attrs, -1) + times + pb_fixed64(4, p.count) + pb_double(5, p.sum) + pb_message(6, counts) + pb_message(7, bounds) + exemplars
+      times + pb_fixed64_set(4, p.count) + pb_double(5, p.sum) + pb_packed(6, counts) + pb_packed(7, bounds) + exemplars + pb_attrs(9, attrs, -1)
     }
     "exponential_histogram" -> {
-      pb_attrs(1, attrs, -1) + times + pb_fixed64(4, p.count) + pb_double(5, p.sum) + pb_sint(6, p.scale) + pb_fixed64(7, p.zero_count) + pb_message(8, buckets_proto(p.positive_offset, p.positive)) + pb_message(9, buckets_proto(p.negative_offset, p.negative)) + exemplars + pb_double(14, p.zero_threshold)
+      pb_attrs(1, attrs, -1) + times + pb_fixed64_set(4, p.count) + pb_double(5, p.sum) + pb_sint_set(6, p.scale) + pb_fixed64_set(7, p.zero_count) + pb_message(8, buckets_proto(p.positive_offset, p.positive)) + pb_message(9, buckets_proto(p.negative_offset, p.negative)) + exemplars + pb_double_set(14, p.zero_threshold)
     }
     "summary" -> {
       var quantiles = pb_empty()
       var i = 0
       while i < p.quantiles.len() {
-        quantiles = quantiles + pb_message(6, pb_double(1, p.quantiles[i]) + pb_double(2, p.values[i]))
+        quantiles = quantiles + pb_message(6, pb_double_set(1, p.quantiles[i]) + pb_double_set(2, p.values[i]))
         i += 1
       }
-      pb_attrs(7, attrs, -1) + times + pb_fixed64(4, p.count) + pb_double(5, p.sum) + quantiles
+      times + pb_fixed64_set(4, p.count) + pb_double_set(5, p.sum) + quantiles + pb_attrs(7, attrs, -1)
     }
-    _ -> pb_attrs(7, attrs, -1) + times + pb_double(4, p.value) + exemplars
+    _ -> times + exemplars + pb_attrs(7, attrs, -1) + pb_double(4, p.value)
   }
 }
 
@@ -5912,11 +5920,31 @@ fn buckets_proto(offset: Int, counts: List[Int]) -> Bytes {
   for c in counts {
     packed = packed + pb_varint(c)
   }
-  pb_sint(1, offset) + pb_message(2, packed)
+  pb_sint_set(1, offset) + pb_packed(2, packed)
 }
 
 fn otlp_exemplar_proto(ex: Exemplar) -> Bytes {
-  pb_fixed64(2, ex.at_ms * 1000000) + pb_double(3, ex.value) + pb_id(4, ex.span_id) + pb_id(5, ex.trace_id)
+  // The value is a oneof: last.
+  pb_fixed64_set(2, ex.at_ms * 1000000) + pb_id(4, ex.span_id) + pb_id(5, ex.trace_id) + pb_double(3, ex.value)
+}
+
+// proto3's rule for a plain field: written only when it isn't 0.
+fn pb_fixed64_set(field: Int, n: Int) -> Bytes {
+  if n == 0 { pb_empty() } else { pb_fixed64(field, n) }
+}
+
+fn pb_double_set(field: Int, x: Float) -> Bytes {
+  // Only +0.0 is left out: -0.0 has other bits, and proto3 writes it.
+  if float_bits(x) == 0 { pb_empty() } else { pb_double(field, x) }
+}
+
+fn pb_sint_set(field: Int, n: Int) -> Bytes {
+  if n == 0 { pb_empty() } else { pb_sint(field, n) }
+}
+
+// A packed repeated field: left out when the list is empty.
+fn pb_packed(field: Int, data: Bytes) -> Bytes {
+  if data.len() == 0 { pb_empty() } else { pb_message(field, data) }
 }
 
 fn labels_as_attrs(labels: List[String]) -> List[Attribute] {
