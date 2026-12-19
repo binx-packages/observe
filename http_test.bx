@@ -130,7 +130,7 @@ fn test_server_spans_carry_the_request_and_fail_on_5xx() {
   let _ = handler(request("/boom", ""))
   assert(observe.flush())
   let body = got.receive_within(5000) ?? panic("nothing arrived")
-  assert(body.contains('"parentSpanId":"00f067aa0ba902b7","name":"GET /orders/{id}","kind":2'))
+  assert(body.contains('"parentSpanId":"00f067aa0ba902b7","flags":769,"name":"GET /orders/{id}","kind":2'))
   assert(body.contains('{"key":"http.request.method","value":{"stringValue":"GET"}}'))
   assert(body.contains('{"key":"url.path","value":{"stringValue":"/orders/1001"}}'))
   assert(body.contains('{"key":"http.route","value":{"stringValue":"/orders/{id}"}}'))

@@ -1,0 +1,696 @@
+// Stage 2 of OpenTelemetry's tracing API: span kinds, typed attributes,
+// events, links, status, the limits, samplers, the header formats (W3C,
+// B3, baggage), and what the resource says about the program.
+
+import env
+import http
+import observe
+
+// ---------------------------------------------------------------- helpers
+
+// Options whose JSON doesn't depend on the machine.
+fn plain(service: String) -> observe.Options {
+  var o = observe.options(service)
+  o.detect = false
+  o
+}
+
+fn json_of(s: observe.Span, o: observe.Options) -> String {
+  observe.span_json(observe.Done(s, s.start_ns + 10, 0, ""), o)
+}
+
+fn missing(v: String?) -> Bool {
+  match v {
+    some(_) -> false
+    none -> true
+  }
+}
+
+fn value(h: List[http.Header], name: String) -> String {
+  observe.header_in(h, name) ?? "(none)"
+}
+
+// ---------------------------------------------------------------- kinds
+
+fn test_each_kind_has_its_number() {
+  let a = observe.server_span("GET /orders")
+  assert_eq(a.kind, 2)
+  let b = observe.client_span("GET bank")
+  assert_eq(b.kind, 3)
+  b.end()
+  let c = observe.producer_span("orders publish")
+  assert_eq(c.kind, 4)
+  c.end()
+  let d = observe.consumer_span("orders process")
+  assert_eq(d.kind, 5)
+  d.end()
+  let e = observe.span("work")
+  assert_eq(e.kind, 1)
+  e.end()
+  a.end()
+}
+
+// ---------------------------------------------------------------- attributes
+
+fn test_every_attribute_type_is_written_as_otlp_says() {
+  let s = observe.span("typed").with_attrs([
+    observe.text("city", "Montréal"),
+    observe.int("items", -3),
+    observe.float("total", 12.5),
+    observe.bool("gift", true),
+    observe.texts("tags", ["a", "b"]),
+    observe.ints("ids", [1, 2]),
+    observe.floats("weights", [0.5]),
+    observe.bools("flags", [true, false]),
+  ]).attr_float("tax", 1.75).attr_bool("paid", false)
+  let j = json_of(s, plain("shop"))
+  assert(j.contains('{"key":"city","value":{"stringValue":"Montréal"}}'))
+  assert(j.contains('{"key":"items","value":{"intValue":"-3"}}'))
+  assert(j.contains('{"key":"total","value":{"doubleValue":12.5}}'))
+  assert(j.contains('{"key":"gift","value":{"boolValue":true}}'))
+  assert(j.contains('{"key":"tags","value":{"arrayValue":{"values":[{"stringValue":"a"},{"stringValue":"b"}]}}}'))
+  assert(j.contains('{"key":"ids","value":{"arrayValue":{"values":[{"intValue":"1"},{"intValue":"2"}]}}}'))
+  assert(j.contains('{"key":"weights","value":{"arrayValue":{"values":[{"doubleValue":0.5}]}}}'))
+  assert(j.contains('{"key":"flags","value":{"arrayValue":{"values":[{"boolValue":true},{"boolValue":false}]}}}'))
+  assert(j.contains('{"key":"tax","value":{"doubleValue":1.75}}'))
+  assert(j.contains('{"key":"paid","value":{"boolValue":false}}'))
+  assert(not j.contains("dropped"))
+  s.end()
+}
+
+fn test_infinity_and_nan_are_written_as_text() {
+  let zero = 0.0
+  let s = observe.span("odd").attr_float("up", 1.0 / zero).attr_float("down", -1.0 / zero).attr_float("nan", zero / zero)
+  let j = json_of(s, plain("shop"))
+  assert(j.contains('"up","value":{"doubleValue":"Infinity"}'))
+  assert(j.contains('"down","value":{"doubleValue":"-Infinity"}'))
+  assert(j.contains('"nan","value":{"doubleValue":"NaN"}'))
+  s.end()
+}
+
+fn test_an_attribute_set_again_keeps_its_last_value_in_its_place() {
+  let s = observe.span("x").attr("a", "1").attr("b", "2").attr("a", "3")
+  let j = json_of(s, plain("shop"))
+  assert(j.contains('"attributes":[{"key":"a","value":{"stringValue":"3"}},{"key":"b","value":{"stringValue":"2"}}]'))
+  s.end()
+}
+
+fn test_attributes_past_the_limit_are_dropped_and_counted() {
+  var o = plain("shop")
+  o.attr_count = 2
+  let s = observe.span("x").attr("a", "1").attr("b", "2").attr("c", "3").attr("d", "4").attr("a", "5")
+  let j = json_of(s, o)
+  assert(j.contains('"attributes":[{"key":"a","value":{"stringValue":"5"}},{"key":"b","value":{"stringValue":"2"}}],"droppedAttributesCount":2'))
+  s.end()
+}
+
+fn test_long_text_is_cut_by_characters_never_in_the_middle_of_one() {
+  assert_eq(observe.cut("Montréal", 5), "Montr")
+  assert_eq(observe.cut("Montréal", 6), "Montré")
+  assert_eq(observe.cut("Montréal", -1), "Montréal")
+  assert_eq(observe.cut("Montréal", 50), "Montréal")
+  assert_eq(observe.cut("été", 1), "é")
+  assert_eq(observe.cut("abc", 0), "")
+  // More bytes than the limit, but not more characters: kept whole.
+  assert_eq(observe.cut("été", 4), "été")
+  var o = plain("shop")
+  o.attr_length = 3
+  let s = observe.span("x").attr("city", "Québec").with_attr(observe.texts("l", ["abcdef"])).attr_int("n", 123456)
+  let j = json_of(s, o)
+  assert(j.contains('"city","value":{"stringValue":"Qué"}'))
+  assert(j.contains('{"stringValue":"abc"}'))
+  // Only text is cut.
+  assert(j.contains('{"intValue":"123456"}'))
+  s.end()
+}
+
+fn test_a_span_can_be_renamed() {
+  let s = observe.span("GET").rename("GET /orders/\{id}")
+  assert_eq(s.name, "GET /orders/\{id}")
+  s.end()
+}
+
+// ---------------------------------------------------------------- events
+
+fn test_events_carry_their_time_name_and_attributes() {
+  var s = observe.span("pay")
+  s = s.event("card checked")
+  s = s.event_with("retry", [observe.int("attempt", 2)])
+  assert_eq(s.events.len(), 2)
+  assert(s.events[1].time_ns >= s.events[0].time_ns)
+  assert(s.events[0].time_ns >= s.start_ns)
+  let j = json_of(s, plain("shop"))
+  assert(j.contains('"events":[{"timeUnixNano":"' + "{s.events[0].time_ns}" + '","name":"card checked","attributes":[]},'))
+  assert(j.contains('"name":"retry","attributes":[{"key":"attempt","value":{"intValue":"2"}}]}]'))
+  assert(not j.contains("droppedEventsCount"))
+  s.end()
+}
+
+fn test_the_oldest_events_are_dropped_past_the_limit() {
+  var o = plain("shop")
+  o.event_count = 2
+  o.event_attr_count = 1
+  var s = observe.span("busy")
+  s = s.event("first").event("second").event_with("third", [observe.int("a", 1), observe.int("b", 2)])
+  let j = json_of(s, o)
+  assert(not j.contains('"first"'))
+  assert(j.contains('"name":"second"'))
+  assert(j.contains('"name":"third","attributes":[{"key":"a","value":{"intValue":"1"}}],"droppedAttributesCount":1}'))
+  assert(j.contains('],"droppedEventsCount":1'))
+  o.event_count = 0
+  assert(json_of(s, o).contains('"events":[],"droppedEventsCount":3'))
+  s.end()
+}
+
+fn order(id: Int) -> Int! {
+  if id < 0 {
+    return Invalid("check the order")
+  }
+  NotFound("no order {id}")
+}
+
+fn test_a_failure_is_recorded_as_an_exception_event() {
+  match order(1001) {
+    ok(_) -> panic("it fails")
+    err(e) -> {
+      let s = observe.span("load").record_error(e)
+      assert_eq(s.events.len(), 1)
+      assert_eq(s.events[0].name, "exception")
+      let j = json_of(s, plain("shop"))
+      assert(j.contains('"name":"exception","attributes":[{"key":"exception.type","value":{"stringValue":"NotFound"}},{"key":"exception.message","value":{"stringValue":"no order 1001"}}]'))
+      s.end()
+    }
+  }
+}
+
+// A failure of each kind, by number.
+fn failing(n: Int) -> Int! {
+  if n == 0 {
+    return NotFound("x")
+  }
+  if n == 1 {
+    return Invalid("x")
+  }
+  if n == 2 {
+    return Unauthorized("x")
+  }
+  if n == 3 {
+    return Forbidden("x")
+  }
+  if n == 4 {
+    return Conflict("x")
+  }
+  if n == 5 {
+    return Unavailable("x")
+  }
+  error("x")
+}
+
+fn test_every_kind_of_failure_has_its_name() {
+  let names = ["NotFound", "Invalid", "Unauthorized", "Forbidden", "Conflict", "Unavailable", "Failed"]
+  for n in 0..7 {
+    match failing(n) {
+      ok(_) -> panic("it fails")
+      err(e) -> assert_eq(observe.kind_name(e.kind), names[n])
+    }
+  }
+}
+
+fn test_fail_with_records_the_failure_and_fails_the_span() {
+  match order(-1) {
+    ok(_) -> panic("it fails")
+    err(e) -> {
+      let s = observe.span("load")
+      s.fail_with(e)
+      assert(missing(observe.trace_id()))
+    }
+  }
+}
+
+// ---------------------------------------------------------------- links
+
+fn test_links_point_to_other_traces() {
+  let other = observe.span("other job")
+  other.end()
+  var s = observe.span("batch")
+  s = s.link("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+  s = s.link_with("00-11111111111111111111111111111111-2222222222222222-00", [observe.text("why", "retry of")])
+  s = s.link("not a traceparent")
+  s = s.link_span(other)
+  assert_eq(s.links.len(), 3)
+  let j = json_of(s, plain("shop"))
+  assert(j.contains('"links":[{"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7","flags":769,"attributes":[]},'))
+  assert(j.contains('{"traceId":"11111111111111111111111111111111","spanId":"2222222222222222","flags":768,"attributes":[{"key":"why","value":{"stringValue":"retry of"}}]},'))
+  assert(j.contains('{"traceId":"' + other.trace_id + '","spanId":"' + other.span_id + '","flags":257,"attributes":[]}]'))
+  s.end()
+}
+
+fn test_the_oldest_links_are_dropped_past_the_limit() {
+  var o = plain("shop")
+  o.link_count = 1
+  o.link_attr_count = 0
+  var s = observe.span("batch")
+  s = s.link("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+  s = s.link_with("00-11111111111111111111111111111111-2222222222222222-01", [observe.int("n", 1)])
+  let j = json_of(s, o)
+  assert(not j.contains("4bf92f3577b34da6a3ce929d0e0e4736"))
+  assert(j.contains('"attributes":[],"droppedAttributesCount":1}],"droppedLinksCount":1'))
+  s.end()
+}
+
+// ---------------------------------------------------------------- status and flags
+
+fn test_status_ok_error_and_unset() {
+  let s = observe.span("x")
+  let o = plain("shop")
+  assert(not observe.span_json(observe.Done(s, 1, 0, ""), o).contains("status"))
+  assert(observe.span_json(observe.Done(s, 1, 1, ""), o).contains(',"status":{"code":1}}'))
+  assert(observe.span_json(observe.Done(s, 1, 2, "declined"), o).contains(',"status":{"code":2,"message":"declined"}}'))
+  s.ok()
+}
+
+fn test_a_remote_parent_and_tracestate_are_sent() {
+  assert(observe.continue_from([http.Header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"), http.Header("tracestate", "congo=t61rcWkgMzE")]))
+  let s = observe.server_span("GET /")
+  assert(s.remote_parent)
+  assert_eq(s.state, "congo=t61rcWkgMzE")
+  let j = json_of(s, plain("shop"))
+  assert(j.contains('"traceState":"congo=t61rcWkgMzE","parentSpanId":"00f067aa0ba902b7","flags":769,'))
+  let inner = observe.span("inner")
+  assert(not inner.remote_parent)
+  assert(json_of(inner, plain("shop")).contains('"flags":257,'))
+  inner.end()
+  s.end()
+}
+
+// ---------------------------------------------------------------- samplers
+
+fn test_unknown_samplers_change_nothing() {
+  assert(not observe.sampler("jaeger_remote", 1.0))
+  assert(observe.sampler("always_off", 1.0))
+  assert(not observe.sampler("sometimes", 1.0))
+  let s = observe.span("x")
+  assert(not s.sampled)
+  s.end()
+}
+
+fn test_always_on_and_off_ignore_the_caller() {
+  assert(observe.sampler("always_on", 0.0))
+  assert(observe.continue_trace("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"))
+  let a = observe.span("kept anyway")
+  assert(a.sampled)
+  assert((observe.traceparent() ?? "").ends_with("-01"))
+  a.end()
+  observe.forget()
+  assert(observe.sampler("always_off", 1.0))
+  assert(observe.continue_trace("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+  let b = observe.span("dropped anyway")
+  assert(not b.sampled)
+  b.end()
+}
+
+fn test_parent_based_samplers_follow_the_caller_and_decide_new_traces() {
+  assert(observe.sampler("parentbased_always_off", 1.0))
+  let fresh = observe.span("new trace")
+  assert(not fresh.sampled)
+  fresh.end()
+  assert(observe.continue_trace("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+  let followed = observe.span("caller kept it")
+  assert(followed.sampled)
+  followed.end()
+  observe.forget()
+  assert(observe.sampler("parentbased_always_on", 1.0))
+  assert(observe.continue_trace("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"))
+  let dropped = observe.span("caller dropped it")
+  assert(not dropped.sampled)
+  dropped.end()
+}
+
+fn test_trace_id_ratio_decides_from_the_id_alone() {
+  assert(observe.sampler("traceidratio", 0.5))
+  assert(observe.continue_trace("00-4bf92f3577b34da6a300000000000000-00f067aa0ba902b7-00"))
+  let low = observe.span("low id")
+  assert(low.sampled)
+  low.end()
+  observe.forget()
+  assert(observe.continue_trace("00-4bf92f3577b34da6a3ffffffffffffff-00f067aa0ba902b7-01"))
+  let high = observe.span("high id")
+  assert(not high.sampled)
+  high.end()
+}
+
+fn sampled_elsewhere(out: Channel[Bool]) {
+  let s = observe.span("in another process")
+  out.send(s.sampled)
+  s.end()
+}
+
+fn test_processes_inherit_the_sampler() {
+  assert(observe.sampler("always_off", 1.0))
+  let out: Channel[Bool] = channel(1)
+  spawn sampled_elsewhere(out)
+  assert(not (out.receive() ?? true))
+}
+
+// ---------------------------------------------------------------- propagators
+
+fn test_the_default_headers_are_w3c_with_baggage() {
+  assert(observe.set_baggage("tenant", "acme"))
+  let only_baggage = observe.headers()
+  assert_eq(only_baggage.len(), 1)
+  assert_eq(value(only_baggage, "baggage"), "tenant=acme")
+  let s = observe.client_span("call")
+  let h = observe.headers()
+  assert_eq(value(h, "traceparent"), "00-{s.trace_id}-{s.span_id}-01")
+  assert_eq(value(h, "baggage"), "tenant=acme")
+  s.end()
+}
+
+fn test_b3_headers_are_written() {
+  assert(observe.propagators(["b3"]))
+  let s = observe.client_span("call")
+  let h = observe.headers()
+  assert_eq(h.len(), 1)
+  assert_eq(value(h, "b3"), "{s.trace_id}-{s.span_id}-1")
+  assert(observe.propagators([" B3Multi ", "tracecontext"]))
+  let m = observe.headers()
+  assert_eq(value(m, "x-b3-traceid"), s.trace_id)
+  assert_eq(value(m, "X-B3-SpanId"), s.span_id)
+  assert_eq(value(m, "X-B3-Sampled"), "1")
+  assert_eq(value(m, "traceparent"), "00-{s.trace_id}-{s.span_id}-01")
+  s.end()
+  assert(observe.sampler("always_off", 1.0))
+  let d = observe.client_span("dropped")
+  assert(observe.propagators(["b3"]))
+  assert_eq(value(observe.headers(), "b3"), "{d.trace_id}-{d.span_id}-0")
+  assert(observe.propagators(["b3multi"]))
+  assert_eq(value(observe.headers(), "X-B3-Sampled"), "0")
+  d.end()
+}
+
+fn test_none_and_unknown_propagators() {
+  assert(not observe.propagators(["jaeger", "tracecontext"]))
+  let s = observe.span("x")
+  assert_eq(observe.headers().len(), 1)
+  assert(observe.propagators(["none"]))
+  assert_eq(observe.headers().len(), 0)
+  assert(observe.propagators([]))
+  assert_eq(observe.headers().len(), 0)
+  assert(not observe.continue_from([http.Header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")]))
+  s.end()
+}
+
+// ---------------------------------------------------------------- reading B3
+
+fn test_b3_single_headers_are_read() {
+  match observe.parse_b3("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-1-05e3ac9a4f6e3b90") {
+    some(c) -> {
+      assert_eq(c.trace_id, "80f198ee56343ba864fe8b2a57d3eff7")
+      assert_eq(c.span_id, "e457b5a2e4d86bd1")
+      assert_eq(c.sampled, "1")
+    }
+    none -> panic("should be read")
+  }
+  match observe.parse_b3("64fe8b2a57d3eff7-e457b5a2e4d86bd1-d") {
+    some(c) -> {
+      assert_eq(c.trace_id, "000000000000000064fe8b2a57d3eff7")
+      assert_eq(c.sampled, "1")
+    }
+    none -> panic("a 64-bit trace id should be read")
+  }
+  match observe.parse_b3("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-0") {
+    some(c) -> assert_eq(c.sampled, "0")
+    none -> panic("should be read")
+  }
+  match observe.parse_b3(" 80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1 ") {
+    some(c) -> assert_eq(c.sampled, "")
+    none -> panic("should be read")
+  }
+  for bad in ["", "0", "1", "d", "80f198ee56343ba864fe8b2a57d3eff7", "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-x", "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-1-zz", "80F198EE56343BA864FE8B2A57D3EFF7-e457b5a2e4d86bd1-1", "00000000000000000000000000000000-e457b5a2e4d86bd1-1", "80f198ee56343ba864fe8b2a57d3eff7-0000000000000000-1", "80f198ee56343ba8-e457b5a2e4d86bd1-1-05e3ac9a4f6e3b90-x", "abc-e457b5a2e4d86bd1"] {
+    match observe.parse_b3(bad) {
+      some(_) -> panic("should be refused: {bad}")
+      none -> {}
+    }
+  }
+}
+
+fn test_b3_multi_headers_are_read() {
+  let t = "80f198ee56343ba864fe8b2a57d3eff7"
+  let s = "e457b5a2e4d86bd1"
+  for pair in [["1", "", "1"], ["true", "", "1"], ["0", "", "0"], ["false", "", "0"], ["", "", ""], ["", "1", "1"], ["0", "1", "1"]] {
+    match observe.parse_b3_multi(t, s, pair[0], pair[1]) {
+      some(c) -> assert_eq(c.sampled, pair[2])
+      none -> panic("should be read: {pair[0]} {pair[1]}")
+    }
+  }
+  match observe.parse_b3_multi(t, s, "maybe", "") {
+    some(_) -> panic("an unknown sampled value is refused")
+    none -> {}
+  }
+  match observe.parse_b3_multi("", s, "1", "") {
+    some(_) -> panic("no trace id is refused")
+    none -> {}
+  }
+}
+
+fn test_b3_from_headers_continues_the_trace() {
+  assert(observe.propagators(["b3multi", "b3"]))
+  assert(observe.continue_from([http.Header("x-b3-traceid", "80f198ee56343ba864fe8b2a57d3eff7"), http.Header("X-B3-SpanId", "e457b5a2e4d86bd1"), http.Header("X-B3-Sampled", "0")]))
+  let s = observe.consumer_span("process")
+  assert_eq(s.trace_id, "80f198ee56343ba864fe8b2a57d3eff7")
+  assert_eq(s.parent_id, "e457b5a2e4d86bd1")
+  assert(s.remote_parent)
+  assert(not s.sampled)
+  s.end()
+  observe.forget()
+  // A later format wins.
+  assert(observe.continue_from([http.Header("x-b3-traceid", "80f198ee56343ba864fe8b2a57d3eff7"), http.Header("X-B3-SpanId", "e457b5a2e4d86bd1"), http.Header("b3", "11111111111111111111111111111111-2222222222222222-1")]))
+  assert_eq(observe.trace_id() ?? "", "11111111111111111111111111111111")
+}
+
+fn test_a_b3_trace_without_a_choice_is_decided_here() {
+  assert(observe.propagators(["b3"]))
+  assert(observe.sampler("parentbased_always_off", 1.0))
+  assert(observe.continue_from([http.Header("b3", "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1")]))
+  let s = observe.span("deferred")
+  // Decided as a new trace: parentbased_always_off drops it.
+  assert(not s.sampled)
+  assert_eq(s.trace_id, "80f198ee56343ba864fe8b2a57d3eff7")
+  s.end()
+  observe.forget()
+  assert(observe.sampler("parentbased_always_on", 1.0))
+  assert(observe.continue_from([http.Header("b3", "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1")]))
+  let kept = observe.span("deferred")
+  assert(kept.sampled)
+  kept.end()
+}
+
+fn test_nothing_to_continue() {
+  assert(not observe.continue_from([]))
+  assert(not observe.continue_from([http.Header("traceparent", "broken")]))
+  assert(missing(observe.trace_id()))
+}
+
+// ---------------------------------------------------------------- baggage
+
+fn test_baggage_is_set_read_and_removed() {
+  assert(observe.set_baggage("tenant", "acme"))
+  assert(observe.set_baggage("city", "Montréal, QC"))
+  assert(observe.set_baggage("tenant", "globex"))
+  assert_eq(observe.baggage("tenant") ?? "", "globex")
+  assert_eq(observe.baggage("city") ?? "", "Montréal, QC")
+  assert(missing(observe.baggage("none")))
+  let all = observe.all_baggage()
+  assert_eq(all.len(), 2)
+  assert_eq(all[0].key, "city")
+  assert_eq(all[1].value, "globex")
+  // Encoded as W3C asks.
+  assert_eq(value(observe.headers(), "baggage"), "city=Montr%C3%A9al%2C%20QC,tenant=globex")
+  observe.remove_baggage("city")
+  assert_eq(observe.all_baggage().len(), 1)
+  observe.remove_baggage("tenant")
+  assert_eq(observe.all_baggage().len(), 0)
+  assert_eq(observe.headers().len(), 0)
+}
+
+fn test_bad_baggage_keys_and_sizes_are_refused() {
+  assert(not observe.set_baggage("", "x"))
+  assert(not observe.set_baggage("has space", "x"))
+  assert(not observe.set_baggage("a=b", "x"))
+  assert(observe.set_baggage("ok!#$%&'*+-.^_`|~9Z", "x"))
+  var big = ""
+  while big.len() < 5000 {
+    big = big + "abcdefghij"
+  }
+  assert(not observe.set_baggage("big", big))
+  assert(missing(observe.baggage("big")))
+}
+
+fn test_baggage_is_read_from_a_header() {
+  match observe.parse_baggage(" tenant = acme ; ttl=60 , city=Montr%C3%A9al,empty=") {
+    some(m) -> {
+      assert_eq(m.len(), 3)
+      assert_eq(m[0], "tenant=acme;ttl=60")
+      assert_eq(observe.member_value(m[1]), "Montréal")
+      assert_eq(observe.member_value(m[2]), "")
+    }
+    none -> panic("should be read")
+  }
+  match observe.parse_baggage("") {
+    some(m) -> assert_eq(m.len(), 0)
+    none -> panic("empty is fine")
+  }
+  for bad in ["novalue", "=x", "bad key=x", "k=has space", "k=a\"b", "k=v;", "k=a\\b"] {
+    match observe.parse_baggage(bad) {
+      some(_) -> panic("should be refused: {bad}")
+      none -> {}
+    }
+  }
+  var many = ""
+  for i in 0..181 {
+    many = many + (if many == "" { "" } else { "," }) + "k{i}=v"
+  }
+  match observe.parse_baggage(many) {
+    some(_) -> panic("181 entries is past the limit")
+    none -> {}
+  }
+}
+
+fn test_incoming_baggage_is_taken() {
+  assert(observe.continue_from([http.Header("Baggage", "tenant=acme")]) == false)
+  assert_eq(observe.baggage("tenant") ?? "", "acme")
+  assert(not observe.continue_from([http.Header("baggage", "broken value")]))
+  // A broken header changes nothing.
+  assert_eq(observe.baggage("tenant") ?? "", "acme")
+}
+
+fn baggage_elsewhere(out: Channel[String]) {
+  out.send(observe.baggage("tenant") ?? "none")
+}
+
+fn test_baggage_follows_spawn() {
+  assert(observe.set_baggage("tenant", "acme"))
+  let out: Channel[String] = channel(1)
+  spawn baggage_elsewhere(out)
+  assert_eq(out.receive() ?? "", "acme")
+}
+
+fn test_baggage_outlives_the_spans() {
+  assert(observe.set_baggage("tenant", "acme"))
+  let s = observe.span("root")
+  s.end()
+  assert_eq(observe.baggage("tenant") ?? "", "acme")
+}
+
+fn test_percent_encoding_round_trips() {
+  for t in ["plain", "a b", "100%", "é,;\\\"", "日本"] {
+    assert_eq(observe.percent_decode(observe.percent_encode(t)), t)
+  }
+  assert_eq(observe.percent_decode("%4a%4A"), "JJ")
+  // Broken escapes and bytes that aren't text are kept as they came.
+  assert_eq(observe.percent_decode("100%"), "100%")
+  assert_eq(observe.percent_decode("%zz"), "%zz")
+  assert_eq(observe.percent_decode("%FF"), "%FF")
+  assert_eq(observe.hex_digit(71), -1)
+}
+
+// ---------------------------------------------------------------- the resource
+
+fn test_the_resource_says_where_the_program_runs() {
+  var o = observe.options("shop")
+  o.resource = ["host.name", "set-by-me", "region", "qc"]
+  let t = observe.Target(false, "localhost", 4318, "/v1/traces", o)
+  let j = observe.otlp_json(t, [])
+  assert(j.contains('{"key":"service.name","value":{"stringValue":"shop"}}'))
+  assert(j.contains('{"key":"process.runtime.name","value":{"stringValue":"binx"}}'))
+  assert(j.contains('{"key":"process.pid","value":{"intValue":"'))
+  assert(j.contains('{"key":"os.type","value":{"stringValue":"'))
+  assert(j.contains('{"key":"host.arch","value":{"stringValue":"'))
+  assert(j.contains('{"key":"process.executable.path","value":{"stringValue":"/'))
+  // Yours win over what was found.
+  assert(j.contains('{"key":"host.name","value":{"stringValue":"set-by-me"}}'))
+  assert(j.contains('{"key":"region","value":{"stringValue":"qc"}}'))
+  o.detect = false
+  o.service = ""
+  let plain_json = observe.otlp_json(observe.Target(false, "localhost", 4318, "/v1/traces", o), [])
+  assert(plain_json.contains('"stringValue":"unknown_service"}'))
+  assert(not plain_json.contains("process.pid"))
+}
+
+fn test_an_unnamed_service_is_named_after_the_program() {
+  let o = observe.options("")
+  assert(observe.service_name(o).starts_with("unknown_service:"))
+  assert(observe.service_name(o).len() > 16)
+  assert_eq(observe.base_name("/usr/bin/shop"), "shop")
+  assert_eq(observe.base_name("shop"), "shop")
+}
+
+// ---------------------------------------------------------------- from the environment
+
+fn test_limits_sampler_and_propagators_come_from_the_environment() -> ! {
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54399")?
+  env.set("OTEL_RESOURCE_ATTRIBUTES", "service.name=from%20attributes,team=pay%2Cments")?
+  env.set("OTEL_ATTRIBUTE_COUNT_LIMIT", "5")?
+  env.set("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "7")?
+  env.set("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", "10")?
+  env.set("OTEL_SPAN_EVENT_COUNT_LIMIT", "3")?
+  env.set("OTEL_SPAN_LINK_COUNT_LIMIT", "0")?
+  env.set("OTEL_LINK_ATTRIBUTE_COUNT_LIMIT", "2")?
+  env.set("OTEL_TRACES_SAMPLER", " AlWays_Off ")?
+  env.set("OTEL_PROPAGATORS", "b3,baggage")?
+  assert(observe.trace_from_env())
+  let s = observe.span("x")
+  assert(not s.sampled)
+  s.end()
+  let c = observe.client_span("call")
+  assert(not missing(observe.header_in(observe.headers(), "b3")))
+  c.end()
+  assert(observe.flush())
+}
+
+fn test_the_options_read_from_the_environment() -> ! {
+  env.set("OTEL_RESOURCE_ATTRIBUTES", "service.name=from%20attributes,team=pay%2Cments")?
+  env.set("OTEL_ATTRIBUTE_COUNT_LIMIT", "5")?
+  env.set("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", "10")?
+  env.set("OTEL_SPAN_EVENT_COUNT_LIMIT", "3")?
+  env.set("OTEL_SPAN_LINK_COUNT_LIMIT", "0")?
+  env.set("OTEL_LINK_ATTRIBUTE_COUNT_LIMIT", "2")?
+  let o = observe.options_from_env()
+  assert_eq(o.service, "from attributes")
+  assert_eq(observe.value_of(o.resource, "team") ?? "", "pay,ments")
+  assert_eq(o.attr_count, 5)
+  assert_eq(o.attr_length, 10)
+  assert_eq(o.event_count, 3)
+  assert_eq(o.link_count, 0)
+  assert_eq(o.event_attr_count, 5)
+  assert_eq(o.link_attr_count, 2)
+  env.set("OTEL_SERVICE_NAME", "named")?
+  env.set("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "7")?
+  env.set("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "20")?
+  let p = observe.options_from_env()
+  assert_eq(p.service, "named")
+  assert_eq(p.attr_count, 7)
+  assert_eq(p.attr_length, 20)
+}
+
+fn test_a_sampler_argument_alone_sets_the_ratio() -> ! {
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54399")?
+  env.set("OTEL_TRACES_SAMPLER_ARG", "0")?
+  assert(observe.trace_from_env())
+  let s = observe.span("x")
+  assert(not s.sampled)
+  s.end()
+  env.set("OTEL_TRACES_SAMPLER", "traceidratio")?
+  env.set("OTEL_TRACES_SAMPLER_ARG", "not a number")?
+  assert(observe.trace_from_env())
+  let t = observe.span("y")
+  assert(t.sampled)
+  t.end()
+  env.set("OTEL_TRACES_SAMPLER", "nonsense")?
+  assert(observe.trace_from_env())
+}
+
+fn test_the_value_of_a_name_in_pairs() {
+  assert_eq(observe.value_of(["a", "1", "b", "2"], "b") ?? "", "2")
+  assert(missing(observe.value_of(["a"], "a")))
+}

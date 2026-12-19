@@ -67,6 +67,18 @@ expect 'Status code    : Error'
 expect 'Status message : HTTP 503'
 expect 'http.response.status_code: Int(200)'
 expect 'city: Str(montreal)'
+expect 'weight: Double(12.5)'
+expect 'gift: Bool(true)'
+expect 'tags: Slice(\["fragile","express"\])'
+expect 'Name: cache miss'
+expect 'cache: Str(orders)'
+expect 'SpanLink #0'
+expect 'Trace ID: 11111111111111111111111111111111'
+expect 'Kind           : Producer'
+expect 'Status code    : Ok'
+expect 'process.runtime.name: Str(binx)'
+expect 'host.name: Str('
+expect 'process.pid: Int('
 spans=$(printf '%s\n' "$logs" | grep -c '^Span #' || true)
 [ "$spans" -ge 4 ] || { echo "  expected 4 spans, the collector got $spans"; exit 1; }
 echo "  ok: $spans spans"

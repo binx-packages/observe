@@ -17,11 +17,15 @@ fn shop(req: http.Request) -> http.Response {
   if req.path == "/broken" {
     return http.text("the kitchen is closed").status(503)
   }
-  let s = observe.span("load order").attr("city", "montreal")
+  var s = observe.span("load order").attr("city", "montreal").with_attrs([observe.float("weight", 12.5), observe.bool("gift", true), observe.texts("tags", ["fragile", "express"])])
+  s = s.event_with("cache miss", [observe.text("cache", "orders")])
+  s = s.link("00-11111111111111111111111111111111-2222222222222222-01")
   let done: Channel[Bool] = channel(1)
   spawn send_receipt(done)
   let _ = done.receive_within(5000)
   s.end()
+  let q = observe.producer_span("orders publish")
+  q.ok()
   http.text("ok")
 }
 

@@ -51,13 +51,13 @@ fn test_a_client_span_has_the_client_kind() {
 
 fn test_attributes_keep_their_type_and_order() {
   let s = observe.span("work").attr("order.id", "1001").attr_int("items", 3)
-  assert_eq(s.attrs.len(), 6)
-  assert_eq(s.attrs[0], "order.id")
-  assert_eq(s.attrs[1], "s")
-  assert_eq(s.attrs[2], "1001")
-  assert_eq(s.attrs[3], "items")
-  assert_eq(s.attrs[4], "i")
-  assert_eq(s.attrs[5], "3")
+  assert_eq(s.attrs.len(), 2)
+  assert_eq(s.attrs[0].key, "order.id")
+  assert_eq(s.attrs[0].kind, "s")
+  assert_eq(s.attrs[0].values[0], "1001")
+  assert_eq(s.attrs[1].key, "items")
+  assert_eq(s.attrs[1].kind, "i")
+  assert_eq(s.attrs[1].values[0], "3")
   s.end()
 }
 
@@ -317,16 +317,17 @@ fn test_no_tracing_means_flush_has_nothing_to_wait_for() {
 fn test_spans_are_written_as_otlp_json() {
   var o = observe.options("orders")
   o.resource = ["deployment.environment", "prod", "service.name", "ignored"]
+  o.detect = false
   let t = observe.Target(false, "localhost", 4318, "/v1/traces", o)
-  let root = observe.Span("GET /orders/\{id}", "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", "", 2, 1000, ["http.route", "s", "/orders/\{id}", "http.response.status_code", "i", "200"], true, true)
-  let inner = observe.Span("say \"hi\"", "4bf92f3577b34da6a3ce929d0e0e4736", "1111111111111111", "00f067aa0ba902b7", 1, 1500, [], true, false)
-  let text = observe.otlp_json(t, [observe.Done(root, 2000, false, ""), observe.Done(inner, 1800, true, "card declined")])
+  let root = observe.Span("GET /orders/\{id}", "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", "", false, 2, 1000, [observe.text("http.route", "/orders/\{id}"), observe.int("http.response.status_code", 200)], [], [], "", true, true)
+  let inner = observe.Span("say \"hi\"", "4bf92f3577b34da6a3ce929d0e0e4736", "1111111111111111", "00f067aa0ba902b7", false, 1, 1500, [], [], [], "", true, false)
+  let text = observe.otlp_json(t, [observe.Done(root, 2000, 0, ""), observe.Done(inner, 1800, 2, "card declined")])
   assert(text.starts_with('{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"orders"}}'))
   assert(text.contains('{"key":"deployment.environment","value":{"stringValue":"prod"}}'))
   assert(not text.contains("ignored"))
   assert(text.contains('"scope":{"name":"observe","version":"0.1.0"}'))
-  assert(text.contains('{"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7","name":"GET /orders/{id}","kind":2,"startTimeUnixNano":"1000","endTimeUnixNano":"2000","attributes":[{"key":"http.route","value":{"stringValue":"/orders/{id}"}},{"key":"http.response.status_code","value":{"intValue":"200"}}]}'))
-  assert(text.contains('"parentSpanId":"00f067aa0ba902b7","name":"say \"hi\""'))
+  assert(text.contains('{"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7","flags":257,"name":"GET /orders/{id}","kind":2,"startTimeUnixNano":"1000","endTimeUnixNano":"2000","attributes":[{"key":"http.route","value":{"stringValue":"/orders/{id}"}},{"key":"http.response.status_code","value":{"intValue":"200"}}]}'))
+  assert(text.contains('"parentSpanId":"00f067aa0ba902b7","flags":257,"name":"say \"hi\""'))
   assert(text.contains('"status":{"code":2,"message":"card declined"}'))
   assert(text.ends_with("]}]}]}"))
 }

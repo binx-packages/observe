@@ -25,6 +25,7 @@ import http
 import json
 import math
 import net
+import os
 import process
 import time
 import tls
@@ -495,13 +496,49 @@ fn number(x: Float) -> String {
 // ================================================================ traces
 
 /*
+  An attribute: a name and a value of one of OpenTelemetry's types. Make
+  one with observe.text, observe.int, observe.float or observe.bool (or
+  texts, ints, floats, bools for a list).
+
+    s = s.with_attrs([observe.int("items", 3), observe.bool("gift", true)])
+*/
+type Attribute {
+  key: String
+  // "s" text, "i" whole number, "f" decimal, "b" true or false; upper
+  // case for a list of them.
+  kind: String
+  values: List[String]
+}
+
+// Something that happened at a moment during a span: a retry, a cache miss.
+type Event {
+  name: String
+  time_ns: Int
+  attrs: List[Attribute]
+}
+
+// A span of another trace this work relates to: the message that started
+// it, the requests a batch job handles.
+type Link {
+  trace_id: String
+  span_id: String
+  sampled: Bool
+  // It came from another service (a traceparent), not from this program.
+  remote: Bool
+  attrs: List[Attribute]
+}
+
+/*
   A span: one piece of work in a trace (handling a request, a query, a
   payment), with its own id, its parent's, and when it started. Start one
-  with `observe.span`, end it with `s.end()` or `s.fail(message)`.
+  with `observe.span`, end it with `s.end()`, `s.ok()` or `s.fail(message)`.
 
-    let s = observe.span("charge card").attr("order", order.id)
+    var s = observe.span("charge card").attr("order", order.id)
+    s = s.event("card checked")
     charge(order)?
     s.end()
+
+  A span is a value: attr, event and link give the span with it added.
 */
 type Span {
   name: String
@@ -509,11 +546,17 @@ type Span {
   span_id: String
   // "" for a span with no parent.
   parent_id: String
-  // OpenTelemetry's kinds: 1 internal, 2 server, 3 client.
+  // Its parent came from another service (a traceparent header).
+  remote_parent: Bool
+  // OpenTelemetry's kinds: 1 internal, 2 server, 3 client, 4 producer,
+  // 5 consumer.
   kind: Int
   start_ns: Int
-  // key, type ("s" text, "i" whole number), value; three at a time.
-  attrs: List[String]
+  attrs: List[Attribute]
+  events: List[Event]
+  links: List[Link]
+  // The W3C tracestate that came with the trace ("" for none).
+  state: String
   sampled: Bool
   // It started its trace in this process: ending it ends the trace here.
   root: Bool
@@ -523,7 +566,8 @@ type Span {
 type Done {
   span: Span
   end_ns: Int
-  failed: Bool
+  // OpenTelemetry's status: 0 unset, 1 ok, 2 error.
+  status: Int
   message: String
 }
 
@@ -571,11 +615,25 @@ type Options {
   // programs don't all retry at once).
   retry_first_ms: Int
   retry_max_ms: Int
+  // OpenTelemetry's limits, applied when a span is sent: attributes per
+  // span, and the longest text (-1: no limit); past them, attributes are
+  // dropped (and counted in the span) and text is cut.
+  attr_count: Int
+  attr_length: Int
+  // Events and links per span (past them, the oldest are dropped), and
+  // attributes per event and per link.
+  event_count: Int
+  link_count: Int
+  event_attr_count: Int
+  link_attr_count: Int
+  // Find and send host.name, os.type, process.pid and the rest about this
+  // program (true by default).
+  detect: Bool
 }
 
 // The defaults, as OpenTelemetry's SDKs have them.
 fn options(service: String) -> Options {
-  Options(service, [], [], "", 10000, 5000, 30000, 2048, 512, 5000, 30000)
+  Options(service, [], [], "", 10000, 5000, 30000, 2048, 512, 5000, 30000, 128, -1, 128, 128, 128, 128, true)
 }
 
 // Where spans go: an OTLP/HTTP endpoint, and how.
@@ -613,6 +671,23 @@ fn key_state() -> String {
 
 fn key_ratio() -> String {
   "observe.ratio"
+}
+
+fn key_sampler() -> String {
+  "observe.sampler"
+}
+
+// The current span's id, when it came from another service.
+fn key_remote() -> String {
+  "observe.remote"
+}
+
+fn key_baggage() -> String {
+  "observe.baggage"
+}
+
+fn key_propagators() -> String {
+  "observe.propagators"
 }
 
 // ---------------------------------------------------------------- sending spans
@@ -654,20 +729,64 @@ fn trace_from_env() -> Bool {
   if endpoint == "" {
     return false
   }
-  var o = options(env.get("OTEL_SERVICE_NAME") ?? "unknown_service")
+  let o = options_from_env()
+  let name = (env.get("OTEL_TRACES_SAMPLER") ?? "").trim().lower()
+  let arg = (env.get("OTEL_TRACES_SAMPLER_ARG") ?? "").trim().to_float() ?? 1.0
+  if name != "" {
+    let _ = sampler(name, arg)
+  } else if (env.get("OTEL_TRACES_SAMPLER_ARG") ?? "") != "" {
+    sample(arg)
+  }
+  match env.get("OTEL_PROPAGATORS") {
+    some(list) -> {
+      let _ = propagators(list.split(","))
+    }
+    none -> {}
+  }
+  trace_with(endpoint, o)
+}
+
+/*
+  The options OpenTelemetry's environment variables set (the service, the
+  headers and resource, the certificate, times, sizes and limits), over
+  the defaults: change some, then trace_with.
+*/
+fn options_from_env() -> Options {
+  var o = options(env.get("OTEL_SERVICE_NAME") ?? "")
   o.headers = pairs(env.get("OTEL_EXPORTER_OTLP_TRACES_HEADERS") ?? env.get("OTEL_EXPORTER_OTLP_HEADERS") ?? "")
   o.resource = pairs(env.get("OTEL_RESOURCE_ATTRIBUTES") ?? "")
+  // OTEL_SERVICE_NAME wins; then service.name from the attributes.
+  if o.service == "" {
+    o.service = value_of(o.resource, "service.name") ?? ""
+  }
   o.ca_file = env.get("OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE") ?? env.get("OTEL_EXPORTER_OTLP_CERTIFICATE") ?? ""
   o.timeout_ms = env_ms("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", env_ms("OTEL_EXPORTER_OTLP_TIMEOUT", o.timeout_ms))
   o.delay_ms = env_ms("OTEL_BSP_SCHEDULE_DELAY", o.delay_ms)
   o.export_timeout_ms = env_ms("OTEL_BSP_EXPORT_TIMEOUT", o.export_timeout_ms)
   o.max_queue = env_count("OTEL_BSP_MAX_QUEUE_SIZE", o.max_queue)
   o.max_batch = env_count("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", o.max_batch)
-  match (env.get("OTEL_TRACES_SAMPLER_ARG") ?? "").to_float() {
-    some(r) -> sample(r)
-    none -> {}
+  // Limits: the general ones, then the ones for spans, which win.
+  let count = env_ms("OTEL_ATTRIBUTE_COUNT_LIMIT", o.attr_count)
+  o.attr_count = env_ms("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", count)
+  let length = env_count("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", o.attr_length)
+  o.attr_length = env_count("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", length)
+  o.event_count = env_ms("OTEL_SPAN_EVENT_COUNT_LIMIT", o.event_count)
+  o.link_count = env_ms("OTEL_SPAN_LINK_COUNT_LIMIT", o.link_count)
+  o.event_attr_count = env_ms("OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT", count)
+  o.link_attr_count = env_ms("OTEL_LINK_ATTRIBUTE_COUNT_LIMIT", count)
+  o
+}
+
+// The value after `key` in a name, value, name, value list.
+fn value_of(pairs: List[String], key: String) -> String? {
+  var i = 0
+  while i + 1 < pairs.len() {
+    if pairs[i] == key {
+      return pairs[i + 1]
+    }
+    i += 2
   }
-  trace_with(endpoint, o)
+  none
 }
 
 // A time in milliseconds from the environment, or `fallback` when it's
@@ -694,7 +813,56 @@ fn env_count(name: String, fallback: Int) -> Int {
   `main` before starting other processes: processes inherit it.
 */
 fn sample(ratio: Float) {
+  let _ = sampler("parentbased_traceidratio", ratio)
+}
+
+/*
+  Chooses how traces are sampled, by OpenTelemetry's names (the same as
+  OTEL_TRACES_SAMPLER):
+
+    always_on, always_off           every trace, or none
+    traceidratio                    `ratio` of them (0.0 to 1.0)
+    parentbased_always_on           the caller's choice; new traces all kept (the default)
+    parentbased_always_off          the caller's choice; new traces never
+    parentbased_traceidratio        the caller's choice; `ratio` of new traces
+
+  The decision comes from the trace id, so every service decides the same
+  way. false, and nothing changes, for another name.
+*/
+fn sampler(name: String, ratio: Float) -> Bool {
+  let known = ["always_on", "always_off", "traceidratio", "parentbased_always_on", "parentbased_always_off", "parentbased_traceidratio"]
+  var found = false
+  for k in known {
+    found = found or k == name
+  }
+  if not found {
+    return false
+  }
+  process.put(key_sampler(), name)
   process.put(key_ratio(), "{ratio}")
+  true
+}
+
+/*
+  Should a span be kept? `parent` is the parent's choice (none for a new
+  trace, or a caller that left it open, as B3 can).
+*/
+fn decide(trace_id: String, parent: Bool?) -> Bool {
+  let name = process.get(key_sampler()) ?? "parentbased_always_on"
+  if name.starts_with("parentbased_") {
+    match parent {
+      some(p) -> return p
+      none -> {}
+    }
+  }
+  let root = name.replace("parentbased_", "")
+  if root == "always_on" {
+    return true
+  }
+  if root == "always_off" {
+    return false
+  }
+  keep(trace_id)
 }
 
 // The endpoint's /v1/traces, unless it already ends there.
@@ -752,8 +920,8 @@ fn pairs(text: String) -> List[String] {
       some(i) -> {
         let k = part.slice(0, i).trim()
         if k != "" {
-          out.push(k)
-          out.push(part.slice(i + 1, part.len()).trim())
+          out.push(percent_decode(k))
+          out.push(percent_decode(part.slice(i + 1, part.len()).trim()))
         }
       }
       none -> {}
@@ -1151,55 +1319,202 @@ fn status_code(answer: String) -> Int {
 
 // ---------------------------------------------------------------- OTLP JSON
 
-// A batch as OTLP/HTTP's JSON: one resource (the service), one scope (this
-// package), its spans.
+// A batch as OTLP/HTTP's JSON: one resource (the service and where it
+// runs), one scope (this package), its spans.
 fn otlp_json(t: Target, batch: List[Done]) -> String {
-  var resource = attribute("service.name", "s", t.o.service) + "," + attribute("telemetry.sdk.name", "s", "observe") + "," + attribute("telemetry.sdk.language", "s", "binx") + "," + attribute("telemetry.sdk.version", "s", "0.1.0")
-  var i = 0
-  while i + 1 < t.o.resource.len() {
-    if t.o.resource[i] != "service.name" {
-      resource = resource + "," + attribute(t.o.resource[i], "s", t.o.resource[i + 1])
-    }
-    i += 2
-  }
+  let resource = attributes_json(resource_of(t.o), -1, -1)
   var spans = ""
   for d in batch {
     if spans != "" {
       spans = spans + ","
     }
-    spans = spans + span_json(d)
+    spans = spans + span_json(d, t.o)
   }
-  '{"resourceSpans":[{"resource":{"attributes":[' + resource + ']},"scopeSpans":[{"scope":{"name":"observe","version":"0.1.0"},"spans":[' + spans + ']}]}]}'
+  '{"resourceSpans":[{"resource":{"attributes":[' + resource.json + ']},"scopeSpans":[{"scope":{"name":"observe","version":"0.1.0"},"spans":[' + spans + ']}]}]}'
 }
 
-fn span_json(d: Done) -> String {
+/*
+  What the collector is told about the service: its name, this package,
+  then (unless detect is off) where it runs, as OpenTelemetry's resource
+  detectors name it, then your attributes (which win over detected ones).
+*/
+fn resource_of(o: Options) -> List[Attribute] {
+  var out = [text("service.name", service_name(o)), text("telemetry.sdk.name", "observe"), text("telemetry.sdk.language", "binx"), text("telemetry.sdk.version", "0.1.0")]
+  if o.detect {
+    let exe = os.executable()
+    out.push(text("host.name", os.hostname()))
+    out.push(text("host.arch", if os.arch() == "aarch64" { "arm64" } else { "amd64" }))
+    out.push(text("os.type", if os.system() == "macos" { "darwin" } else { "linux" }))
+    out.push(int("process.pid", os.pid()))
+    out.push(text("process.executable.name", base_name(exe)))
+    out.push(text("process.executable.path", exe))
+    out.push(text("process.runtime.name", "binx"))
+    out.push(text("process.runtime.version", os.binx_version()))
+  }
+  var i = 0
+  while i + 1 < o.resource.len() {
+    if o.resource[i] != "service.name" {
+      out.push(text(o.resource[i], o.resource[i + 1]))
+    }
+    i += 2
+  }
+  out
+}
+
+// The service's name; unnamed, "unknown_service:<program>", as the SDKs say.
+fn service_name(o: Options) -> String {
+  if o.service != "" {
+    return o.service
+  }
+  if o.detect { "unknown_service:" + base_name(os.executable()) } else { "unknown_service" }
+}
+
+fn base_name(path: String) -> String {
+  let parts = path.split("/")
+  parts[parts.len() - 1]
+}
+
+fn span_json(d: Done, o: Options) -> String {
   let s = d.span
   var out = '{"traceId":"' + s.trace_id + '","spanId":"' + s.span_id + '"'
+  if s.state != "" {
+    out = out + ',"traceState":' + json.encode(s.state)
+  }
   if s.parent_id != "" {
     out = out + ',"parentSpanId":"' + s.parent_id + '"'
   }
+  // Sampled, and whether the parent was remote (OTLP's span flags).
+  out = out + ',"flags":' + "{257 + if s.remote_parent { 512 } else { 0 }}"
   out = out + ',"name":' + json.encode(s.name) + ',"kind":' + "{s.kind}"
   out = out + ',"startTimeUnixNano":"' + "{s.start_ns}" + '","endTimeUnixNano":"' + "{d.end_ns}" + '"'
-  var attrs = ""
-  var i = 0
-  while i + 2 < s.attrs.len() {
-    if attrs != "" {
-      attrs = attrs + ","
+  let attrs = attributes_json(s.attrs, o.attr_count, o.attr_length)
+  out = out + ',"attributes":[' + attrs.json + "]" + dropped_json("droppedAttributesCount", attrs.dropped)
+  if s.events.len() > 0 {
+    let first = max(0, s.events.len() - o.event_count)
+    var events = ""
+    var i = first
+    while i < s.events.len() {
+      let e = s.events[i]
+      let a = attributes_json(e.attrs, o.event_attr_count, o.attr_length)
+      events = events + (if events == "" { "" } else { "," }) + '{"timeUnixNano":"' + "{e.time_ns}" + '","name":' + json.encode(e.name) + ',"attributes":[' + a.json + "]" + dropped_json("droppedAttributesCount", a.dropped) + "}"
+      i += 1
     }
-    attrs = attrs + attribute(s.attrs[i], s.attrs[i + 1], s.attrs[i + 2])
-    i += 3
+    out = out + ',"events":[' + events + "]" + dropped_json("droppedEventsCount", first)
   }
-  out = out + ',"attributes":[' + attrs + ']'
-  if d.failed {
-    out = out + ',"status":{"code":2,"message":' + json.encode(d.message) + '}'
+  if s.links.len() > 0 {
+    let first = max(0, s.links.len() - o.link_count)
+    var links = ""
+    var i = first
+    while i < s.links.len() {
+      let l = s.links[i]
+      let a = attributes_json(l.attrs, o.link_attr_count, o.attr_length)
+      let flags = (if l.sampled { 1 } else { 0 }) + 256 + if l.remote { 512 } else { 0 }
+      links = links + (if links == "" { "" } else { "," }) + '{"traceId":"' + l.trace_id + '","spanId":"' + l.span_id + '","flags":' + "{flags}" + ',"attributes":[' + a.json + "]" + dropped_json("droppedAttributesCount", a.dropped) + "}"
+      i += 1
+    }
+    out = out + ',"links":[' + links + "]" + dropped_json("droppedLinksCount", first)
+  }
+  if d.status == 1 {
+    out = out + ',"status":{"code":1}'
+  } else if d.status == 2 {
+    out = out + ',"status":{"code":2,"message":' + json.encode(d.message) + "}"
   }
   out + "}"
 }
 
-// One OTLP attribute: a text ("s") or a whole number ("i").
-fn attribute(key: String, kind: String, value: String) -> String {
-  let v = if kind == "i" { '{"intValue":"' + value + '"}' } else { '{"stringValue":' + json.encode(value) + "}" }
-  '{"key":' + json.encode(key) + ',"value":' + v + "}"
+fn dropped_json(name: String, n: Int) -> String {
+  if n > 0 { ',"' + name + '":' + "{n}" } else { "" }
+}
+
+// Attributes as OTLP JSON, and how many were dropped.
+type Encoded {
+  json: String
+  dropped: Int
+}
+
+/*
+  Attributes as OTLP JSON, within OpenTelemetry's limits: a name set again
+  keeps its last value, in its first place; past `count` names (-1: no
+  limit) the rest are dropped and counted; text longer than `length`
+  characters (-1: no limit) is cut.
+*/
+fn attributes_json(attrs: List[Attribute], count: Int, length: Int) -> Encoded {
+  var kept: List[Attribute] = []
+  var dropped = 0
+  for a in attrs {
+    var at = -1
+    var i = 0
+    while i < kept.len() {
+      if kept[i].key == a.key {
+        at = i
+      }
+      i += 1
+    }
+    if at >= 0 {
+      kept[at] = a
+    } else if count < 0 or kept.len() < count {
+      kept.push(a)
+    } else {
+      dropped += 1
+    }
+  }
+  var out = ""
+  for a in kept {
+    if out != "" {
+      out = out + ","
+    }
+    out = out + '{"key":' + json.encode(a.key) + ',"value":' + value_json(a, length) + "}"
+  }
+  Encoded(out, dropped)
+}
+
+fn value_json(a: Attribute, length: Int) -> String {
+  let one = a.kind.lower()
+  if a.kind == one {
+    return scalar_json(one, a.values[0], length)
+  }
+  var items = ""
+  for v in a.values {
+    items = items + (if items == "" { "" } else { "," }) + scalar_json(one, v, length)
+  }
+  '{"arrayValue":{"values":[' + items + "]}}"
+}
+
+fn scalar_json(kind: String, v: String, length: Int) -> String {
+  if kind == "i" {
+    return '{"intValue":"' + v + '"}'
+  }
+  if kind == "f" {
+    // JSON has no infinity or NaN: OTLP writes them as text.
+    let n = if v == "inf" { '"Infinity"' } else if v == "-inf" { '"-Infinity"' } else if v == "NaN" { '"NaN"' } else { v }
+    return '{"doubleValue":' + n + "}"
+  }
+  if kind == "b" {
+    return '{"boolValue":' + v + "}"
+  }
+  '{"stringValue":' + json.encode(cut(v, length)) + "}"
+}
+
+// The first `length` characters of `v` (-1: all of it), never cutting one
+// in the middle.
+fn cut(v: String, length: Int) -> String {
+  if length < 0 or v.len() <= length {
+    return v
+  }
+  var chars = 0
+  var i = 0
+  while i < v.len() {
+    let b = v.byte(i)
+    // A character starts at every byte that doesn't continue one.
+    if b < 128 or b >= 192 {
+      if chars == length {
+        return v.slice(0, i)
+      }
+      chars += 1
+    }
+    i += 1
+  }
+  v
 }
 
 // ---------------------------------------------------------------- spans
@@ -1210,6 +1525,12 @@ fn span(name: String) -> Span {
   start_span(name, 1)
 }
 
+// A span for handling a request from another service (observe.wrap makes
+// these for HTTP).
+fn server_span(name: String) -> Span {
+  start_span(name, 2)
+}
+
 // A span for a call to another service (an HTTP request, a database):
 // send `observe.headers()` with the call, so that service's spans join the
 // same trace.
@@ -1217,59 +1538,230 @@ fn client_span(name: String) -> Span {
   start_span(name, 3)
 }
 
+// A span for putting a message in a queue that another service handles
+// later (send `observe.headers()` with the message).
+fn producer_span(name: String) -> Span {
+  start_span(name, 4)
+}
+
+// A span for handling a message from a queue (call
+// observe.continue_from(its headers) first, to join its trace).
+fn consumer_span(name: String) -> Span {
+  start_span(name, 5)
+}
+
 fn start_span(name: String, kind: Int) -> Span {
   var root = false
   var sampled = true
   let trace = match process.get(key_trace()) {
     some(t) -> {
-      sampled = (process.get(key_sampled()) ?? "1") == "1"
+      let flag = process.get(key_sampled()) ?? "1"
+      let parent: Bool? = if flag == "1" { true } else if flag == "0" { false } else { none }
+      sampled = decide(t, parent)
       t
     }
     none -> {
       root = true
       let id = new_id(16)
-      sampled = keep(id)
+      sampled = decide(id, none)
       process.put(key_trace(), id)
-      process.put(key_sampled(), if sampled { "1" } else { "0" })
       id
     }
   }
+  // Spans inside this one, and calls made from it, follow its choice.
+  process.put(key_sampled(), if sampled { "1" } else { "0" })
   let parent = process.get(key_span()) ?? ""
+  let remote = parent != "" and (process.get(key_remote()) ?? "") == parent
   let id = new_id(8)
   process.put(key_span(), id)
-  Span(name, trace, id, parent, kind, time.now().ns, [], sampled, root)
+  let state = process.get(key_state()) ?? ""
+  Span(name, trace, id, parent, remote, kind, time.now().ns, [], [], [], state, sampled, root)
+}
+
+// ---------------------------------------------------------------- attributes
+
+// A text attribute.
+fn text(key: String, value: String) -> Attribute {
+  Attribute(key, "s", [value])
+}
+
+// A whole-number attribute.
+fn int(key: String, value: Int) -> Attribute {
+  Attribute(key, "i", ["{value}"])
+}
+
+// A decimal attribute.
+fn float(key: String, value: Float) -> Attribute {
+  Attribute(key, "f", ["{value}"])
+}
+
+// A true-or-false attribute.
+fn bool(key: String, value: Bool) -> Attribute {
+  Attribute(key, "b", [if value { "true" } else { "false" }])
+}
+
+// A list of texts.
+fn texts(key: String, values: List[String]) -> Attribute {
+  Attribute(key, "S", values)
+}
+
+// A list of whole numbers.
+fn ints(key: String, values: List[Int]) -> Attribute {
+  var out: List[String] = []
+  for v in values {
+    out.push("{v}")
+  }
+  Attribute(key, "I", out)
+}
+
+// A list of decimals.
+fn floats(key: String, values: List[Float]) -> Attribute {
+  var out: List[String] = []
+  for v in values {
+    out.push("{v}")
+  }
+  Attribute(key, "F", out)
+}
+
+// A list of true-or-false values.
+fn bools(key: String, values: List[Bool]) -> Attribute {
+  var out: List[String] = []
+  for v in values {
+    out.push(if v { "true" } else { "false" })
+  }
+  Attribute(key, "B", out)
 }
 
 // Adds a text attribute (OpenTelemetry's names, like "http.route", or your
-// own, like "order.id").
+// own, like "order.id"). Setting a name again replaces its value.
 fn attr(s: Span, key: String, value: String) -> Span {
-  var out = s
-  out.attrs.push(key)
-  out.attrs.push("s")
-  out.attrs.push(value)
-  out
+  with_attr(s, text(key, value))
 }
 
 // Adds a whole-number attribute.
 fn attr_int(s: Span, key: String, value: Int) -> Span {
+  with_attr(s, int(key, value))
+}
+
+// Adds a decimal attribute.
+fn attr_float(s: Span, key: String, value: Float) -> Span {
+  with_attr(s, float(key, value))
+}
+
+// Adds a true-or-false attribute.
+fn attr_bool(s: Span, key: String, value: Bool) -> Span {
+  with_attr(s, bool(key, value))
+}
+
+// Adds an attribute of any type (observe.int, observe.texts...).
+fn with_attr(s: Span, a: Attribute) -> Span {
   var out = s
-  out.attrs.push(key)
-  out.attrs.push("i")
-  out.attrs.push("{value}")
+  out.attrs.push(a)
   out
 }
 
+// Adds several attributes.
+fn with_attrs(s: Span, attrs: List[Attribute]) -> Span {
+  var out = s
+  for a in attrs {
+    out.attrs.push(a)
+  }
+  out
+}
+
+// Gives the span another name (once the route is known, say).
+fn rename(s: Span, name: String) -> Span {
+  var out = s
+  out.name = name
+  out
+}
+
+// ---------------------------------------------------------------- events and links
+
+// Notes something that happened now, during the span.
+fn event(s: Span, name: String) -> Span {
+  event_with(s, name, [])
+}
+
+// Notes something that happened now, with attributes.
+fn event_with(s: Span, name: String, attrs: List[Attribute]) -> Span {
+  var out = s
+  out.events.push(Event(name, time.now().ns, attrs))
+  out
+}
+
+/*
+  Notes a failure on the span, as OpenTelemetry's "exception" event (its
+  kind and message), without failing the span: for a failure that was
+  handled, like a retry that then worked.
+*/
+fn record_error(s: Span, e: Error) -> Span {
+  event_with(s, "exception", [text("exception.type", kind_name(e.kind)), text("exception.message", e.message)])
+}
+
+// Notes the failure (record_error), then ends the span as failed with its
+// message.
+fn fail_with(s: Span, e: Error) {
+  fail(record_error(s, e), e.message)
+}
+
+// A failure's kind, by its name in BinX.
+fn kind_name(k: Failure) -> String {
+  match k {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+// Links the span to another trace's span, given by its traceparent (from
+// a message, say). An invalid traceparent is ignored.
+fn link(s: Span, traceparent: String) -> Span {
+  link_with(s, traceparent, [])
+}
+
+// The same, with attributes for the link.
+fn link_with(s: Span, traceparent: String, attrs: List[Attribute]) -> Span {
+  match parse_traceparent(traceparent) {
+    some(c) -> {
+      var out = s
+      out.links.push(Link(c.trace_id, c.span_id, c.sampled, true, attrs))
+      out
+    }
+    none -> s
+  }
+}
+
+// Links the span to another span of this program.
+fn link_span(s: Span, other: Span) -> Span {
+  var out = s
+  out.links.push(Link(other.trace_id, other.span_id, other.sampled, false, []))
+  out
+}
+
+// ---------------------------------------------------------------- ending
+
 // Ends the span: its parent becomes the current span again.
 fn end(s: Span) {
-  finish(s, false, "")
+  finish(s, 0, "")
+}
+
+// Ends the span, marked as a success (OpenTelemetry's status ok): for work
+// whose success you want to be explicit about.
+fn ok(s: Span) {
+  finish(s, 1, "")
 }
 
 // Ends the span as failed, with why: the trace shows it in red.
 fn fail(s: Span, message: String) {
-  finish(s, true, message)
+  finish(s, 2, message)
 }
 
-fn finish(s: Span, failed: Bool, message: String) {
+fn finish(s: Span, status: Int, message: String) {
   if s.parent_id == "" {
     process.remove(key_span())
   } else {
@@ -1280,20 +1772,22 @@ fn finish(s: Span, failed: Bool, message: String) {
   }
   if s.sampled and running("observe.exporter") {
     let inbox: Channel[Export] = channel_named("observe.spans")
-    inbox.send(Add(Done(s, time.now().ns, failed, message)))
+    inbox.send(Add(Done(s, time.now().ns, status, message)))
   }
 }
 
-// Forgets the current trace in this process (the next span starts a new one).
+// Forgets the current trace in this process (the next span starts a new
+// one). Baggage stays: it isn't tied to a span.
 fn forget() {
   process.remove(key_trace())
   process.remove(key_span())
   process.remove(key_sampled())
   process.remove(key_state())
+  process.remove(key_remote())
 }
 
-// Should a new trace be kept? Decided from its id, so every service that
-// sees the trace decides the same way.
+// Is a trace in the sampled share (traceidratio)? Decided from its id, so
+// every service that sees the trace decides the same way.
 fn keep(trace_id: String) -> Bool {
   let ratio = (process.get(key_ratio()) ?? "1.0").to_float() ?? 1.0
   if ratio >= 1.0 {
@@ -1362,18 +1856,38 @@ fn traceparent() -> String? {
   "00-{t}-{s}-{flags}"
 }
 
-// The headers to send with a call to another service, so its spans join
-// this trace: traceparent, and tracestate if one came in. Empty with no
-// current span.
+/*
+  The headers to send with a call to another service (or with a message
+  for a queue), so its spans join this trace: by default traceparent,
+  tracestate and baggage (W3C), or as observe.propagators chose. Empty
+  with no current span and no baggage.
+*/
 fn headers() -> List[http.Header] {
   var out: List[http.Header] = []
-  match traceparent() {
-    some(tp) -> out.push(http.Header("traceparent", tp))
-    none -> return out
-  }
-  match process.get(key_state()) {
-    some(state) -> out.push(http.Header("tracestate", state))
-    none -> {}
+  let t = process.get(key_trace()) ?? ""
+  let s = process.get(key_span()) ?? ""
+  let sampled = (process.get(key_sampled()) ?? "1") == "1"
+  for p in chosen_propagators() {
+    if p == "baggage" {
+      let b = process.get(key_baggage()) ?? ""
+      if b != "" {
+        out.push(http.Header("baggage", b))
+      }
+    } else if t != "" and s != "" {
+      if p == "tracecontext" {
+        out.push(http.Header("traceparent", "00-{t}-{s}-" + if sampled { "01" } else { "00" }))
+        match process.get(key_state()) {
+          some(state) -> out.push(http.Header("tracestate", state))
+          none -> {}
+        }
+      } else if p == "b3" {
+        out.push(http.Header("b3", "{t}-{s}-" + if sampled { "1" } else { "0" }))
+      } else {
+        out.push(http.Header("X-B3-TraceId", t))
+        out.push(http.Header("X-B3-SpanId", s))
+        out.push(http.Header("X-B3-Sampled", if sampled { "1" } else { "0" }))
+      }
+    }
   }
   out
 }
@@ -1386,13 +1900,414 @@ fn headers() -> List[http.Header] {
 fn continue_trace(traceparent: String) -> Bool {
   match parse_traceparent(traceparent) {
     some(c) -> {
-      process.put(key_trace(), c.trace_id)
-      process.put(key_span(), c.span_id)
-      process.put(key_sampled(), if c.sampled { "1" } else { "0" })
+      join(c)
       true
     }
     none -> false
   }
+}
+
+/*
+  Continues the trace a message's headers carry (as observe.headers() made
+  them, in any of the chosen formats), and takes its baggage: for a queue
+  consumer. true if they held a trace.
+*/
+fn continue_from(headers: List[http.Header]) -> Bool {
+  extract(fn(name: String) => header_in(headers, name))
+}
+
+// A header's value, the name in any case.
+fn header_in(headers: List[http.Header], name: String) -> String? {
+  let want = name.lower()
+  for h in headers {
+    if h.name.lower() == want {
+      return h.value
+    }
+  }
+  none
+}
+
+// Takes the trace (and baggage) from headers read with `get`, in each
+// chosen format; a later one wins, as in OpenTelemetry's SDKs.
+fn extract(get: fn(String) -> String?) -> Bool {
+  var found = false
+  for p in chosen_propagators() {
+    if p == "tracecontext" {
+      match parse_traceparent(get("traceparent") ?? "") {
+        some(c) -> {
+          join(c)
+          match get("tracestate") {
+            some(state) -> process.put(key_state(), state)
+            none -> {}
+          }
+          found = true
+        }
+        none -> {}
+      }
+    } else if p == "b3" {
+      match parse_b3(get("b3") ?? "") {
+        some(c) -> {
+          join_b3(c)
+          found = true
+        }
+        none -> {}
+      }
+    } else if p == "b3multi" {
+      match parse_b3_multi(get("X-B3-TraceId") ?? "", get("X-B3-SpanId") ?? "", get("X-B3-Sampled") ?? "", get("X-B3-Flags") ?? "") {
+        some(c) -> {
+          join_b3(c)
+          found = true
+        }
+        none -> {}
+      }
+    } else {
+      match parse_baggage(get("baggage") ?? "") {
+        some(members) -> process.put(key_baggage(), members.join(","))
+        none -> {}
+      }
+    }
+  }
+  found
+}
+
+// Makes a caller's span the current one.
+fn join(c: Context) {
+  process.put(key_trace(), c.trace_id)
+  process.put(key_span(), c.span_id)
+  process.put(key_remote(), c.span_id)
+  process.put(key_sampled(), if c.sampled { "1" } else { "0" })
+  process.remove(key_state())
+}
+
+fn join_b3(c: B3) {
+  join(Context(c.trace_id, c.span_id, c.sampled == "1"))
+  // B3 can leave the choice to us: decided as for a new trace.
+  if c.sampled == "" {
+    process.put(key_sampled(), "")
+  }
+}
+
+// ---------------------------------------------------------------- propagators
+
+/*
+  Chooses the header formats observe.headers() writes and observe.wrap /
+  continue_from read, by OpenTelemetry's names (as OTEL_PROPAGATORS):
+
+    tracecontext    traceparent and tracestate (W3C)
+    baggage         baggage (W3C)
+    b3              b3: one header (Zipkin, Istio)
+    b3multi         X-B3-TraceId, X-B3-SpanId, X-B3-Sampled
+    none            nothing
+
+  The default is ["tracecontext", "baggage"]. Unknown names are left out,
+  and make it give false.
+*/
+fn propagators(names: List[String]) -> Bool {
+  var ok = true
+  var chosen: List[String] = []
+  for n in names {
+    let name = n.trim().lower()
+    if name == "tracecontext" or name == "baggage" or name == "b3" or name == "b3multi" {
+      chosen.push(name)
+    } else if name != "none" and name != "" {
+      ok = false
+    }
+  }
+  process.put(key_propagators(), if chosen.len() == 0 { "none" } else { chosen.join(",") })
+  ok
+}
+
+fn chosen_propagators() -> List[String] {
+  let list = process.get(key_propagators()) ?? "tracecontext,baggage"
+  if list == "none" {
+    return []
+  }
+  list.split(",")
+}
+
+// A trace in B3: sampled is "1", "0" or "" (left to the receiver).
+type B3 {
+  trace_id: String
+  span_id: String
+  sampled: String
+}
+
+/*
+  Reads B3's single header: "<trace>-<span>", then optionally "-<1, 0 or
+  d>" and "-<parent span>". A 16-digit trace id is widened to 32, as the
+  other formats have it. A header with only a sampling choice is ignored.
+*/
+fn parse_b3(text: String) -> B3? {
+  let parts = text.trim().split("-")
+  if parts.len() < 2 or parts.len() > 4 {
+    return none
+  }
+  let sampled = if parts.len() >= 3 { b3_sampled(parts[2]) ?? "x" } else { "" }
+  if sampled == "x" {
+    return none
+  }
+  if parts.len() == 4 and not valid_id(parts[3], 16) {
+    return none
+  }
+  b3_ids(parts[0], parts[1], sampled)
+}
+
+// B3's several headers; X-B3-Flags: 1 (debug) means sampled.
+fn parse_b3_multi(trace: String, span: String, sampled: String, flags: String) -> B3? {
+  let s = sampled.trim().lower()
+  var choice = ""
+  if flags.trim() == "1" or s == "1" or s == "true" {
+    choice = "1"
+  } else if s == "0" or s == "false" {
+    choice = "0"
+  } else if s != "" {
+    return none
+  }
+  b3_ids(trace.trim(), span.trim(), choice)
+}
+
+fn b3_sampled(s: String) -> String? {
+  if s == "1" or s == "d" {
+    return "1"
+  }
+  if s == "0" {
+    return "0"
+  }
+  none
+}
+
+fn b3_ids(trace: String, span: String, sampled: String) -> B3? {
+  let t = if trace.len() == 16 { "0000000000000000" + trace } else { trace }
+  if not valid_id(t, 32) or not valid_id(span, 16) {
+    return none
+  }
+  B3(t, span, sampled)
+}
+
+// Lower-case hex of this length, not all zeros.
+fn valid_id(s: String, len: Int) -> Bool {
+  s.len() == len and is_hex(s) and not all_zeros(s)
+}
+
+// ---------------------------------------------------------------- baggage
+
+// One piece of baggage.
+type Baggage {
+  key: String
+  value: String
+}
+
+/*
+  Puts a value in the baggage: it goes with every call and message this
+  process (and the processes it starts) sends, through observe.headers(),
+  to every service down the line: a tenant, a customer tier, a test flag.
+  Values are text; false if the name isn't a valid token (letters, digits
+  and !#$%&'*+-.^_`|~) or the baggage would pass W3C's limits.
+*/
+fn set_baggage(key: String, value: String) -> Bool {
+  if not is_token(key) {
+    return false
+  }
+  var members: List[String] = []
+  for m in current_baggage() {
+    if member_key(m) != key {
+      members.push(m)
+    }
+  }
+  members.push(key + "=" + percent_encode(value))
+  if not within_limits(members) {
+    return false
+  }
+  process.put(key_baggage(), members.join(","))
+  true
+}
+
+// A value from the baggage (set here, or that came with the request).
+fn baggage(key: String) -> String? {
+  var found: String? = none
+  for m in current_baggage() {
+    if member_key(m) == key {
+      found = member_value(m)
+    }
+  }
+  found
+}
+
+// Every value in the baggage.
+fn all_baggage() -> List[Baggage] {
+  var out: List[Baggage] = []
+  for m in current_baggage() {
+    out.push(Baggage(member_key(m), member_value(m)))
+  }
+  out
+}
+
+// Takes a value out of the baggage.
+fn remove_baggage(key: String) {
+  var members: List[String] = []
+  for m in current_baggage() {
+    if member_key(m) != key {
+      members.push(m)
+    }
+  }
+  if members.len() == 0 {
+    process.remove(key_baggage())
+  } else {
+    process.put(key_baggage(), members.join(","))
+  }
+}
+
+fn current_baggage() -> List[String] {
+  let b = process.get(key_baggage()) ?? ""
+  if b == "" { [] } else { b.split(",") }
+}
+
+/*
+  Reads a W3C baggage header: "key=value;property,key2=value2". none if
+  it's invalid, or past the limits (as Go's SDK: 180 entries, 8192 bytes,
+  4096 per entry): then it's dropped whole. Entries keep their properties.
+*/
+fn parse_baggage(header: String) -> List[String]? {
+  var out: List[String] = []
+  if header.trim() == "" {
+    return out
+  }
+  for raw in header.split(",") {
+    let m = raw.trim()
+    let parts = m.split(";")
+    let kv = parts[0]
+    match kv.find("=") {
+      some(i) -> {
+        let k = kv.slice(0, i).trim()
+        let v = kv.slice(i + 1, kv.len()).trim()
+        if not is_token(k) or not baggage_value(v) {
+          return none
+        }
+        var member = k + "=" + v
+        var p = 1
+        while p < parts.len() {
+          let prop = parts[p].trim()
+          if prop == "" {
+            return none
+          }
+          member = member + ";" + prop
+          p += 1
+        }
+        out.push(member)
+      }
+      none -> return none
+    }
+  }
+  if not within_limits(out) {
+    return none
+  }
+  out
+}
+
+fn within_limits(members: List[String]) -> Bool {
+  if members.len() > 180 {
+    return false
+  }
+  for m in members {
+    if m.len() > 4096 {
+      return false
+    }
+  }
+  members.join(",").len() <= 8192
+}
+
+fn member_key(m: String) -> String {
+  let kv = m.split(";")[0]
+  kv.slice(0, kv.find("=") ?? kv.len())
+}
+
+fn member_value(m: String) -> String {
+  let kv = m.split(";")[0]
+  let i = kv.find("=") ?? kv.len()
+  percent_decode(kv.slice(i + 1, kv.len()))
+}
+
+// An HTTP token (RFC 9110): what baggage keys may be.
+fn is_token(s: String) -> Bool {
+  if s == "" {
+    return false
+  }
+  var i = 0
+  while i < s.len() {
+    let b = s.byte(i)
+    let alnum = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+    if not alnum and not "!#$%&'*+-.^_`|~".contains(s.slice(i, i + 1)) {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+// W3C baggage-octets: printable ASCII but space, ", comma, ; and \.
+fn baggage_value(s: String) -> Bool {
+  var i = 0
+  while i < s.len() {
+    let b = s.byte(i)
+    if b < 33 or b > 126 or b == 34 or b == 44 or b == 59 or b == 92 {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+// Text as baggage (and OTLP header) values carry it: each byte that isn't
+// a plain baggage-octet, and %, as %XX.
+fn percent_encode(s: String) -> String {
+  let hex = "0123456789ABCDEF"
+  var out = ""
+  var i = 0
+  while i < s.len() {
+    let b = s.byte(i)
+    if b < 33 or b > 126 or b == 34 or b == 44 or b == 59 or b == 92 or b == 37 {
+      out = out + "%" + hex.slice(b / 16, b / 16 + 1) + hex.slice(b % 16, b % 16 + 1)
+    } else {
+      out = out + s.slice(i, i + 1)
+    }
+    i += 1
+  }
+  out
+}
+
+// %XX back to bytes. Text that would not be valid UTF-8 after it, or a
+// broken %, is kept as it came.
+fn percent_decode(s: String) -> String {
+  if not s.contains("%") {
+    return s
+  }
+  var bytes: List[Int] = []
+  var i = 0
+  while i < s.len() {
+    let b = s.byte(i)
+    if b == 37 and i + 2 < s.len() and hex_digit(s.byte(i + 1)) >= 0 and hex_digit(s.byte(i + 2)) >= 0 {
+      bytes.push(hex_digit(s.byte(i + 1)) * 16 + hex_digit(s.byte(i + 2)))
+      i += 3
+    } else {
+      bytes.push(b)
+      i += 1
+    }
+  }
+  String.from_bytes(bytes) ?? s
+}
+
+// A hex digit's value (either case), or -1.
+fn hex_digit(b: Int) -> Int {
+  if b >= 48 and b <= 57 {
+    return b - 48
+  }
+  if b >= 97 and b <= 102 {
+    return b - 87
+  }
+  if b >= 65 and b <= 70 {
+    return b - 55
+  }
+  -1
 }
 
 /*
@@ -1467,11 +2382,11 @@ fn wrap(app: fn(http.Request) -> http.Response) -> fn(http.Request) -> http.Resp
 fn handle(app: fn(http.Request) -> http.Response, req: http.Request) -> http.Response {
   let started = time.now().ns
   let route = route_of(req.path)
-  let _ = continue_trace(req.header("traceparent") ?? "")
-  match req.header("tracestate") {
-    some(state) -> process.put(key_state(), state)
-    none -> {}
-  }
+  // A connection serves its requests one after the other in one process:
+  // each starts clean, with what its own headers bring.
+  forget()
+  process.remove(key_baggage())
+  let _ = extract(fn(name: String) => req.header(name))
   let s = start_span("{req.method} {route}", 2).attr("http.request.method", req.method).attr("url.path", req.path).attr("http.route", route)
   let res = app(req)
   let done = s.attr_int("http.response.status_code", res.code)
@@ -1480,9 +2395,8 @@ fn handle(app: fn(http.Request) -> http.Response, req: http.Request) -> http.Res
   } else {
     done.end()
   }
-  // A connection serves its requests one after the other in one process:
-  // the next request starts clean.
   forget()
+  process.remove(key_baggage())
   let seconds = (time.now().ns - started).to_float() / 1_000_000_000.0
   count_with("http_server_requests_total", ["method", req.method, "route", route, "code", "{res.code}"], 1)
   record_with("http_server_request_duration_seconds", ["method", req.method, "route", route], seconds)

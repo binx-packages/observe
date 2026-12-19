@@ -203,7 +203,7 @@ fn test_spans_reach_the_collector_on_flush() {
   assert(request.contains("\r\nHost: 127.0.0.1:54321\r\n"))
   assert(request.contains("\r\nContent-Type: application/json\r\n"))
   assert(request.contains('"service.name","value":{"stringValue":"orders"}'))
-  assert(request.contains('"spanId":"' + inner.span_id + '","parentSpanId":"' + outer.span_id + '","name":"charge card"'))
+  assert(request.contains('"spanId":"' + inner.span_id + '","parentSpanId":"' + outer.span_id + '","flags":257,"name":"charge card"'))
   assert(request.contains('{"key":"cents","value":{"intValue":"4599"}}'))
   assert_eq(count_of(request, '"spanId"'), 2)
   assert(metric("observe_spans_exported_total 2"))
@@ -761,7 +761,11 @@ fn test_the_environment_sets_headers_and_resource_attributes() -> ! {
   assert(request.starts_with("POST /v1/traces HTTP/1.1"))
   assert(request.contains("\r\nx-api-key: secret\r\n"))
   assert(request.contains("\r\nx-team: payments\r\n"))
-  assert(request.contains('"service.name","value":{"stringValue":"unknown_service"}'))
+  // No service name: the SDKs' "unknown_service:<program>".
+  assert(request.contains('"service.name","value":{"stringValue":"unknown_service:'))
+  // Where it runs, found by itself.
+  assert(request.contains('{"key":"process.runtime.name","value":{"stringValue":"binx"}}'))
+  assert(request.contains('{"key":"host.name","value":{"stringValue":"'))
   assert(request.contains('{"key":"deployment.environment","value":{"stringValue":"test"}}'))
   assert(request.contains('{"key":"service.version","value":{"stringValue":"1.2.0"}}'))
 }

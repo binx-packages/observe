@@ -34,8 +34,12 @@ An example: [examples/shop.bx](examples/shop.bx).
 - [The program's own metrics](#the-programs-own-metrics)
 - [HTTP servers](#http-servers)
 - [Traces](#traces)
+- [Attributes, events and links](#attributes-events-and-links)
 - [Calling other services](#calling-other-services)
+- [Baggage](#baggage)
 - [Sending traces](#sending-traces)
+- [What the collector is told about the program](#what-the-collector-is-told-about-the-program)
+- [Limits](#limits)
 - [Sampling](#sampling)
 - [When the collector fails](#when-the-collector-fails)
 - [How it works](#how-it-works)
@@ -115,17 +119,44 @@ match charge(order) {
 | Function | What it does |
 |---|---|
 | `observe.span(name) -> Span` | Starts a span inside the current one, or a new trace when there's none. It becomes the current span until it ends. |
-| `observe.client_span(name) -> Span` | The same, for a call to another service (OpenTelemetry's client kind). |
-| `s.attr(key, value)`, `s.attr_int(key, n)` | Adds an attribute; gives the span back. Use OpenTelemetry's names where one exists. |
+| `observe.server_span(name)` | The same, for handling a request from another service (`observe.wrap` makes these for HTTP). |
+| `observe.client_span(name)` | For a call to another service: an HTTP request, a database. |
+| `observe.producer_span(name)` | For putting a message in a queue that another service handles later. |
+| `observe.consumer_span(name)` | For handling a message from a queue. |
 | `s.end()` | Ends it: its parent becomes the current span again. |
+| `s.ok()` | Ends it, marked as a success (OpenTelemetry's status `Ok`). |
 | `s.fail(message)` | Ends it as failed, with why. The trace shows it in red. |
+| `s.fail_with(e)` | Ends it as failed with a BinX `Error`: its message, plus an `exception` event with its kind. |
+| `s.rename(name)` | Gives the span another name (once the route is known, say). |
 | `observe.trace_id() -> String?` | The current trace's id: put it in log lines, to find them from the trace. |
+
+A span is a value: `attr`, `event`, `link` and the rest give the span back with the addition, so keep it in a `var` when you add to it later (`s = s.event("retry")`).
 
 **Across processes:** the current trace is kept in [process values](https://github.com/binx-lang/compiler/blob/main/docs/concurrency.md#values-that-follow-the-work), which every `spawn` copies. A process a request starts, and every process that one starts, adds its spans to the same trace, with the span that was current at the `spawn` as their parent. Nothing to pass. A process that's already running keeps the trace it had.
 
+## Attributes, events and links
+
+```
+var s = observe.span("charge card").attr("order.id", "1001").attr_int("cents", 4250)
+s = s.with_attrs([observe.bool("gift", true), observe.texts("tags", ["express", "fragile"])])
+s = s.event_with("retry", [observe.int("attempt", 2)])
+s = s.link(message_traceparent)
+```
+
+| Function | What it does |
+|---|---|
+| `s.attr(key, text)`, `s.attr_int`, `s.attr_float`, `s.attr_bool` | Adds an attribute. Setting a name again replaces its value. Use [OpenTelemetry's names](https://opentelemetry.io/docs/specs/semconv/) where one exists. |
+| `s.with_attr(a)`, `s.with_attrs(list)` | Adds attributes of any type, made with `observe.text`, `int`, `float`, `bool`, or for lists `texts`, `ints`, `floats`, `bools`. |
+| `s.event(name)`, `s.event_with(name, attrs)` | Notes something that happened at this moment: a retry, a cache miss. |
+| `s.record_error(e)` | Notes a BinX `Error` as OpenTelemetry's `exception` event (`exception.type` is its kind, like `NotFound`; `exception.message` its message), without failing the span: for a failure that was handled. |
+| `s.link(traceparent)`, `s.link_with(traceparent, attrs)` | Links the span to a span of another trace: the message that started this work, the requests a batch job handles. An invalid traceparent is ignored. |
+| `s.link_span(other)` | Links it to another span of this program. |
+
+Decimals that are infinite or not a number are sent as OTLP writes them (`"Infinity"`, `"NaN"`).
+
 ## Calling other services
 
-To continue the trace in the service you call, send `observe.headers()` with the request: `traceparent`, and `tracestate` if one came in.
+To continue the trace in the service you call, send `observe.headers()` with the request: by default `traceparent`, `tracestate` if one came in, and `baggage` if there is some.
 
 ```
 let s = observe.client_span("GET payments/charge")
@@ -138,11 +169,34 @@ s.end()
 
 | Function | Gives |
 |---|---|
-| `observe.headers() -> List[http.Header]` | The headers for the current span (empty when there's none). |
+| `observe.headers() -> List[http.Header]` | The headers for the current span and baggage (empty when there's neither). |
 | `observe.traceparent() -> String?` | Just the `traceparent` value. |
-| `observe.continue_trace(traceparent) -> Bool` | Continues a trace from elsewhere: a message from a queue, a job. The next span is its child. `false` for an invalid value. |
+| `observe.continue_from(headers) -> Bool` | Continues the trace a message's headers carry, in any chosen format, and takes its baggage: for a queue consumer. Header names in any case. `true` if they held a trace. |
+| `observe.continue_trace(traceparent) -> Bool` | Continues a trace from just a traceparent. The next span is its child. `false` for an invalid value. |
+| `observe.propagators(names) -> Bool` | Chooses the header formats, by OpenTelemetry's names (as `OTEL_PROPAGATORS`): `tracecontext` (W3C), `baggage`, `b3` (one header, as Zipkin and Istio use), `b3multi` (`X-B3-TraceId`, `X-B3-SpanId`, `X-B3-Sampled`), `none`. The default is `["tracecontext", "baggage"]`. Unknown names are left out, and make it give `false`. |
+
+`observe.wrap` reads incoming requests with the same formats. When several are chosen and a request has more than one, the last one in the list wins, as in OpenTelemetry's SDKs. B3 trace ids of 16 digits are widened to 32, and a B3 trace that leaves the sampling choice open is decided here, as a new trace would be.
 
 `traceparent` is read exactly as [W3C Trace Context](https://www.w3.org/TR/trace-context/) says: version `00` with its exact length, a later version by its first four fields, and version `ff`, upper-case hex or all-zero ids refused.
+
+## Baggage
+
+Values that go with every call and message, to every service down the line: a tenant, a customer tier, a test flag. They're [W3C Baggage](https://www.w3.org/TR/baggage/), so services in other languages read them too.
+
+```
+observe.set_baggage("tenant", "acme")
+...
+let tenant = observe.baggage("tenant") ?? "none"     // in any service the request reaches
+```
+
+| Function | What it does |
+|---|---|
+| `observe.set_baggage(key, value) -> Bool` | Puts a value in. `false` if the name isn't a valid token (letters, digits and ``!#$%&'*+-.^_`|~``), or past the limits (180 entries, 8192 bytes, 4096 per entry, as Go's SDK). |
+| `observe.baggage(key) -> String?` | A value, set here or come with the request. |
+| `observe.all_baggage() -> List[Baggage]` | All of them, each with `key` and `value`. |
+| `observe.remove_baggage(key)` | Takes one out. |
+
+Like the trace, baggage follows `spawn`. It isn't tied to a span: it stays after spans end. `observe.wrap` starts each request with the baggage its own headers bring, and clears it after. Values are percent-encoded on the way out and decoded on the way in, so any text works. Baggage goes to every service you call: never put secrets in it.
 
 ## Sending traces
 
@@ -159,11 +213,13 @@ Spans go to an OpenTelemetry Collector, or anything that takes OTLP over HTTP wi
 |---|---|
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | The collector: `http://collector:4318` (spans go to its `/v1/traces`). |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | The full address for traces, used as it is; wins over the one above. |
-| `OTEL_SERVICE_NAME` | The service's name (`unknown_service` without it). |
-| `OTEL_RESOURCE_ATTRIBUTES` | More about it: `deployment.environment=prod,service.version=1.4.0`. |
+| `OTEL_SERVICE_NAME` | The service's name. Without it, `service.name` from the next variable; without that either, `unknown_service:<program>`. |
+| `OTEL_RESOURCE_ATTRIBUTES` | More about it: `deployment.environment=prod,service.version=1.4.0` (values percent-decoded: `%2C` for a comma). |
 | `OTEL_EXPORTER_OTLP_HEADERS` (or `..._TRACES_HEADERS`) | Headers for every request: `x-api-key=...` for a hosted backend. |
 | `OTEL_EXPORTER_OTLP_CERTIFICATE` (or `..._TRACES_CERTIFICATE`) | A certificate authority file for an HTTPS collector with its own; the system's otherwise. Certificates are always checked. |
-| `OTEL_TRACES_SAMPLER_ARG` | The share of traces to keep: see [sampling](#sampling). |
+| `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | How traces are sampled, and the share to keep: see [sampling](#sampling). |
+| `OTEL_PROPAGATORS` | The header formats: `tracecontext,baggage` by default; see [calling other services](#calling-other-services). |
+| `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT`, `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`, `OTEL_SPAN_EVENT_COUNT_LIMIT`, `OTEL_SPAN_LINK_COUNT_LIMIT`, `OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT`, `OTEL_LINK_ATTRIBUTE_COUNT_LIMIT`, and the general `OTEL_ATTRIBUTE_COUNT_LIMIT`, `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` | See [limits](#limits). |
 | `OTEL_EXPORTER_OTLP_TIMEOUT` (or `..._TRACES_TIMEOUT`) | The longest one request to the collector may take, in ms (10000). |
 | `OTEL_BSP_SCHEDULE_DELAY` | The longest a span waits before its batch goes, in ms (5000). |
 | `OTEL_BSP_EXPORT_TIMEOUT` | The longest one batch may take, its retries included, in ms (30000). |
@@ -173,7 +229,7 @@ Spans go to an OpenTelemetry Collector, or anything that takes OTLP over HTTP wi
 
 It gives `false`, and traces aren't sent, when no endpoint is set. A value that isn't a number (or is negative) is ignored, and the default used, as in OpenTelemetry's own SDKs.
 
-The same settings in code, with `observe.options`:
+The same settings in code, with `observe.options` (the defaults) or `observe.options_from_env()` (the defaults, then the variables):
 
 ```
 var o = observe.options("orders")      // the defaults above
@@ -191,12 +247,35 @@ observe.trace_with("http://collector:4318", o)
 | `max_queue` | 2048 | Spans waiting, at most. |
 | `max_batch` | 512 | Spans per request, at most (never more than `max_queue`). |
 | `retry_first_ms`, `retry_max_ms` | 5000, 30000 | The first wait before a retry, and the longest. |
+| `attr_count`, `attr_length` | 128, -1 | See [limits](#limits) (-1: no limit). |
+| `event_count`, `link_count`, `event_attr_count`, `link_attr_count` | 128 each | See [limits](#limits). |
+| `detect` | `true` | Tell the collector where the program runs: see below. |
 
 **Before the program ends**, call `observe.flush()` (sends what's waiting and waits for the answer, up to a minute; `observe.flush_within(ms)` to choose) or `observe.shutdown()` (the same, then stops sending: spans that end afterwards are dropped). Without one, spans from the program's last seconds are lost.
+
+## What the collector is told about the program
+
+Every batch says which service it comes from, and where it runs, with OpenTelemetry's names: `service.name`, `telemetry.sdk.name`, `.language` and `.version`, then `host.name`, `host.arch`, `os.type`, `process.pid`, `process.executable.name` and `.path`, `process.runtime.name` (`binx`) and `.version`. Your own resource attributes win over what was found. `detect = false` sends only the service and yours.
+
+## Limits
+
+As in OpenTelemetry's SDKs, a span carries at most 128 attributes, 128 events and 128 links, and each event and link at most 128 attributes. A name set again keeps its last value; attributes past the limit are dropped; events and links past it drop the oldest ones. What was dropped is counted in the span (`droppedAttributesCount`, `droppedEventsCount`, `droppedLinksCount`), so the trace shows it. Text can also be cut to a number of characters (never in the middle of one): no limit by default. All are set with the options or the variables above.
 
 ## Sampling
 
 `observe.sample(0.1)` keeps one trace in ten. The decision comes from the trace id, so every service that sees a trace decides the same way. A trace that comes with a request keeps the caller's choice. Spans of a trace that isn't kept cost almost nothing: ids are still made and passed on (with the `00` flag), but nothing is sent. Call it in `main`, before starting other processes, which inherit it.
+
+For the other ways OpenTelemetry samples, `observe.sampler(name, ratio)`, with the names `OTEL_TRACES_SAMPLER` takes:
+
+| Name | Keeps |
+|---|---|
+| `parentbased_always_on` (the default) | What the caller chose; every new trace. |
+| `parentbased_always_off` | What the caller chose; no new trace. |
+| `parentbased_traceidratio` | What the caller chose; `ratio` of new traces (`observe.sample` sets this one). |
+| `always_on`, `always_off` | Every trace, or none, whatever the caller chose. |
+| `traceidratio` | `ratio` of traces, whatever the caller chose. |
+
+An unknown name changes nothing, and gives `false`. Remote samplers (`jaeger_remote`) aren't supported.
 
 ## When the collector fails
 
