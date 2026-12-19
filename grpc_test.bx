@@ -1,0 +1,595 @@
+// OTLP over gRPC: HPACK checked against Go's own encoder (testdata), and
+// whole HTTP/2 conversations scripted frame by frame: settings, flow
+// control, pings, padding, continuation, resets, goaway, every kind of
+// answer. The real Collector takes these calls in ./test.sh.
+
+import base64
+import env
+import fs
+import gzip
+import net
+import observe
+import time
+import tls
+
+// ---------------------------------------------------------------- helpers
+
+fn bytes(h: String) -> Bytes {
+  let digits = "0123456789abcdef"
+  var out: List[Int] = []
+  var i = 0
+  while i + 1 < h.len() {
+    out.push((digits.find(h.slice(i, i + 1)) ?? 0) * 16 + (digits.find(h.slice(i + 1, i + 2)) ?? 0))
+    i += 2
+  }
+  Bytes.from_list(out) ?? panic("bytes")
+}
+
+// A vector from testdata/hpack-vectors.txt, by name.
+fn vector(name: String) -> Bytes {
+  let text = fs.read("testdata/hpack-vectors.txt") ?? panic("no vectors")
+  for line in text.split("\n") {
+    if line.starts_with(name + " ") {
+      return bytes(line.slice(name.len() + 1, line.len()))
+    }
+  }
+  panic("no vector {name}")
+}
+
+fn decode(t: observe.Hpack, block: Bytes) -> observe.Decoded {
+  observe.hpack_decode(observe.huffman(), t, block)
+}
+
+fn joined(headers: List[String]) -> String {
+  headers.join("|")
+}
+
+// ---------------------------------------------------------------- HPACK
+
+fn test_a_grpc_answer_from_gos_encoder_decodes() {
+  let first = decode(observe.hpack(), vector("answer"))
+  assert(first.ok)
+  assert_eq(joined(first.headers), ":status|200|content-type|application/grpc|grpc-encoding|gzip")
+  // The trailers reuse the first block's table entries.
+  let second = decode(first.table, vector("trailers"))
+  assert(second.ok)
+  assert_eq(joined(second.headers), "grpc-status|14|grpc-message|the collector is busy, Montr%C3%A9al|content-type|application/grpc")
+}
+
+fn test_a_small_table_evicts_its_oldest_entries() {
+  let d = decode(observe.hpack(), vector("small"))
+  assert(d.ok)
+  assert_eq(d.headers.len(), 12)
+  for i in 0..6 {
+    assert_eq(d.headers[i * 2], "x-city-{i % 3}")
+    assert_eq(d.headers[i * 2 + 1], "Montreal Quebec Laval")
+  }
+  assert_eq(d.table.max, 100)
+  assert(d.table.size <= 100)
+}
+
+fn test_300_random_headers_decode_exactly() {
+  let d = decode(observe.hpack(), vector("random"))
+  assert(d.ok)
+  let want = (vector("random-want").to_string() ?? "").split("\n")
+  assert_eq(d.headers.len(), 600)
+  for i in 0..600 {
+    assert_eq(d.headers[i], want[i])
+  }
+}
+
+fn test_huffman_decodes_every_byte() {
+  let out = observe.huffman_decode(observe.huffman(), vector("allbytes")) ?? panic("not decoded")
+  assert_eq(out.len(), 256)
+  for b in 0..256 {
+    assert_eq(out.byte(b), b)
+  }
+}
+
+fn test_bad_huffman_is_refused() {
+  let h = observe.huffman()
+  // "0" is 00000: the 3 bits left must be ones.
+  assert(gone(observe.huffman_decode(h, bytes("00"))))
+  assert_eq((observe.huffman_decode(h, bytes("07")) ?? panic("x")).to_string() ?? "", "0")
+  // More than 7 bits of padding, and a code longer than any.
+  assert(gone(observe.huffman_decode(h, bytes("07ff"))))
+  assert(gone(observe.huffman_decode(h, bytes("ffffffff"))))
+}
+
+// `part` is somewhere in `out`.
+fn has(out: Bytes, part: Bytes) -> Bool {
+  match out.find(part) {
+    some(_) -> true
+    none -> false
+  }
+}
+
+fn gone(b: Bytes?) -> Bool {
+  match b {
+    some(_) -> false
+    none -> true
+  }
+}
+
+fn test_integers_and_strings_read_as_hpack_writes_them() {
+  assert_eq(observe.hp_int(10, 5, 0).hex(), "0a")
+  assert_eq(observe.hp_int(1337, 5, 0).hex(), "1f9a0a")
+  assert_eq(observe.hp_int(42, 8, 0).hex(), "2a")
+  let r = observe.hp_read_int(bytes("1f9a0a"), 0, 5)
+  assert_eq(r.value, 1337)
+  assert_eq(r.next, 3)
+  assert_eq(observe.hp_read_int(bytes(""), 0, 5).next, -1)
+  assert_eq(observe.hp_read_int(bytes("1f9a"), 0, 5).next, -1)
+  assert_eq(observe.hp_read_int(bytes("1fffffffffffffffffff"), 0, 5).next, -1)
+  let h = observe.huffman()
+  assert_eq(observe.hp_read_str(h, observe.hp_str("Montréal"), 0).text, "Montréal")
+  assert_eq(observe.hp_read_str(h, bytes(""), 0).next, -1)
+  assert_eq(observe.hp_read_str(h, bytes("05616263"), 0).next, -1)
+  // Bytes that aren't UTF-8, and Huffman that isn't valid.
+  assert_eq(observe.hp_read_str(h, bytes("01ff"), 0).next, -1)
+  assert_eq(observe.hp_read_str(h, bytes("8100"), 0).next, -1)
+}
+
+fn test_broken_blocks_are_refused() {
+  let t = observe.hpack()
+  // An index past both tables; a literal naming one; a table bigger than
+  // allowed; a size update cut short; a literal's name or value cut short.
+  for block in ["be", "7e0161", "3fe21f", "3f", "4005", "400161", "1f", "0f"] {
+    assert(not decode(t, bytes(block)).ok)
+  }
+  // A literal with a new name, never indexed: not added to the table.
+  let d = decode(t, bytes("10" + "0178" + "0179"))
+  assert(d.ok)
+  assert_eq(joined(d.headers), "x|y")
+  assert_eq(d.table.names.len(), 0)
+  // A size update to 0 empties the table.
+  let filled = decode(t, bytes("40" + "0178" + "0179"))
+  assert_eq(filled.table.names.len() - filled.table.first, 1)
+  let emptied = decode(filled.table, bytes("20"))
+  assert(emptied.ok)
+  assert_eq(emptied.table.size, 0)
+}
+
+fn test_our_headers_read_back() {
+  var o = observe.options("orders")
+  o.protocol = "grpc"
+  o.compression = "gzip"
+  o.headers = ["X-API-Key", "secret"]
+  let t = observe.target_of("https://collector.example.com:4317", o) ?? panic("target")
+  let d = decode(observe.hpack(), observe.grpc_headers(t))
+  assert(d.ok)
+  let h = joined(d.headers)
+  assert(h.starts_with(":method|POST|:scheme|https|:path|/opentelemetry.proto.collector.trace.v1.TraceService/Export|:authority|collector.example.com:4317|content-type|application/grpc|te|trailers|"))
+  assert(h.contains("|grpc-timeout|10000m|"))
+  assert(h.contains("|grpc-encoding|gzip|"))
+  assert(h.ends_with("|x-api-key|secret"))
+  o.compression = "none"
+  let plain = observe.target_of("http://collector:4317", o) ?? panic("target")
+  let p = joined(decode(observe.hpack(), observe.grpc_headers(plain)).headers)
+  assert(p.contains(":scheme|http|"))
+  assert(not p.contains("grpc-encoding"))
+  // A huge timeout is capped at gRPC's 8 digits.
+  o.timeout_ms = 1000000000
+  let long = observe.target_of("http://collector:4317", o) ?? panic("target")
+  assert(joined(decode(observe.hpack(), observe.grpc_headers(long)).headers).contains("|grpc-timeout|99999999m|"))
+}
+
+// ---------------------------------------------------------------- scripted conversations
+
+fn frame(kind: Int, flags: Int, stream: Int, payload: Bytes) -> Bytes {
+  observe.h2_frame(kind, flags, stream, payload)
+}
+
+fn block(pairs: List[String]) -> Bytes {
+  var out = "".to_bytes()
+  var i = 0
+  while i + 1 < pairs.len() {
+    out = out + observe.hp_new(pairs[i], pairs[i + 1])
+    i += 2
+  }
+  out
+}
+
+// The answer's headers and trailers as frames: :status, then
+// grpc-status and more.
+fn headers(pairs: List[String], end: Bool) -> Bytes {
+  frame(1, 4 + if end { 1 } else { 0 }, 1, block(pairs))
+}
+
+fn message(body: Bytes) -> Bytes {
+  observe.pb_list([0]) + observe.be32(body.len()) + body
+}
+
+fn target(compression: String) -> observe.Target {
+  var o = observe.options("orders")
+  o.protocol = "grpc"
+  o.compression = compression
+  observe.target_of("http://127.0.0.1:4317", o) ?? panic("target")
+}
+
+/*
+  Runs a call against `script`: each item is what one read returns, then
+  reads find nothing. Writes go to `sent`; after `writes` of them, they
+  fail (-1: never).
+*/
+fn call(body: Bytes, script: List[Bytes], writes: Int, sent: Channel[Bytes]) -> observe.Answer {
+  let reads: Channel[Bytes] = channel(script.len() + 1)
+  for s in script {
+    reads.send(s)
+  }
+  let tokens: Channel[Bool] = channel(1000)
+  let n = if writes < 0 { 1000 } else { writes }
+  for _ in 0..n {
+    tokens.send(true)
+  }
+  observe.grpc_call(target("none"), body,
+    fn(b: Bytes) -> Bool {
+    match tokens.receive_within(1) {
+      some(_) -> {
+        sent.send(b)
+        true
+      }
+      none -> false
+    }
+  },
+    fn(ms: Int) => reads.receive_within(1), time.now_ms() + 5000)
+}
+
+fn ok_answer(rest: Bytes) -> List[Bytes] {
+  [headers([":status", "200", "content-type", "application/grpc"], false), rest, headers(["grpc-status", "0"], true)]
+}
+
+// Several frames as one read.
+fn chunks(list: List[Bytes]) -> Bytes {
+  var out = "".to_bytes()
+  for b in list {
+    out = out + b
+  }
+  out
+}
+
+fn everything(sent: Channel[Bytes]) -> Bytes {
+  var out = "".to_bytes()
+  while true {
+    match sent.receive_within(1) {
+      some(b) -> out = out + b
+      none -> break
+    }
+  }
+  out
+}
+
+fn test_a_call_that_succeeds() {
+  let sent: Channel[Bytes] = channel(1000)
+  let partial = observe.pb_message(1, observe.pb_uint(1, 2))
+  let a = call("request".to_bytes(), ok_answer(frame(0, 0, 1, message(partial))), -1, sent)
+  assert_eq(a.code, 200)
+  assert_eq(a.why, "")
+  assert_eq(observe.rejected_spans_proto(a.body), 2)
+  let out = everything(sent)
+  // The preface, our settings, the headers, the message ending the stream.
+  assert_eq(out.slice(0, 24).to_string() ?? "", "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+  assert_eq(out.slice(24, 39).hex(), "000006" + "04" + "00" + "00000000" + "000200000000")
+  assert(has(out, frame(0, 1, 1, message("request".to_bytes()))))
+}
+
+fn test_settings_pings_and_flow_control_are_followed() {
+  let sent: Channel[Bytes] = channel(1000)
+  // 70 000 bytes: more than the first window. The server lowers the
+  // stream window by 5535 and raises the frame size, pings, then opens
+  // the windows.
+  var big = "".to_bytes()
+  while big.len() < 70000 {
+    big = big + "Montreal, Quebec, Laval, Gatineau. ".to_bytes()
+  }
+  let settings = frame(4, 0, 0, observe.pb_list([0, 4, 0, 0, 234, 96, 0, 5, 0, 0, 64, 0, 0, 99, 0, 0, 0, 1]))
+  let ping = frame(6, 0, 0, bytes("0102030405060708"))
+  let ping_ack = frame(6, 1, 0, bytes("0102030405060708"))
+  let open = frame(8, 0, 0, observe.be32(100000)) + frame(8, 0, 1, observe.be32(100000)) + frame(8, 0, 3, observe.be32(5))
+  let script = [settings, frame(4, 1, 0, "".to_bytes()), ping, ping_ack, open, chunks(ok_answer(frame(0, 0, 1, message("".to_bytes()))))]
+  let a = call(big, script, -1, sent)
+  assert_eq(a.code, 200)
+  let out = everything(sent)
+  // Settings acknowledged, the ping answered with its data.
+  assert(has(out, frame(4, 1, 0, "".to_bytes())))
+  assert(has(out, frame(6, 1, 0, bytes("0102030405060708"))))
+  // Every byte of the message went, in frames no larger than allowed.
+  var at = 24
+  var data = 0
+  var largest = 0
+  while at + 9 <= out.len() {
+    let size = out.byte(at) << 16 | out.byte(at + 1) << 8 | out.byte(at + 2)
+    if out.byte(at + 3) == 0 {
+      data += size
+      largest = if size > largest { size } else { largest }
+    }
+    at += 9 + size
+  }
+  assert_eq(data, big.len() + 5)
+  assert(largest <= 16384)
+}
+
+fn test_padding_priority_and_continuation_are_read() {
+  let sent: Channel[Bytes] = channel(1000)
+  // Headers padded and with a priority, the block split over a
+  // CONTINUATION; the data padded; frames for other streams and of
+  // unknown types skipped.
+  let first = block([":status", "200"])
+  let rest = block(["grpc-status", "0"])
+  let padded_headers = frame(1, 8 + 32, 1, observe.pb_list([2]) + bytes("0000000010") + first + bytes("0000"))
+  let trailers = frame(1, 1, 1, rest.slice(0, 3)) + frame(9, 4, 1, rest.slice(3, rest.len()))
+  let reply = observe.pb_message(1, observe.pb_uint(1, 4))
+  let padded_data = frame(0, 8, 1, observe.pb_list([3]) + message(reply) + bytes("000000"))
+  let noise = frame(0, 0, 3, bytes("ff")) + frame(200, 0, 0, bytes("ff")) + frame(8, 0, 0, bytes("00"))
+  let a = call("x".to_bytes(), [padded_headers, noise, padded_data, trailers], -1, sent)
+  assert_eq(a.code, 200)
+  assert_eq(observe.rejected_spans_proto(a.body), 4)
+}
+
+fn test_grpc_errors_are_named_and_sorted_for_retries() {
+  let sent: Channel[Bytes] = channel(1000)
+  let busy = call("x".to_bytes(), [headers([":status", "200", "grpc-status", "14", "grpc-message", "busy%2C%20try%20later"], true)], -1, sent)
+  assert_eq(busy.code, 1014)
+  assert_eq(busy.why, "gRPC UNAVAILABLE: busy, try later")
+  assert(observe.retryable(busy))
+  let bad = call("x".to_bytes(), [headers([":status", "200", "grpc-status", "3"], true)], -1, sent)
+  assert_eq(bad.why, "gRPC INVALID_ARGUMENT")
+  assert(not observe.retryable(bad))
+  for code in [1, 4, 10, 11, 14, 15] {
+    assert(observe.grpc_retryable(1000 + code, -1))
+  }
+  for code in [2, 3, 5, 6, 7, 8, 9, 12, 13, 16] {
+    assert(not observe.grpc_retryable(1000 + code, -1))
+  }
+  assert_eq(observe.grpc_code_name(16), "UNAUTHENTICATED")
+  assert_eq(observe.grpc_code_name(99), "99")
+  assert_eq(observe.grpc_code_name(-1), "-1")
+}
+
+// google.rpc.Status { details: [Any { type_url, value: RetryInfo }] },
+// base64 without padding, as grpc-status-details-bin is sent.
+fn retry_details(seconds: Int, nanos: Int) -> String {
+  let duration = observe.pb_uint(1, seconds) + observe.pb_uint(2, nanos)
+  let info = observe.pb_message(1, duration)
+  let other = observe.pb_message(3, observe.pb_string(1, "type.googleapis.com/google.rpc.ErrorInfo"))
+  let any = observe.pb_message(3, observe.pb_string(1, "type.googleapis.com/google.rpc.RetryInfo") + observe.pb_message(2, info))
+  let status = observe.pb_uint(1, 8) + other + any
+  var text = base64.encode(status)
+  while text.ends_with("=") {
+    text = text.slice(0, text.len() - 1)
+  }
+  text
+}
+
+fn test_resource_exhausted_is_retried_only_when_the_server_says_when() {
+  let sent: Channel[Bytes] = channel(1000)
+  let told = call("x".to_bytes(), [headers([":status", "200", "grpc-status", "8", "grpc-status-details-bin", retry_details(2, 500000000)], true)], -1, sent)
+  assert_eq(told.code, 1008)
+  assert_eq(told.retry_after_ms, 2500)
+  assert(observe.retryable(told))
+  let untold = call("x".to_bytes(), [headers([":status", "200", "grpc-status", "8"], true)], -1, sent)
+  assert_eq(untold.retry_after_ms, -1)
+  assert(not observe.retryable(untold))
+  assert_eq(observe.retry_info("not base64!"), -1)
+  assert_eq(observe.retry_info(""), -1)
+  // A RetryInfo with no delay: retry at once.
+  let empty = observe.pb_message(3, observe.pb_string(1, "type.googleapis.com/google.rpc.RetryInfo"))
+  assert_eq(observe.retry_info(base64.encode(empty)), 0)
+}
+
+fn test_answers_that_arent_grpcs() {
+  let sent: Channel[Bytes] = channel(1000)
+  // A proxy's 503; an answer without grpc-status; nothing at all.
+  let proxy = call("x".to_bytes(), [headers([":status", "503"], true)], -1, sent)
+  assert_eq(proxy.code, 503)
+  assert(observe.retryable(proxy))
+  let quiet = call("x".to_bytes(), [headers([":status", "200"], false), frame(0, 1, 1, "".to_bytes())], -1, sent)
+  assert_eq(quiet.why, "no answer")
+  let silent = call("x".to_bytes(), [], -1, sent)
+  assert_eq(silent.why, "no answer")
+  let ended = call("x".to_bytes(), [frame(0, 1, 1, "".to_bytes())], -1, sent)
+  assert_eq(ended.why, "no answer")
+  // An OK with an empty answer, or one shorter than its prefix.
+  let empty = call("x".to_bytes(), [headers([":status", "200", "grpc-status", "0"], true)], -1, sent)
+  assert_eq(empty.code, 200)
+  assert_eq(empty.body.len(), 0)
+}
+
+fn test_a_gzipped_answer_is_unpacked() {
+  let sent: Channel[Bytes] = channel(1000)
+  let reply = observe.pb_message(1, observe.pb_uint(1, 6))
+  let packed = gzip.compress(reply)
+  let data = frame(0, 0, 1, observe.pb_list([1]) + observe.be32(packed.len()) + packed)
+  let a = call("x".to_bytes(), ok_answer(data), -1, sent)
+  assert_eq(observe.rejected_spans_proto(a.body), 6)
+  // Marked gzip but not gzip: no partial success to read.
+  let fake = frame(0, 0, 1, observe.pb_list([1]) + observe.be32(3) + "abc".to_bytes())
+  assert_eq(call("x".to_bytes(), ok_answer(fake), -1, sent).body.len(), 0)
+}
+
+fn test_resets_goaway_and_broken_frames_mean_no_answer() {
+  let sent: Channel[Bytes] = channel(1000)
+  let none_cases = [
+    frame(3, 0, 1, observe.be32(7)),
+    frame(7, 0, 0, observe.be32(0) + observe.be32(0)),
+    frame(7, 0, 0, bytes("00")),
+  // Padding longer than the frame; a priority with too few bytes.
+    frame(1, 8, 1, observe.pb_list([9]) + bytes("00")),
+    frame(1, 8, 1, "".to_bytes()),
+    frame(1, 32 + 4, 1, bytes("0000")),
+  // A header block HPACK can't read.
+    frame(1, 4, 1, bytes("be")),
+  // A frame cut short: the connection ends inside it.
+    bytes("00000a00"),
+    bytes("00000a000100000001ff")
+  ]
+  for f in none_cases {
+    let a = call("x".to_bytes(), [f], -1, sent)
+    assert_eq(a.code, 0)
+    assert_eq(a.why, "no answer")
+  }
+  // A goaway after our stream: the call still finishes.
+  let later = frame(7, 0, 0, observe.be32(1) + observe.be32(0))
+  assert_eq(call("x".to_bytes(), [later, chunks(ok_answer("".to_bytes()))], -1, sent).code, 200)
+}
+
+fn test_a_write_that_fails_at_any_step_means_no_answer() {
+  let settings = frame(4, 0, 0, "".to_bytes())
+  let ping = frame(6, 0, 0, bytes("0000000000000000"))
+  // 0: the preface; 1: the data; 2: the settings' ack; 2 again, after a
+  // ping first: its ack.
+  for c in [[0, 0], [1, 0], [2, 1], [2, 2]] {
+    let sent: Channel[Bytes] = channel(1000)
+    let script = if c[1] == 0 { ok_answer("".to_bytes()) } else if c[1] == 1 { [settings] } else { [ping] }
+    let a = call("x".to_bytes(), script, c[0], sent)
+    assert_eq(a.why, "no answer")
+  }
+}
+
+fn test_the_deadline_ends_a_call() {
+  let a = observe.grpc_call(target("none"), "x".to_bytes(), fn(b: Bytes) => true, fn(ms: Int) -> Bytes? {
+    "".to_bytes()
+  }, time.now_ms() + 20)
+  assert_eq(a.why, "no answer")
+  assert(gone(observe.fill("".to_bytes(), 1, fn(ms: Int) -> Bytes? {
+    none
+  }, time.now_ms() - 1)))
+}
+
+fn test_no_collector_means_no_connection() {
+  var o = observe.options("orders")
+  o.protocol = "grpc"
+  o.timeout_ms = 500
+  let t = observe.target_of("http://127.0.0.1:54399", o) ?? panic("target")
+  assert_eq(observe.grpc_post(t, "x".to_bytes()).why, "can't connect")
+}
+
+fn test_the_environment_can_choose_grpc() -> ! {
+  env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")?
+  assert_eq(observe.options_from_env().protocol, "grpc")
+}
+
+// ---------------------------------------------------------------- through the exporter
+
+/*
+  Answers each call with OK once it has all of it (its stream ended, as a
+  real server waits for), and sends `got` what it received. A call cut
+  short (`--faults`) gets no answer, as from a real server.
+*/
+fn h2_collector(port: Int, got: Channel[Bytes], ready: Channel[Bool]) {
+  let l = net.listen(port) ?? panic("port {port} is taken")
+  ready.send(true)
+  while true {
+    let c = l.accept() ?? panic("accept failed")
+    var data = "".to_bytes()
+    while not stream_ended(data) {
+      match c.read_bytes_within(5000) ?? none {
+        some(part) -> data = data + part
+        none -> break
+      }
+    }
+    if stream_ended(data) {
+      got.send(data)
+      let _ = c.write_bytes(chunks(ok_answer("".to_bytes())))
+    }
+    c.close()
+  }
+}
+
+// After the preface, a DATA frame that ends stream 1 has arrived whole.
+fn stream_ended(data: Bytes) -> Bool {
+  var at = 24
+  while at + 9 <= data.len() {
+    let size = data.byte(at) << 16 | data.byte(at + 1) << 8 | data.byte(at + 2)
+    if at + 9 + size > data.len() {
+      return false
+    }
+    if data.byte(at + 3) == 0 and data.byte(at + 4) & 1 != 0 {
+      return true
+    }
+    at += 9 + size
+  }
+  false
+}
+
+fn test_spans_go_over_grpc_through_the_exporter() {
+  let got: Channel[Bytes] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn h2_collector(54353, got, ready)
+  let _ = ready.receive_within(5000) ?? panic("the collector didn't start")
+  var o = observe.options("orders")
+  o.protocol = "grpc"
+  assert(observe.trace_with("http://127.0.0.1:54353", o))
+  let s = observe.span("sent over grpc")
+  s.end()
+  if not observe.flush() {
+    assert((env.get("BINX_FAULTS") ?? "") != "")
+    return
+  }
+  let request = got.receive_within(5000) ?? panic("nothing arrived")
+  assert(has(request, "PRI * HTTP/2.0".to_bytes()))
+  assert(has(request, "sent over grpc".to_bytes()))
+}
+
+// The same over TLS, agreeing on h2 with ALPN (or not, with `alpn` false).
+fn h2_tls_collector(port: Int, alpn: Bool, got: Channel[Bytes], ready: Channel[Bool]) {
+  let attempt = if alpn {
+    tls.listen_alpn(port, "testdata/server.pem", "testdata/server.key", ["h2"])
+  } else {
+    tls.listen(port, "testdata/server.pem", "testdata/server.key")
+  }
+  let l = attempt catch e {
+    panic("can't listen with TLS: {e.message}")
+  }
+  ready.send(true)
+  while true {
+    let c = l.accept() ?? panic("accept failed")
+    var data = "".to_bytes()
+    while not stream_ended(data) {
+      match c.read_bytes_within(5000) ?? none {
+        some(part) -> data = data + part
+        none -> break
+      }
+    }
+    if stream_ended(data) {
+      got.send(data)
+      let _ = c.write_bytes(chunks(ok_answer("".to_bytes())))
+    }
+    c.close()
+  }
+}
+
+fn tls_target(port: Int) -> observe.Target {
+  var o = observe.options("orders")
+  o.protocol = "grpc"
+  o.ca_file = "testdata/ca.pem"
+  o.timeout_ms = 2000
+  observe.target_of("https://localhost:{port}", o) ?? panic("target")
+}
+
+fn test_grpc_goes_over_tls_with_alpn() {
+  let got: Channel[Bytes] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn h2_tls_collector(54354, true, got, ready)
+  let _ = ready.receive_within(5000) ?? panic("the collector didn't start")
+  let a = observe.grpc_post(tls_target(54354), "over tls".to_bytes())
+  if a.code != 200 {
+    assert((env.get("BINX_FAULTS") ?? "") != "")
+    return
+  }
+  assert(has(got.receive_within(5000) ?? panic("nothing arrived"), "over tls".to_bytes()))
+}
+
+fn test_a_tls_collector_without_http2_is_named() {
+  let got: Channel[Bytes] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn h2_tls_collector(54355, false, got, ready)
+  let _ = ready.receive_within(5000) ?? panic("the collector didn't start")
+  let a = observe.grpc_post(tls_target(54355), "x".to_bytes())
+  if (env.get("BINX_FAULTS") ?? "") != "" and a.why == "can't connect with TLS" {
+    return
+  }
+  assert_eq(a.why, "the collector doesn't offer HTTP/2 over TLS")
+  // And no TLS server at all.
+  assert_eq(observe.grpc_post(tls_target(54398), "x".to_bytes()).why, "can't connect with TLS")
+}

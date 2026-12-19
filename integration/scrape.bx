@@ -1,0 +1,47 @@
+// What test.sh runs against a real Prometheus server and Pushgateway: a
+// shop counts orders, times checkouts and payments inside traced spans
+// (so its counts carry exemplars), pushes its metrics to a Pushgateway,
+// saves its text page for promtool, and then serves /metrics for
+// Prometheus to scrape, until it is stopped.
+//
+//   PUSHGATEWAY=http://127.0.0.1:54391 binx run scrape.bx
+
+import env
+import fs
+import observe
+
+fn main() -> ! {
+  observe.describe("shop_orders_total", "Orders placed, by city.")
+  observe.describe("shop_checkout_seconds", "Time to check out, in seconds.")
+  observe.describe("shop_payment_seconds", "Time the payment took, in seconds.")
+  observe.describe("shop_sales_dollars_total", "Sales, in dollars.")
+  observe.describe("shop_jobs_running", "Background jobs running now.")
+  observe.describe("shop_last_restock_seconds", "When the shelves were last restocked.")
+  observe.describe("shop_delivery_seconds", "Time to deliver, in seconds (a native histogram).")
+  observe.objectives("shop_payment_seconds", [0.5, 0.9, 0.99], [0.05, 0.01, 0.001])
+  observe.native("shop_delivery_seconds", 1.1)
+  observe.watch_gauge("shop_cache_entries", "Entries in the cache.", fn() => 128.0)
+
+  // 200 checkouts, each in its own trace.
+  var i = 0
+  while i < 200 {
+    observe.forget()
+    let s = observe.span("checkout")
+    let city = if i % 2 == 0 { "montreal" } else { "quebec" }
+    observe.count_with("shop_orders_total", ["city", city], 1)
+    observe.record("shop_checkout_seconds", (i % 10).to_float() / 100.0)
+    observe.summarize("shop_payment_seconds", i.to_float() / 1000.0)
+    observe.add("shop_sales_dollars_total", 19.99)
+    observe.record("shop_delivery_seconds", (i + 1).to_float() / 100.0)
+    s.end()
+    i += 1
+  }
+  observe.forget()
+  observe.change("shop_jobs_running", 3.0)
+  observe.set_to_now("shop_last_restock_seconds")
+
+  fs.write("metrics-prometheus.txt", observe.metrics_text())?
+  observe.push(env.get("PUSHGATEWAY") ?? "", "nightly_backup", ["instance", "montreal-1", "path", "/var/backups"])?
+  print("pushed")
+  observe.serve_metrics_on(54390)
+}

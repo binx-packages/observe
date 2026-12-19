@@ -1,0 +1,253 @@
+// Native histograms and Prometheus's protobuf format. The cases in
+// testdata/native-vectors.txt were made by Go's own client (v1.25.0, with
+// testdata/nativegen): the same values recorded here must give the same
+// schema, zero bucket, spans and deltas, number for number.
+
+import fs
+import http
+import math
+import observe
+import time
+
+// ---------------------------------------------------------------- reading the protobuf format
+
+// Every MetricFamily message of the protobuf page.
+fn families(page: Bytes) -> List[Bytes] {
+  var out: List[Bytes] = []
+  var at = 0
+  while at < page.len() {
+    let n = observe.pb_read_varint(page, at)
+    out.push(page.slice(n.next, n.next + n.value))
+    at = n.next + n.value
+  }
+  out
+}
+
+fn family(name: String) -> Bytes {
+  for f in families(observe.metrics_proto()) {
+    if text(observe.pb_fields(f, 1)) == name {
+      return f
+    }
+  }
+  panic("no family {name}")
+}
+
+fn text(fields: List[Bytes]) -> String {
+  if fields.len() == 0 { "" } else { fields[0].to_string() ?? "" }
+}
+
+fn uint(fields: List[Bytes]) -> Int {
+  if fields.len() == 0 { 0 } else { observe.pb_read_varint(fields[0], 0).value }
+}
+
+fn sint_of(b: Bytes) -> Int {
+  let n = observe.pb_read_varint(b, 0).value
+  if n & 1 == 0 { (n >> 1) & 9223372036854775807 } else { -((n >> 1) & 9223372036854775807) - 1 }
+}
+
+fn bits(fields: List[Bytes]) -> Int {
+  if fields.len() == 0 { 0 } else { fields[0].int64_le(0) }
+}
+
+fn spans(h: Bytes, field: Int) -> String {
+  var out: List[String] = []
+  for s in observe.pb_fields(h, field) {
+    let offset = observe.pb_fields(s, 1)
+    out.push("{if offset.len() == 0 { 0 } else { sint_of(offset[0]) }}:{uint(observe.pb_fields(s, 2))}")
+  }
+  out.join(",")
+}
+
+fn deltas(h: Bytes, field: Int) -> String {
+  var out: List[String] = []
+  for d in observe.pb_fields(h, field) {
+    out.push("{sint_of(d)}")
+  }
+  out.join(",")
+}
+
+// The histogram as the generator wrote Go's.
+fn described(h: Bytes) -> String {
+  let schema = observe.pb_fields(h, 5)
+  "schema={if schema.len() == 0 { 0 } else { sint_of(schema[0]) }} zt={bits(observe.pb_fields(h, 6))} zc={uint(observe.pb_fields(h, 7))} pos={spans(h, 12)} pd={deltas(h, 13)} neg={spans(h, 9)} nd={deltas(h, 10)} count={uint(observe.pb_fields(h, 1))} sum={bits(observe.pb_fields(h, 2))}"
+}
+
+fn histogram_of(name: String) -> Bytes {
+  let metric = observe.pb_fields(family(name), 4)[0]
+  observe.pb_fields(metric, 7)[0]
+}
+
+// A float from its bits, as the generator wrote them.
+fn from_bits(s: String) -> Float {
+  let b = s.to_int() ?? 0
+  let e = (b >> 52) & 2047
+  let m = b & 4503599627370495
+  var x = 0.0
+  if e == 2047 {
+    x = if m == 0 { 1.0 / 0.0 } else { 0.0 / 0.0 }
+  } else if e == 0 {
+    x = m.to_float() * math.pow(2.0, -1074.0)
+  } else {
+    x = (1.0 + m.to_float() / 4503599627370496.0) * math.pow(2.0, (e - 1023).to_float())
+  }
+  if b < 0 { -x } else { x }
+}
+
+// A NaN sum as "NaN": NaNs differ only in bits that mean nothing.
+fn nan_sum(d: String) -> String {
+  let parts = d.split(" sum=")
+  if from_bits(parts[1]).is_nan() { parts[0] + " sum=NaN" } else { d }
+}
+
+// ---------------------------------------------------------------- Go's cases
+
+fn test_native_histograms_match_go_s_client() -> ! {
+  let lines = fs.read("testdata/native-vectors.txt")?
+  var n = 0
+  for line in lines.split("\n") {
+    if line == "" {
+      continue
+    }
+    let f = line.split("|")
+    let name = "nh_{f[0]}"
+    let values = if f[5] == "" { [] } else { f[5].split(",") }
+    observe.native_with(name, from_bits(f[1]), from_bits(f[2]), f[3].to_int() ?? 0, 0, from_bits(f[4]))
+    for v in values {
+      observe.record(name, from_bits(v))
+    }
+    assert_eq("{f[0]}: {nan_sum(described(histogram_of(name)))}", "{f[0]}: {nan_sum(f[6])}")
+    n += 1
+  }
+  assert_eq(n, 16)
+}
+
+// ---------------------------------------------------------------- the rest
+
+fn test_a_native_histogram_has_no_classic_buckets_unless_chosen() {
+  observe.native("nh_only", 1.1)
+  observe.record("nh_only", 0.3)
+  let text = observe.metrics_text()
+  assert(text.contains("nh_only_bucket\{le=\"+Inf\"} 1\n"))
+  assert(not text.contains("nh_only_bucket\{le=\"0.5\"}"))
+  // Limits chosen first are kept, with the native buckets.
+  observe.buckets("nh_both", [0.5, 1.0])
+  observe.native("nh_both", 2.0)
+  observe.record("nh_both", 0.3)
+  assert(observe.metrics_text().contains("nh_both_bucket\{le=\"0.5\"} 1\n"))
+  let h = histogram_of("nh_both")
+  assert_eq(observe.pb_fields(h, 3).len(), 2)
+  assert_eq(sint_of(observe.pb_fields(h, 5)[0]), 0)
+}
+
+fn test_a_bucket_factor_must_be_above_one() {
+  observe.native("nh_bad", 1.0)
+  observe.native("nh_nan", 0.0 / 0.0)
+  let errors = observe.metrics_text()
+  assert(errors.contains("observe_metric_errors_total\{metric=\"nh_bad\",reason=\"its bucket factor must be above 1\"} 1"))
+  assert(errors.contains("observe_metric_errors_total\{metric=\"nh_nan\",reason=\"its bucket factor must be above 1\"} 1"))
+}
+
+fn test_schemas_are_picked_as_go_picks_them() {
+  assert_eq(observe.pick_schema(1.0000001), 8)
+  assert_eq(observe.pick_schema(1.1), 3)
+  assert_eq(observe.pick_schema(2.0), 0)
+  assert_eq(observe.pick_schema(1.0e30), -4)
+}
+
+fn test_nan_counts_but_lands_in_no_bucket() {
+  observe.native("nh_nan_value", 1.1)
+  observe.record("nh_nan_value", 0.0 / 0.0)
+  let h = histogram_of("nh_nan_value")
+  assert_eq(uint(observe.pb_fields(h, 1)), 1)
+  assert_eq(spans(h, 12), "")
+}
+
+fn test_after_min_reset_ms_too_many_buckets_start_again() {
+  observe.native_with("nh_reset", 2.0, observe.default_zero_threshold(), 2, 100, 0.0)
+  observe.record("nh_reset", 1.0)
+  observe.record("nh_reset", 4.0)
+  time.sleep(150)
+  // A third bucket, past min_reset_ms: everything starts again with it.
+  observe.record("nh_reset", 64.0)
+  let h = histogram_of("nh_reset")
+  assert_eq(described(h).split(" sum=")[0], "schema=0 zt=4030721666496593920 zc=0 pos=6:1 pd=1 neg= nd= count=1")
+  // Too soon after: the precision halves instead.
+  observe.record("nh_reset", 1.0)
+  observe.record("nh_reset", 1024.0)
+  assert_eq(sint_of(observe.pb_fields(histogram_of("nh_reset"), 5)[0]), -1)
+}
+
+fn test_exemplars_of_native_histograms_are_kept_ten_deep() {
+  observe.forget()
+  observe.native("nh_ex", 1.1)
+  var i = 0
+  while i < 12 {
+    let s = observe.span("work")
+    observe.record("nh_ex", i.to_float())
+    observe.count("nh_ex_total")
+    s.end()
+    i += 1
+  }
+  observe.forget()
+  // A counter's exemplar, in the protobuf format too.
+  let counter = observe.pb_fields(observe.pb_fields(family("nh_ex_total"), 4)[0], 3)[0]
+  assert_eq(bits(observe.pb_fields(observe.pb_fields(counter, 2)[0], 2)), observe.float_bits(1.0))
+  let h = histogram_of("nh_ex")
+  let kept = observe.pb_fields(h, 16)
+  assert_eq(kept.len(), 10)
+  // The newest last: value 11.
+  assert_eq(bits(observe.pb_fields(kept[9], 2)), observe.float_bits(11.0))
+  let labels = observe.pb_fields(kept[9], 1)
+  assert_eq(text(observe.pb_fields(labels[0], 1)), "trace_id")
+  assert_eq(text(observe.pb_fields(labels[1], 1)), "span_id")
+}
+
+fn test_every_kind_is_in_the_protobuf_format() {
+  observe.count_with("pb_orders_total", ["city", "laval", "plan", "a\"b"], 2)
+  observe.set("pb_temp", 21.5)
+  observe.describe("pb_untyped", "Only described.")
+  observe.objectives("pb_sum", [0.5], [0.05])
+  observe.summarize("pb_sum", 4.0)
+  observe.summarize("pb_plain_sum", 4.0)
+  observe.record("pb_classic", 0.3)
+  observe.watch_gauge("pb_watched", "Watched.", fn() => 7.0)
+
+  let counter = family("pb_orders_total")
+  assert_eq(uint(observe.pb_fields(counter, 3)), 0)
+  let m = observe.pb_fields(counter, 4)[0]
+  let labels = observe.pb_fields(m, 1)
+  assert_eq(text(observe.pb_fields(labels[1], 2)), "a\"b")
+  let c = observe.pb_fields(m, 3)[0]
+  assert_eq(bits(observe.pb_fields(c, 1)), observe.float_bits(2.0))
+  // Its creation time, in seconds since 1970.
+  assert(uint(observe.pb_fields(observe.pb_fields(c, 3)[0], 1)) > 1_700_000_000)
+
+  assert_eq(uint(observe.pb_fields(family("pb_temp"), 3)), 1)
+  assert_eq(uint(observe.pb_fields(family("pb_untyped"), 3)), 3)
+  assert_eq(text(observe.pb_fields(family("pb_untyped"), 2)), "Only described.")
+  let summary = observe.pb_fields(observe.pb_fields(family("pb_sum"), 4)[0], 4)[0]
+  assert_eq(uint(observe.pb_fields(summary, 1)), 1)
+  assert_eq(observe.pb_fields(summary, 3).len(), 1)
+  let plain = observe.pb_fields(observe.pb_fields(family("pb_plain_sum"), 4)[0], 4)[0]
+  assert_eq(observe.pb_fields(plain, 3).len(), 0)
+  let classic = histogram_of("pb_classic")
+  assert_eq(observe.pb_fields(classic, 3).len(), 11)
+  assert_eq(observe.pb_fields(classic, 5).len(), 0)
+  let watched = observe.pb_fields(observe.pb_fields(family("pb_watched"), 4)[0], 2)[0]
+  assert_eq(bits(observe.pb_fields(watched, 1)), observe.float_bits(7.0))
+  // The program's own, with labels.
+  let info = observe.pb_fields(family("binx_info"), 4)[0]
+  assert_eq(text(observe.pb_fields(observe.pb_fields(info, 1)[0], 1)), "version")
+}
+
+fn test_labels_read_back_from_their_text() {
+  let pairs = observe.pairs_of_key("\{a=\"1\",b=\"x\\\"y\\\\z\\nw\"}")
+  assert_eq(pairs.join("|"), "a|1|b|x\"y\\z\nw")
+}
+
+fn test_the_page_speaks_protobuf_when_asked() {
+  let head = "GET /metrics HTTP/1.1\r\nAccept: application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited;q=0.7,text/plain;q=0.3\r\n\r\n"
+  let res = observe.metrics(http.Request("GET", "/metrics", "", "HTTP/1.1", head, ""))
+  assert_eq(res.content_type, "application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited")
+  assert(families(res.body.to_bytes()).len() > 10)
+}

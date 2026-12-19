@@ -1,0 +1,22 @@
+# The Prometheus server of test.sh: scrapes integration/scrape.bx every
+# second, from the container, at the computer's address (host-gateway),
+# three times over: once in each format, so Prometheus itself reads each.
+global:
+  scrape_interval: 1s
+  scrape_timeout: 1s
+
+scrape_configs:
+  # Native histograms and exemplars.
+  - job_name: proto
+    scrape_protocols: [PrometheusProto]
+    static_configs:
+      - targets: ["host.docker.internal:54390"]
+  # Exemplars, in text.
+  - job_name: openmetrics
+    scrape_protocols: [OpenMetricsText1.0.0]
+    static_configs:
+      - targets: ["host.docker.internal:54390"]
+  - job_name: text
+    scrape_protocols: [PrometheusText0.0.4]
+    static_configs:
+      - targets: ["host.docker.internal:54390"]

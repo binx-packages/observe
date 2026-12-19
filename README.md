@@ -22,15 +22,21 @@ That's enough for a service to pass an SRE checklist on its first day:
 - **Every request is measured:** a server span joined to the caller's trace (W3C `traceparent`), and Prometheus's `http_server_requests_total` and `http_server_request_duration_seconds`, by method, route and status.
 - **The program's own health:** processes alive, started, crashed and stopped, processes waiting for a turn, memory and uptime, straight from BinX's scheduler. Most languages can't show these without an agent.
 - **A trace follows the work into every process** a request starts, with nothing to pass along: no `context` parameter on every function.
-- **Your own metrics:** `observe.count("orders_total")`, gauges and histograms, with labels.
+- **Your own metrics:** counters, gauges, histograms (classic and native) and summaries, with labels, exemplars linking them to traces, and a Pushgateway for jobs that end.
 - **Never in the way:** if the collector is down, spans are retried, then dropped and counted. The program never waits on it and never stops because of it.
-- **Checked against the real tools:** every line is run by the tests, which also run under 50 process orders and a network that fails. Then the spans go to a real OpenTelemetry Collector, and the metrics page passes Prometheus's own `promtool`.
+- **Checked against the real tools:** every line is run by the tests, which also run under 50 process orders and a network that fails. Then the spans go to a real OpenTelemetry Collector, and a real Prometheus scrapes the metrics in each of its three formats.
 
 An example: [examples/shop.bx](examples/shop.bx).
 
 ## Contents
 
 - [Metrics](#metrics)
+- [Summaries](#summaries)
+- [Native histograms](#native-histograms)
+- [Exemplars](#exemplars)
+- [Values read when Prometheus asks](#values-read-when-prometheus-asks)
+- [The metrics page](#the-metrics-page)
+- [Jobs that end: the Pushgateway](#jobs-that-end-the-pushgateway)
 - [The program's own metrics](#the-programs-own-metrics)
 - [HTTP servers](#http-servers)
 - [Traces](#traces)
@@ -50,26 +56,125 @@ An example: [examples/shop.bx](examples/shop.bx).
 ```
 observe.count("orders_total")                                          // +1
 observe.count_with("orders_total", ["city", "montreal", "plan", "pro"], 1)
+observe.add("sales_dollars_total", 19.99)                              // a counter, by a fraction
 observe.set("queue_length", 12.0)                                      // a gauge
+observe.change("connections_open", 1.0)                                // a gauge, up or down
 observe.record("payment_seconds", 0.042)                               // a histogram
+observe.summarize("render_seconds", 0.008)                             // a summary
 observe.describe("orders_total", "Orders taken, by city and plan.")
 ```
 
+Every function has a `_with` form that takes labels: `count_with`, `add_with`, `set_with`, `change_with`, `set_to_now_with`, `record_with`, `summarize_with`.
+
 | Function | What it does |
 |---|---|
-| `observe.count(name)` | Adds 1 to a counter. |
-| `observe.count_with(name, labels, by)` | Adds `by` to a counter, for these labels. A counter never goes down: a negative `by` is ignored. |
-| `observe.set(name, value)` / `observe.set_with(name, labels, value)` | Sets a gauge: a number that goes up and down. |
-| `observe.record(name, value)` / `observe.record_with(name, labels, value)` | Records a value in a histogram. Prometheus then gives percentiles and averages. Times are in seconds, as Prometheus expects. |
-| `observe.buckets(name, bounds)` | A histogram's bucket limits, smallest first, instead of the default (5 ms to 10 s, for request times). Call it before the first `record`. |
+| `observe.count(name)` / `count_with(name, labels, by)` | Adds 1 (or `by`) to a counter. A counter never goes down: a negative `by` is ignored. |
+| `observe.add(name, by)` / `add_with(name, labels, by)` | Adds a fraction to a counter: dollars, bytes, seconds of work. |
+| `observe.set(name, value)` / `set_with(...)` | Sets a gauge: a number that goes up and down. |
+| `observe.change(name, by)` / `change_with(...)` | Adds `by` to a gauge, which can be negative: `+1.0` when a connection opens, `-1.0` when it closes. |
+| `observe.set_to_now(name)` / `set_to_now_with(...)` | Sets a gauge to the time now, in seconds since 1970: when the last backup ended. |
+| `observe.record(name, value)` / `record_with(...)` | Records a value in a histogram. Prometheus then gives percentiles and averages. Times are in seconds, as Prometheus expects. |
+| `observe.summarize(name, value)` / `summarize_with(...)` | Records a value in a summary: percentiles worked out by the program. See [summaries](#summaries). |
+| `observe.buckets(name, bounds)` | A histogram's bucket limits, smallest first, instead of the default (5 ms to 10 s, for request times). Limits not in increasing order are refused. |
+| `observe.default_buckets()`, `linear_buckets(start, width, count)`, `exponential_buckets(start, factor, count)` | Bucket limits, as Go's client makes them: `linear_buckets(0.1, 0.1, 5)` is 0.1, 0.2, ... 0.5; `exponential_buckets(100.0, 10.0, 4)` is 100 to 100,000. |
+| `observe.native(name, factor)` | Makes a histogram a native one: see [native histograms](#native-histograms). |
 | `observe.describe(name, help)` | The HELP text Prometheus shows. |
-| `observe.metrics_text()` | Every metric in Prometheus's text format. |
-| `observe.serve_metrics(port)` | Serves them at `:port/metrics`, from a process of its own. Keep that port away from the internet. |
-| `observe.metrics(req)` | Answers a request with them: `"/metrics" -> observe.metrics(req)` in your own router. |
+| `observe.watch_gauge(name, help, read)` / `watch_counter(...)` | A value read at each scrape: see [values read when Prometheus asks](#values-read-when-prometheus-asks). |
+| `observe.forget_series(name, labels)` | Removes one set of labels: a city no longer served, a worker gone. |
+| `observe.reset(name)` | Removes every set of labels of a metric, keeping the metric. |
+| `observe.unregister(name)` | Removes a metric entirely: it can then be made again, of another kind. |
+| `observe.serve_metrics(port)` | Serves the metrics at `:port/metrics`, from a process of its own. Keep that port away from the internet. |
+| `observe.metrics(req)` | Answers a request with them, in the format it asks for: `"/metrics" -> observe.metrics(req)` in your own router. |
+| `observe.metrics_text()`, `openmetrics_text()`, `metrics_proto()` | Every metric in one format: see [the metrics page](#the-metrics-page). |
+| `observe.push(gateway, job, grouping)` | Sends them to a Pushgateway: see [jobs that end](#jobs-that-end-the-pushgateway). |
 
-**Labels** are a list of name and value pairs: `["city", "montreal", "plan", "pro"]`. A name without a value (an odd count) is left out. Keep their values few: one series is kept per combination, so a label holding an order id or an email address would grow without end. Use it for a city, a plan, a status.
+**Labels** are a list of name and value pairs: `["city", "montreal", "plan", "pro"]`. A name without a value (an odd count) is left out, and a name given twice keeps its first value. Keep their values few: one series is kept per combination, so a label holding an order id or an email address would grow without end. Use it for a city, a plan, a status.
 
-**Names** are made valid for Prometheus: anything but letters, digits, `_` and `:` becomes `_` (`http.requests` gives `http_requests`). Label values are escaped. Each metric's kind (counter, gauge, histogram) comes from its first use.
+**Names** are made valid for Prometheus: anything but letters, digits, `_` and `:` becomes `_` (`http.requests` gives `http_requests`). A label name starting with `__` (Prometheus keeps those for itself) loses the extra underscores, and a histogram's `le` or a summary's `quantile` given as your own label becomes `_le` or `_quantile`. Label values are escaped.
+
+**A metric's kind** (counter, gauge, histogram, summary) comes from its first use. Using it as another kind later (`set` on a counter) does nothing to it, and is counted in `observe_metric_errors_total{metric, reason}`, so a mistake shows in Prometheus instead of crashing the program or mixing two kinds. Go's client panics there; a BinX service keeps running.
+
+## Summaries
+
+A summary works out percentiles in the program, where a histogram leaves that to Prometheus:
+
+```
+observe.objectives("render_seconds", [0.5, 0.9, 0.99], [0.05, 0.01, 0.001])
+observe.summarize("render_seconds", 0.008)
+```
+
+- `objectives(name, quantiles, errors)` says which percentiles, and how precise each must be: the 0.99 above is within 0.001 of the truth. Call it before the first `summarize`.
+- They cover the last 10 minutes, in 5 steps, as Go's: an old value stops counting once its step has passed. `objectives_with(name, quantiles, errors, max_age_ms, age_buckets)` changes that.
+- Without `objectives`, a summary has only its count and sum (as Go's, since its v1.0).
+- The algorithm is Go's own (Cormode, Korn, Muthukrishnan and Srivastava's, from `beorn7/perks`), so the memory stays small however many values come: hundreds of samples, not every value.
+
+**Which to choose:** a histogram, almost always. Prometheus can add up histograms across all your servers and work out percentiles from the total; summaries can't be added up (the 99th percentile of two servers isn't the average of theirs). A summary is for one program whose exact percentiles matter, with limits you can't guess in advance.
+
+## Native histograms
+
+Prometheus's newer histograms choose their buckets themselves: no limits to guess, and much finer precision for less memory.
+
+```
+observe.native("payment_seconds", 1.1)        // each bucket at most 10% wider than the last
+observe.record("payment_seconds", 0.042)
+```
+
+- **`factor`** says how fine: 1.1 is a good start (Go's advice). It's rounded to the nearest of Prometheus's schemas, as Go does: from 8 (finest) to -4 (coarsest).
+- **Values near 0**, within 2^-128, go to a zero bucket; negative values have buckets of their own; NaN is counted, in no bucket; infinity goes above the largest number.
+- **`native_with(name, factor, zero_threshold, max_buckets, min_reset_ms, max_zero_threshold)`** keeps a histogram's size in check: past `max_buckets`, it starts again if `min_reset_ms` has passed since it last did, otherwise widens its zero bucket up to `max_zero_threshold`, otherwise halves its precision. That's Go's order, step by step: `native_test.bx` replays 16 histograms built by Go's own client and finds the same schema, zero bucket, spans and deltas, number for number.
+- **Classic buckets too:** call `observe.buckets(name, limits)` first and the histogram keeps both, for dashboards that still read the classic ones.
+- Native histograms travel only in Prometheus's protobuf format. Start Prometheus with `--enable-feature=native-histograms` (needed before Prometheus 3.8) and let it ask for protobuf (`scrape_protocols: [PrometheusProto, ...]`, the default when the feature is on). The text formats show the count, the sum and the classic buckets.
+
+## Exemplars
+
+A metric can point at the trace of one request that made it: click a spike in Grafana, land on the slow request's trace.
+
+Nothing to write: a counter or histogram updated while a sampled span is current keeps the trace and span ids with the value, as Go's `ExemplarAdder` does by hand. A histogram keeps one per bucket (the latest), a native histogram the last 10.
+
+They're sent in OpenMetrics and protobuf, the two formats that carry them (Prometheus needs `--enable-feature=exemplar-storage`).
+
+## Values read when Prometheus asks
+
+Some numbers are already kept somewhere: the entries of a cache, the connections a pool holds. Reading them at each scrape is simpler than updating a gauge every time they change:
+
+```
+observe.watch_gauge("cache_entries", "Entries in the cache.", fn() => cache.len().to_float())
+observe.watch_counter("bytes_compressed_total", "Bytes compressed.", fn() => compressor.total())
+```
+
+`read` runs in the registry's process, at each scrape, so it must be quick and must not record metrics itself (as Go's `GaugeFunc`).
+
+## The metrics page
+
+`observe.metrics(req)` (and `serve_metrics`) answers in the format the scraper asks for in its `Accept` header, as Go's `promhttp` does:
+
+| Format | When | What it carries |
+|---|---|---|
+| Protobuf (`application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited`) | asked for first | Everything: native histograms, exemplars, creation times |
+| OpenMetrics 1.0 (`application/openmetrics-text`) | asked for first | Exemplars, creation times, `# EOF` |
+| Prometheus text 0.0.4 (`text/plain`) | otherwise | Counters, gauges, histograms, summaries |
+
+Gzipped when the scraper accepts it, as Prometheus does. `metrics_text()`, `openmetrics_text()` and `metrics_proto()` give each format directly.
+
+Counters, histograms and summaries carry the time they were created, so Prometheus can tell a restart from a counter that went down.
+
+## Jobs that end: the Pushgateway
+
+A job that ends before Prometheus could scrape it (a nightly backup, a batch import) pushes its metrics to a [Pushgateway](https://github.com/prometheus/pushgateway) instead:
+
+```
+observe.count("rows_imported_total")
+observe.set_to_now("backup_last_success_seconds")
+observe.push("http://pushgateway:9091", "nightly_backup", ["instance", "montreal-1"])?
+```
+
+| Function | What it does (Go's name) |
+|---|---|
+| `observe.push(gateway, job, grouping)` | Replaces the group's metrics with these (`Push`, HTTP PUT). |
+| `observe.push_add(gateway, job, grouping)` | Replaces only the metrics with these names; the group's others stay (`Add`, POST). |
+| `observe.push_delete(gateway, job, grouping)` | Removes the group, when the job is gone for good (`Delete`). |
+
+`grouping` names the group, in pairs. Values with a `/` (a path) are sent in base64, as Go does, so any value works. A push that fails says why (`can't connect`, `HTTP 400: ...`), for the job to retry or report.
 
 ## The program's own metrics
 
@@ -84,8 +189,14 @@ Every scrape starts with these, from [`process.stats()`](https://github.com/binx
 | `binx_processes_ready` | gauge | Processes waiting for a turn. High for long means more work than CPU. |
 | `binx_waits` | gauge | Waits on the network, files or the clock. |
 | `binx_workers` | gauge | Worker threads. |
-| `process_resident_memory_bytes` | gauge | Memory, Prometheus's standard name. |
-| `process_start_time_seconds` | gauge | When the program started, Prometheus's standard name. |
+| `binx_info{version}` | gauge | Always 1: the BinX version the program was built with. |
+| `process_cpu_seconds_total` | counter | CPU time used, user and system. |
+| `process_resident_memory_bytes` | gauge | Memory in use. |
+| `process_virtual_memory_bytes` | gauge | Memory reserved. |
+| `process_open_fds` / `process_max_fds` | gauge | Files and connections open, and the most allowed. |
+| `process_start_time_seconds` | gauge | When the program started. |
+
+The `process_*` metrics have Prometheus's standard names, so the usual dashboards work unchanged.
 
 Two alerts to start with:
 
@@ -100,7 +211,8 @@ binx_processes_ready > 100 * binx_workers
 
 1. joins the caller's trace when it sends a `traceparent` header (and keeps its `tracestate`), or starts a new one;
 2. gets a server span named `GET /orders/{id}`, with the attributes `http.request.method`, `url.path`, `http.route` and `http.response.status_code`, and an error status for 5xx answers;
-3. is counted in `http_server_requests_total{method, route, code}` and timed in `http_server_request_duration_seconds{method, route}`.
+3. is counted in `http_server_requests_total{method, route, code}` and timed in `http_server_request_duration_seconds{method, route}`;
+4. is counted in `http_server_active_requests{method}` while it runs, and its body sizes recorded in `http_server_request_body_size_bytes` and `http_server_response_body_size_bytes{method, route}`.
 
 **Routes:** a path part that is a number or a long id (a UUID, a hash) becomes `{id}`, so `/orders/1001` and `/orders/1002` are counted together as `/orders/{id}`. A metric per order would make Prometheus run out of memory.
 
@@ -205,7 +317,7 @@ observe.trace_to("http://localhost:4318", "orders")      // or:
 observe.trace_from_env()
 ```
 
-Spans go to an OpenTelemetry Collector, or anything that takes OTLP over HTTP with JSON: Jaeger, Grafana Tempo, Honeycomb, Datadog's agent... They go to the address's `/v1/traces`, over HTTP or HTTPS. Call it once in `main`, before starting other processes.
+Spans go to an OpenTelemetry Collector, or anything that takes OTLP over HTTP: Jaeger, Grafana Tempo, Honeycomb, Datadog's agent... They go to the address's `/v1/traces`, over HTTP or HTTPS, as protobuf (OTLP's default, the smallest) or JSON, gzipped if you like; or over **gRPC** (port 4317), OTLP's other transport. Call it once in `main`, before starting other processes.
 
 `observe.trace_from_env()` reads OpenTelemetry's standard environment variables, so the same program runs anywhere:
 
@@ -220,6 +332,8 @@ Spans go to an OpenTelemetry Collector, or anything that takes OTLP over HTTP wi
 | `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | How traces are sampled, and the share to keep: see [sampling](#sampling). |
 | `OTEL_PROPAGATORS` | The header formats: `tracecontext,baggage` by default; see [calling other services](#calling-other-services). |
 | `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT`, `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`, `OTEL_SPAN_EVENT_COUNT_LIMIT`, `OTEL_SPAN_LINK_COUNT_LIMIT`, `OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT`, `OTEL_LINK_ATTRIBUTE_COUNT_LIMIT`, and the general `OTEL_ATTRIBUTE_COUNT_LIMIT`, `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` | See [limits](#limits). |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` (or `..._TRACES_PROTOCOL`) | `http/protobuf` (the default, as in the SDKs), `http/json`, or `grpc`. With `grpc`, the endpoint is the collector's gRPC address (`http://collector:4317`), used without a path. |
+| `OTEL_EXPORTER_OTLP_COMPRESSION` (or `..._TRACES_COMPRESSION`) | `gzip` to compress every request (a batch shrinks to about a tenth), or `none` (the default). |
 | `OTEL_EXPORTER_OTLP_TIMEOUT` (or `..._TRACES_TIMEOUT`) | The longest one request to the collector may take, in ms (10000). |
 | `OTEL_BSP_SCHEDULE_DELAY` | The longest a span waits before its batch goes, in ms (5000). |
 | `OTEL_BSP_EXPORT_TIMEOUT` | The longest one batch may take, its retries included, in ms (30000). |
@@ -250,6 +364,8 @@ observe.trace_with("http://collector:4318", o)
 | `attr_count`, `attr_length` | 128, -1 | See [limits](#limits) (-1: no limit). |
 | `event_count`, `link_count`, `event_attr_count`, `link_attr_count` | 128 each | See [limits](#limits). |
 | `detect` | `true` | Tell the collector where the program runs: see below. |
+| `protocol` | `"http/protobuf"` | Or `"http/json"` or `"grpc"`. |
+| `compression` | `"none"` | Or `"gzip"`. |
 
 **Before the program ends**, call `observe.flush()` (sends what's waiting and waits for the answer, up to a minute; `observe.flush_within(ms)` to choose) or `observe.shutdown()` (the same, then stops sending: spans that end afterwards are dropped). Without one, spans from the program's last seconds are lost.
 
@@ -294,7 +410,9 @@ The program never waits for the collector and never stops because of it:
 - **Spans** go to another process, the exporter, which keeps them in a bounded queue and hands batches to a third, the sender, which does the network work. Your request never waits for either.
 - **Ids** come from `math.random`, as OpenTelemetry's SDKs use a fast generator (ids must be unique, not secret). Under `binx test --seed`, they're the same in every run, so a replayed test samples the same traces.
 - **The current trace** is a set of process values (`observe.trace`, `observe.span`, `observe.sampled`, `observe.tracestate`), visible in `process.values()`.
-- No C code: everything is BinX over `net`, `tls` and `json`. The package needs the `network` permission, and `env` for `trace_from_env`.
+- **gRPC** is a small HTTP/2 client in the package, for the one call OTLP makes (`TraceService/Export`): flow control, settings, pings and goaway, HPACK (with Huffman and its tables) to read the answer, gzip in gRPC's framing, and gRPC's retry rules (`UNAVAILABLE` and the other temporary codes; `RESOURCE_EXHAUSTED` only when the server says when, with RetryInfo, as Go's exporter does).
+- **Protobuf** is written by the package itself, field by field from OTLP's `.proto` files: no code generator, no library. Compression is BinX's `gzip` module.
+- No C code: everything is BinX over `net`, `tls`, `json` and `gzip`. The package needs the `network` permission, and `env` for `trace_from_env`.
 
 Not yet: sending metrics over OTLP (use Prometheus's scrape, or the Collector's Prometheus receiver), logs over OTLP, and spans for outgoing HTTP calls made for you (BinX's standard library has no HTTP client yet: use `client_span` and `headers`).
 
@@ -304,10 +422,11 @@ Not yet: sending metrics over OTLP (use Prometheus's scrape, or the Collector's 
 ./test.sh
 ```
 
-1. The tests, with every line of the package run (`binx test --coverage --min 100`): metrics and their text format, spans and W3C trace context, and sending spans to pretend collectors over HTTP and HTTPS that answer, fail, stay silent or aren't HTTP.
+1. The tests, with every line of the package run (`binx test --coverage --min 100`): metrics in their three formats (protobuf read back field by field), summaries' error bounds over 10,000 values, native histograms against 16 built by Go's own client, a pretend Pushgateway, spans and W3C trace context, protobuf byte by byte (and a batch read back field by field), HPACK against header blocks from Go's own encoder, whole HTTP/2 conversations scripted frame by frame, and sending spans to pretend collectors over HTTP and HTTPS that answer, fail, stay silent or aren't HTTP.
 2. The same tests under 50 orders of their processes, then 50 more with a network that delays, splits, breaks and refuses (`binx test --seeds 50 --faults all`). Each failure replays with its seed.
-3. A small shop sends its spans to a **real OpenTelemetry Collector** (Docker). The script checks every span: trace and parent ids, kinds, attributes, the error status.
+3. A small shop sends its spans to a **real OpenTelemetry Collector** (Docker) five times: as protobuf, gzipped protobuf, gzipped JSON, gRPC and gzipped gRPC. The script checks every span: trace and parent ids, kinds, attributes, the error status.
 4. Its `/metrics` page goes through **Prometheus's `promtool check metrics`**, which must find no problem.
+5. A **real Prometheus** scrapes another program three times over, in protobuf, OpenMetrics and plain text, and the script checks what it stored from each: counters, histograms, the native histogram and its median, summaries' percentiles, gauges, exemplars linked to their traces. The program also pushes to a **real Pushgateway**, which must show its group.
 
 CI runs it on every change, with the pinned versions and the latest ones of the Collector and Prometheus, and once a week.
 

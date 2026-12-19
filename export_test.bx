@@ -121,8 +121,15 @@ fn rude_collector(port: Int, answer: String, ready: Channel[Bool]) {
 
 // Options for tests: retries come quickly, and give up quickly, so a test
 // about a failing collector takes milliseconds.
-fn quick(service: String) -> observe.Options {
+// Options for these tests: JSON, so a test can read what was sent.
+fn json(service: String) -> observe.Options {
   var o = observe.options(service)
+  o.protocol = "http/json"
+  o
+}
+
+fn quick(service: String) -> observe.Options {
+  var o = json(service)
   o.retry_first_ms = 20
   o.retry_max_ms = 100
   o.export_timeout_ms = 1000
@@ -190,7 +197,7 @@ fn test_spans_reach_the_collector_on_flush() {
   let ready: Channel[Bool] = channel(1)
   spawn collector(54321, 200, got, ready)
   started(ready)
-  assert(observe.trace_to("http://127.0.0.1:54321", "orders"))
+  assert(observe.trace_with("http://127.0.0.1:54321", json("orders")))
   let outer = observe.span("checkout").attr("city", "montreal")
   let inner = observe.span("charge card").attr_int("cents", 4599)
   inner.end()
@@ -221,7 +228,7 @@ fn test_spans_go_after_the_delay_without_flush() {
   let ready: Channel[Bool] = channel(1)
   spawn collector(54322, 200, got, ready)
   started(ready)
-  var o = observe.options("orders")
+  var o = json("orders")
   o.delay_ms = 200
   assert(observe.trace_with("http://127.0.0.1:54322", o))
   let s = observe.span("alone")
@@ -240,7 +247,7 @@ fn test_a_full_batch_goes_at_once() {
   let ready: Channel[Bool] = channel(1)
   spawn collector(54323, 200, got, ready)
   started(ready)
-  assert(observe.trace_to("http://127.0.0.1:54323", "orders"))
+  assert(observe.trace_with("http://127.0.0.1:54323", json("orders")))
   for i in 0..600 {
     let s = observe.span("span {i}")
     s.end()
@@ -278,7 +285,7 @@ fn test_unsampled_spans_are_not_sent() {
   let ready: Channel[Bool] = channel(1)
   spawn collector(54324, 200, got, ready)
   started(ready)
-  assert(observe.trace_to("http://127.0.0.1:54324", "orders"))
+  assert(observe.trace_with("http://127.0.0.1:54324", json("orders")))
   observe.sample(0.0)
   let s = observe.span("skipped")
   s.end()
@@ -293,8 +300,8 @@ fn test_a_second_trace_to_keeps_the_first_exporter() {
   let ready: Channel[Bool] = channel(1)
   spawn collector(54325, 200, got, ready)
   started(ready)
-  assert(observe.trace_to("http://127.0.0.1:54325", "orders"))
-  assert(observe.trace_to("http://127.0.0.1:54399", "other"))
+  assert(observe.trace_with("http://127.0.0.1:54325", json("orders")))
+  assert(observe.trace_with("http://127.0.0.1:54399", json("other")))
   let s = observe.span("first wins")
   s.end()
   if not delivered() {
@@ -470,7 +477,7 @@ fn test_a_full_queue_drops_new_spans_and_counts_them() {
 }
 
 fn test_a_batch_is_never_larger_than_the_queue() {
-  var o = observe.options("orders")
+  var o = json("orders")
   o.max_queue = 5
   let t = observe.target_of("http://localhost:4318", o) ?? panic("not an address")
   assert_eq(t.o.max_batch, 5)
@@ -623,8 +630,8 @@ fn test_an_answer_ended_by_closing_is_whole() {
 
 fn test_data_that_never_stops_coming_is_cut_at_the_deadline() {
   // A byte at every read, at once: data never stops, never completes.
-  let endless = fn(ms: Int) -> String? {
-    "x"
+  let endless = fn(ms: Int) -> Bytes? {
+    "x".to_bytes()
   }
   // Read once, then the deadline has passed: cut there.
   let a = observe.answer_of(endless, time.now_ms() + 1)
@@ -639,10 +646,10 @@ fn test_answers_are_read() {
   assert_eq(observe.retry_after("HTTP/1.1 429 X\r\nRetry-After: 7"), 7000)
   assert_eq(observe.retry_after("HTTP/1.1 429 X\r\nRetry-After: Wed, 21 Oct 2026 07:28:00 GMT"), -1)
   assert_eq(observe.retry_after("HTTP/1.1 429 X\r\nRetry-After: -3"), -1)
-  assert(not observe.answer_complete("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab"))
-  assert(observe.answer_complete("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab"))
-  assert(not observe.answer_complete("HTTP/1.1 200 OK\r\n\r\nab"))
-  assert(not observe.answer_complete("HTTP/1.1 200"))
+  assert(not observe.answer_complete("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab".to_bytes()))
+  assert(observe.answer_complete("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab".to_bytes()))
+  assert(not observe.answer_complete("HTTP/1.1 200 OK\r\n\r\nab".to_bytes()))
+  assert(not observe.answer_complete("HTTP/1.1 200".to_bytes()))
 }
 
 fn test_retries_wait_about_as_long_as_asked() {
@@ -655,10 +662,10 @@ fn test_retries_wait_about_as_long_as_asked() {
 
 fn test_temporary_failures_are_retried_and_others_not() {
   for code in [0, 429, 502, 503, 504] {
-    assert(observe.retryable(observe.Answer(code, "x", -1, "")))
+    assert(observe.retryable(observe.Answer(code, "x", -1, "".to_bytes(), false)))
   }
   for code in [400, 401, 403, 404, 413, 500, 501] {
-    assert(not observe.retryable(observe.Answer(code, "x", -1, "")))
+    assert(not observe.retryable(observe.Answer(code, "x", -1, "".to_bytes(), false)))
   }
 }
 
@@ -699,6 +706,7 @@ fn test_spans_go_over_https_with_the_given_certificate_authority() -> ! {
   let ready: Channel[Bool] = channel(1)
   spawn tls_collector(54329, got, false, ready)
   started(ready)
+  env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
   env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "https://localhost:54329")?
   env.set("OTEL_EXPORTER_OTLP_CERTIFICATE", "testdata/ca.pem")?
   env.set("OTEL_SERVICE_NAME", "billing")?
@@ -718,6 +726,7 @@ fn test_an_https_collector_that_says_nothing() -> ! {
   let ready: Channel[Bool] = channel(1)
   spawn tls_collector(54333, got, true, ready)
   started(ready)
+  env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
   env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "https://localhost:54333")?
   env.set("OTEL_EXPORTER_OTLP_CERTIFICATE", "testdata/ca.pem")?
   // Give up after half a second, not the default 30.
@@ -748,6 +757,7 @@ fn test_the_environment_sets_headers_and_resource_attributes() -> ! {
   let ready: Channel[Bool] = channel(1)
   spawn collector(54331, 200, got, ready)
   started(ready)
+  env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
   env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54331/")?
   env.set("OTEL_EXPORTER_OTLP_HEADERS", "x-api-key=secret, x-team=payments")?
   env.set("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment=test,service.version=1.2.0")?
@@ -775,6 +785,7 @@ fn test_the_traces_endpoint_is_used_as_it_is() -> ! {
   let ready: Channel[Bool] = channel(1)
   spawn collector(54332, 200, got, ready)
   started(ready)
+  env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
   env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54399")?
   env.set("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:54332/v1/traces")?
   env.set("OTEL_TRACES_SAMPLER_ARG", "1.0")?
@@ -788,6 +799,7 @@ fn test_the_traces_endpoint_is_used_as_it_is() -> ! {
 }
 
 fn test_the_environment_can_sample() -> ! {
+  env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
   env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54399")?
   env.set("OTEL_TRACES_SAMPLER_ARG", "0")?
   assert(observe.trace_from_env())
@@ -798,11 +810,13 @@ fn test_the_environment_can_sample() -> ! {
 
 fn test_no_endpoint_means_no_tracing() -> ! {
   assert(not observe.trace_from_env())
+  env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
   env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "")?
   assert(not observe.trace_from_env())
 }
 
 fn test_a_bad_endpoint_in_the_environment_means_no_tracing() -> ! {
+  env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
   env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "collector:4318")?
   assert(not observe.trace_from_env())
 }
@@ -812,6 +826,7 @@ fn test_the_environment_sets_the_batches() -> ! {
   let ready: Channel[Bool] = channel(1)
   spawn collector(54346, 200, got, ready)
   started(ready)
+  env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
   env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54346")?
   env.set("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "3")?
   env.set("OTEL_BSP_SCHEDULE_DELAY", "100")?
@@ -857,6 +872,7 @@ fn test_times_and_sizes_are_read_from_the_environment() -> ! {
 }
 
 fn test_the_environment_sets_every_option() -> ! {
+  env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
   env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54399")?
   env.set("OTEL_EXPORTER_OTLP_TIMEOUT", "1234")?
   env.set("OTEL_BSP_EXPORT_TIMEOUT", "4321")?
@@ -870,6 +886,7 @@ fn test_the_environment_sets_every_option() -> ! {
 }
 
 fn test_tracing_can_be_turned_off() -> ! {
+  env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
   env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")?
   env.set("OTEL_SDK_DISABLED", "TRUE")?
   assert(not observe.trace_from_env())

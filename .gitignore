@@ -6,3 +6,5 @@
 /integration/.binx/
 /integration/metrics.txt
 /.compiler/
+/integration/metrics-prometheus.txt
+/integration/shop.log

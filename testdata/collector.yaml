@@ -1,10 +1,25 @@
 # The OpenTelemetry Collector of test.sh: receives OTLP over HTTP (JSON or
-# protobuf) and prints every span in full, for the script to check.
+# protobuf) and gRPC, plain and over TLS (with the test certificate in this
+# folder), and prints every span in full, for the script to check.
 receivers:
   otlp:
     protocols:
       http:
         endpoint: 0.0.0.0:4318
+      grpc:
+        endpoint: 0.0.0.0:4317
+  otlp/tls:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4320
+        tls:
+          cert_file: /etc/otelcol/testdata/server.pem
+          key_file: /etc/otelcol/testdata/server.key
+      grpc:
+        endpoint: 0.0.0.0:4319
+        tls:
+          cert_file: /etc/otelcol/testdata/server.pem
+          key_file: /etc/otelcol/testdata/server.key
 
 exporters:
   debug:
@@ -13,5 +28,5 @@ exporters:
 service:
   pipelines:
     traces:
-      receivers: [otlp]
+      receivers: [otlp, otlp/tls]
       exporters: [debug]

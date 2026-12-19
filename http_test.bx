@@ -124,7 +124,7 @@ fn test_server_spans_carry_the_request_and_fail_on_5xx() {
   let ready: Channel[Bool] = channel(1)
   spawn collector(54341, got, ready)
   let _ = ready.receive_within(5000) ?? panic("the collector didn't start")
-  assert(observe.trace_to("http://127.0.0.1:54341", "shop"))
+  assert(observe.trace_with("http://127.0.0.1:54341", shop()))
   let handler = observe.wrap(app)
   let _ = handler(request("/orders/1001", "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n"))
   let _ = handler(request("/boom", ""))
@@ -208,4 +208,11 @@ fn test_metrics_can_be_mounted_in_your_own_router() {
   let res = observe.metrics(request("/internal/metrics", ""))
   assert_eq(res.code, 200)
   assert(res.body.contains("\ntemperature_celsius -18.5\n"))
+}
+
+// JSON, so the test can read what was sent.
+fn shop() -> observe.Options {
+  var o = observe.options("shop")
+  o.protocol = "http/json"
+  o
 }

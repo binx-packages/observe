@@ -1,0 +1,551 @@
+// Prometheus, the rest of what Go's and Rust's clients do: counters with
+// fractions, gauges that move, summaries with quantiles, metrics read at
+// scrape time, removing series, kinds and labels kept valid, OpenMetrics
+// with exemplars, gzip, the process's own metrics, and the Pushgateway.
+// Each test uses its own metric names: the registry is one for the whole
+// program, as it is in an application.
+
+import env
+import gzip
+import http
+import net
+import observe
+import time
+
+// The lines of the text format (or OpenMetrics) that start with `prefix`.
+fn lines(prefix: String) -> List[String] {
+  pick(observe.metrics_text(), prefix)
+}
+
+fn open_lines(prefix: String) -> List[String] {
+  pick(observe.openmetrics_text(), prefix)
+}
+
+fn pick(text: String, prefix: String) -> List[String] {
+  var out: List[String] = []
+  for line in text.split("\n") {
+    if line.starts_with(prefix) {
+      out.push(line)
+    }
+  }
+  out
+}
+
+fn same(got: List[String], want: List[String]) {
+  assert_eq(got.join("\n"), want.join("\n"))
+}
+
+fn value_of(line: String) -> Float {
+  let parts = line.split(" ")
+  parts[parts.len() - 1].to_float() ?? -1.0
+}
+
+// The error counted when `metric` was refused, for `reason`.
+fn refused(metric: String, reason: String) -> Bool {
+  let want = "observe_metric_errors_total\{metric=\"{metric}\",reason=\"{reason}\"}"
+  for line in lines("observe_metric_errors_total\{") {
+    if line.starts_with(want) {
+      return true
+    }
+  }
+  false
+}
+
+// ---------------------------------------------------------------- counters and gauges
+
+fn test_a_counter_adds_fractions() {
+  observe.add("p_sales_dollars_total", 49.95)
+  observe.add_with("p_sales_dollars_total", ["city", "laval"], 0.5)
+  observe.add("p_sales_dollars_total", 0.05)
+  // Down and NaN are not counted.
+  observe.add("p_sales_dollars_total", -3.0)
+  observe.add("p_sales_dollars_total", 0.0 / 0.0)
+  same(lines("p_sales_dollars_total"), ["p_sales_dollars_total 50", "p_sales_dollars_total\{city=\"laval\"} 0.5"])
+}
+
+fn test_a_gauge_moves_up_and_down() {
+  observe.change("p_jobs_running", 1.0)
+  observe.change("p_jobs_running", 1.0)
+  observe.change("p_jobs_running", -1.0)
+  observe.change_with("p_jobs_by_city", ["city", "montreal"], 2.5)
+  observe.change_with("p_jobs_by_city", ["city", "montreal"], -4.0)
+  same(lines("p_jobs_running"), ["p_jobs_running 1"])
+  same(lines("p_jobs_by_city"), ["p_jobs_by_city\{city=\"montreal\"} -1.5"])
+  assert_eq(pick(observe.metrics_text(), "# TYPE p_jobs_running").join(""), "# TYPE p_jobs_running gauge")
+}
+
+fn test_a_gauge_set_to_now_holds_the_time() {
+  let before = time.now().ns.to_float() / 1_000_000_000.0
+  observe.set_to_now("p_backup_last_seconds")
+  observe.set_to_now_with("p_backup_city_seconds", ["city", "quebec"])
+  let after = time.now().ns.to_float() / 1_000_000_000.0
+  let v = value_of(lines("p_backup_last_seconds ")[0])
+  assert(v >= before - 1.0 and v <= after + 1.0)
+  assert_eq(lines("p_backup_city_seconds\{city=\"quebec\"}").len(), 1)
+}
+
+fn test_bucket_helpers_make_go_s_limits() {
+  same(numbers(observe.linear_buckets(0.0, 10.0, 4)), ["0", "10", "20", "30"])
+  same(numbers(observe.exponential_buckets(0.001, 2.0, 4)), ["0.001", "0.002", "0.004", "0.008"])
+}
+
+fn numbers(xs: List[Float]) -> List[String] {
+  var out: List[String] = []
+  for x in xs {
+    out.push(observe.number(x))
+  }
+  out
+}
+
+// ---------------------------------------------------------------- one kind per name
+
+fn test_a_name_keeps_its_first_kind() {
+  observe.count("p_kind_total")
+  observe.set("p_kind_total", 9.0)
+  observe.record("p_kind_total", 1.0)
+  observe.summarize("p_kind_total", 1.0)
+  same(lines("p_kind_total"), ["p_kind_total 1"])
+  assert(refused("p_kind_total", "it is a counter, used as a gauge"))
+  assert(refused("p_kind_total", "it is a counter, used as a histogram"))
+  assert(refused("p_kind_total", "it is a counter, used as a summary"))
+}
+
+fn test_a_misused_error_counter_is_left_alone() {
+  // observe_metric_errors_total used as a gauge: its own errors can't be
+  // counted in it, and nothing loops.
+  observe.unregister("observe_metric_errors_total")
+  observe.set("observe_metric_errors_total", 7.0)
+  observe.count("p_loop_total")
+  observe.set("p_loop_total", 1.0)
+  same(lines("observe_metric_errors_total"), ["observe_metric_errors_total 7"])
+  observe.unregister("observe_metric_errors_total")
+  same(lines("observe_metric_errors_total"), [])
+  same(lines("p_loop_total"), ["p_loop_total 1"])
+}
+
+fn test_bucket_limits_must_increase() {
+  observe.buckets("p_bad_bounds", [1.0, 1.0, 2.0])
+  observe.buckets("p_nan_bounds", [1.0, 0.0 / 0.0])
+  assert(refused("p_bad_bounds", "its bucket limits aren't in increasing order"))
+  assert(refused("p_nan_bounds", "its bucket limits aren't in increasing order"))
+  // A last +Inf is the +Inf bucket already there.
+  observe.buckets("p_inf_bounds", [1.0, 2.0, 1.0 / 0.0])
+  observe.record("p_inf_bounds", 1.5)
+  same(lines("p_inf_bounds_bucket"), ["p_inf_bounds_bucket\{le=\"1\"} 0", "p_inf_bounds_bucket\{le=\"2\"} 1", "p_inf_bounds_bucket\{le=\"+Inf\"} 1"])
+}
+
+fn test_new_bucket_limits_start_the_histogram_again() {
+  observe.record("p_rebucket", 0.2)
+  observe.buckets("p_rebucket", [1.0])
+  observe.record("p_rebucket", 3.0)
+  same(lines("p_rebucket_count"), ["p_rebucket_count 1"])
+  same(lines("p_rebucket_bucket"), ["p_rebucket_bucket\{le=\"1\"} 0", "p_rebucket_bucket\{le=\"+Inf\"} 1"])
+}
+
+// ---------------------------------------------------------------- labels
+
+fn test_labels_are_kept_valid() {
+  // Prometheus's own (`__`), a label twice, and the kinds' own names.
+  observe.count_with("p_labels_total", ["__name__", "x", "city", "laval", "city", "quebec"], 1)
+  observe.record_with("p_labels_hist", ["le", "big"], 0.1)
+  observe.summarize_with("p_labels_sum", ["quantile", "q", "__x", "y"], 1.0)
+  same(lines("p_labels_total"), ["p_labels_total\{_name__=\"x\",city=\"laval\"} 1"])
+  same(lines("p_labels_hist_count"), ["p_labels_hist_count\{_le=\"big\"} 1"])
+  same(lines("p_labels_sum_count"), ["p_labels_sum_count\{_quantile=\"q\",_x=\"y\"} 1"])
+}
+
+// ---------------------------------------------------------------- summaries
+
+fn test_a_summary_without_objectives_counts_and_adds() {
+  observe.summarize("p_sum_plain_seconds", 0.5)
+  observe.summarize("p_sum_plain_seconds", 1.25)
+  observe.describe("p_sum_plain_seconds", "Plain.")
+  same(lines("p_sum_plain_seconds"), ["p_sum_plain_seconds_sum 1.75", "p_sum_plain_seconds_count 2"])
+  same(pick(observe.metrics_text(), "# TYPE p_sum_plain"), ["# TYPE p_sum_plain_seconds summary"])
+}
+
+fn test_a_few_values_give_exact_quantiles() {
+  observe.objectives("p_sum_few", [0.5, 0.9], [0.05, 0.01])
+  for v in [3.0, 1.0, 5.0, 2.0, 4.0] {
+    observe.summarize("p_sum_few", v)
+  }
+  same(lines("p_sum_few"), ["p_sum_few\{quantile=\"0.5\"} 3", "p_sum_few\{quantile=\"0.9\"} 5", "p_sum_few_sum 15", "p_sum_few_count 5"])
+}
+
+// A deterministic stream of numbers (a linear congruential generator).
+fn shuffled(n: Int) -> List[Float] {
+  var out: List[Float] = []
+  var x = 12345
+  var i = 0
+  while i < n {
+    x = (x * 1103515245 + 12345) % 2147483648
+    out.push((x % 100000).to_float())
+    i += 1
+  }
+  out
+}
+
+fn sort_ints(xs: List[Float]) -> List[Float] {
+  observe.sort_floats(xs)
+}
+
+/*
+  Ten thousand values, out of order: each quantile must be the value of a
+  rank within its error (the guarantee of the algorithm), checked against
+  the values sorted.
+*/
+fn test_quantiles_stay_within_their_error() {
+  let goals = [0.5, 0.9, 0.99]
+  let errors = [0.05, 0.01, 0.001]
+  observe.objectives("p_sum_many", goals, errors)
+  let values = shuffled(10000)
+  for v in values {
+    observe.summarize("p_sum_many", v)
+  }
+  let sorted = sort_ints(values)
+  let got = lines("p_sum_many\{quantile=")
+  assert_eq(got.len(), 3)
+  var i = 0
+  while i < 3 {
+    let answer = value_of(got[i])
+    let lo = ((goals[i] - errors[i]) * 10000.0).floor().to_int() ?? 0
+    let hi = ((goals[i] + errors[i]) * 10000.0).ceil().to_int() ?? 0
+    assert(answer >= sorted[max(lo - 1, 0)] and answer <= sorted[min(hi, 9999)])
+    i += 1
+  }
+  same(lines("p_sum_many_count"), ["p_sum_many_count 10000"])
+  assert_eq(observe.sort_floats([2.0, 1.0]).len(), 2)
+}
+
+fn max(a: Int, b: Int) -> Int {
+  if a > b { a } else { b }
+}
+
+fn min(a: Int, b: Int) -> Int {
+  if a < b { a } else { b }
+}
+
+fn test_one_sample_needs_no_compressing() {
+  let g = observe.Goals([0.5], [0.05], 1000, 1)
+  assert_eq(observe.compress(g, 1.0, [observe.Sample(4.0, 1.0, 0.0)]).len(), 1)
+  assert_eq(observe.compress(g, 0.0, []).len(), 0)
+}
+
+fn test_a_quantile_near_the_top_with_a_wide_error() {
+  observe.objectives("p_sum_top", [0.99], [0.05])
+  for v in shuffled(2000) {
+    observe.summarize("p_sum_top", v)
+  }
+  let v = value_of(lines("p_sum_top\{quantile=\"0.99\"}")[0])
+  assert(v >= 90000.0)
+}
+
+fn test_old_values_leave_the_quantiles() {
+  // 200 ms in 2 steps: after 300 ms, the values are gone from the
+  // quantiles (NaN), and still in the sum and count.
+  observe.objectives_with("p_sum_age", [0.5, 1.5], [0.05, 0.1], 200, 2)
+  observe.summarize("p_sum_age", 7.0)
+  same(lines("p_sum_age\{"), ["p_sum_age\{quantile=\"0.5\"} 7"])
+  time.sleep(300)
+  observe.summarize("p_sum_age", 8.0)
+  time.sleep(300)
+  same(lines("p_sum_age"), ["p_sum_age\{quantile=\"0.5\"} NaN", "p_sum_age_sum 15", "p_sum_age_count 2"])
+}
+
+// ---------------------------------------------------------------- read at scrape time
+
+fn test_watched_metrics_are_read_at_each_scrape() {
+  let start = time.now().ns
+  observe.watch_gauge("p_watch_uptime", "Uptime.", fn() => 42.0)
+  observe.watch_counter("p_watch_done_total", "Done.", fn() => 3.0)
+  same(lines("p_watch_uptime"), ["p_watch_uptime 42"])
+  same(lines("p_watch_done_total"), ["p_watch_done_total 3"])
+  same(open_lines("# TYPE p_watch_done"), ["# TYPE p_watch_done counter"])
+  same(open_lines("p_watch_done"), ["p_watch_done_total 3.0"])
+  // Watching again replaces; a watched name can't be counted, nor a
+  // counted one watched; a description updates its help.
+  observe.watch_gauge("p_watch_uptime", "Uptime again.", fn() => 43.0)
+  observe.describe("p_watch_uptime", "Seconds up.")
+  observe.count("p_watch_uptime")
+  observe.count("p_watch_taken_total")
+  observe.watch_gauge("p_watch_taken_total", "", fn() => 1.0)
+  same(lines("p_watch_uptime"), ["p_watch_uptime 43"])
+  same(pick(observe.metrics_text(), "# HELP p_watch_uptime"), ["# HELP p_watch_uptime Seconds up."])
+  assert(refused("p_watch_uptime", "it is watched"))
+  assert(refused("p_watch_taken_total", "it is already a counter"))
+  assert(time.now().ns >= start)
+}
+
+// ---------------------------------------------------------------- removing
+
+fn test_series_can_be_forgotten_and_metrics_reset_or_removed() {
+  observe.count_with("p_gone_total", ["city", "laval"], 1)
+  observe.count_with("p_gone_total", ["city", "quebec"], 2)
+  observe.forget_series("p_gone_total", ["city", "laval"])
+  same(lines("p_gone_total"), ["p_gone_total\{city=\"quebec\"} 2"])
+  observe.reset("p_gone_total")
+  same(lines("p_gone_total"), [])
+  same(pick(observe.metrics_text(), "# TYPE p_gone_total"), ["# TYPE p_gone_total counter"])
+  observe.unregister("p_gone_total")
+  same(pick(observe.metrics_text(), "# TYPE p_gone_total"), [])
+  // Gone, it can come back as another kind.
+  observe.set("p_gone_total", 5.0)
+  same(lines("p_gone_total"), ["p_gone_total 5"])
+  // Histograms and summaries forget a series by the same labels.
+  observe.record_with("p_gone_seconds", ["city", "laval"], 0.1)
+  observe.summarize_with("p_gone_size", ["city", "laval"], 3.0)
+  observe.forget_series("p_gone_seconds", ["city", "laval"])
+  observe.forget_series("p_gone_size", ["city", "laval"])
+  same(lines("p_gone_seconds_count"), [])
+  same(lines("p_gone_size_count"), [])
+  // Names never seen change nothing.
+  observe.forget_series("p_never", ["a", "b"])
+  observe.reset("p_never")
+  observe.unregister("p_never")
+}
+
+// ---------------------------------------------------------------- OpenMetrics
+
+fn test_openmetrics_names_counters_and_ends_with_eof() {
+  observe.count_with("p_om_orders_total", ["city", "montreal"], 2)
+  observe.describe("p_om_orders_total", "Orders, \"all\" of them.")
+  observe.set("p_om_temp", 21.0)
+  observe.describe("p_om_unknown", "Only described.")
+  let text = observe.openmetrics_text()
+  same(pick(text, "# HELP p_om_orders"), ["# HELP p_om_orders Orders, \\\"all\\\" of them."])
+  same(pick(text, "# TYPE p_om_orders"), ["# TYPE p_om_orders counter"])
+  same(pick(text, "p_om_orders"), ["p_om_orders_total\{city=\"montreal\"} 2.0"])
+  same(pick(text, "p_om_temp"), ["p_om_temp 21.0"])
+  same(pick(text, "# TYPE p_om_unknown"), ["# TYPE p_om_unknown unknown"])
+  same(pick(text, "# TYPE process_cpu"), ["# TYPE process_cpu_seconds counter"])
+  assert(text.ends_with("\n# EOF\n"))
+  // The text format keeps the names as given, and no EOF.
+  same(lines("# TYPE p_om_orders"), ["# TYPE p_om_orders_total counter"])
+  assert(not observe.metrics_text().contains("# EOF"))
+}
+
+fn test_openmetrics_numbers() {
+  same([observe.value_text(1.0, true), observe.value_text(0.25, true), observe.value_text(1.0 / 0.0, true), observe.value_text(0.0 / 0.0, true), observe.value_text(-1.0 / 0.0, true), observe.value_text(1.0e300, true), observe.value_text(3.0, false)], ["1.0", "0.25", "+Inf", "NaN", "-Inf", observe.number(1.0e300), "3"])
+}
+
+// ---------------------------------------------------------------- exemplars
+
+fn test_counts_inside_a_sampled_span_carry_an_exemplar() {
+  observe.forget()
+  observe.sample(1.0)
+  let s = observe.span("checkout")
+  observe.count_with("p_ex_orders_total", ["city", "laval"], 3)
+  observe.record("p_ex_seconds", 0.3)
+  s.end()
+  let trace = s.trace_id
+  let span = s.span_id
+  let want = " # \{trace_id=\"{trace}\",span_id=\"{span}\"} "
+  let counter = open_lines("p_ex_orders_total")
+  assert_eq(counter.len(), 1)
+  assert(counter[0].starts_with("p_ex_orders_total\{city=\"laval\"} 3.0" + want + "3.0 "))
+  // The bucket the value fell in carries it; the others don't.
+  for line in open_lines("p_ex_seconds_bucket") {
+    assert_eq(line.contains(want), line.starts_with("p_ex_seconds_bucket\{le=\"0.5\"}"))
+  }
+  // The text format has no exemplars.
+  assert(not lines("p_ex_orders_total")[0].contains("#"))
+  // A timestamp in seconds, with milliseconds.
+  let parts = counter[0].split(" ")
+  assert_eq(parts[parts.len() - 1].split(".")[1].len(), 3)
+  observe.forget()
+}
+
+fn test_unsampled_or_traceless_counts_have_no_exemplar() {
+  observe.forget()
+  observe.count("p_ex_none_total")
+  observe.sample(0.0)
+  let s = observe.span("dropped")
+  observe.count("p_ex_none_total")
+  s.end()
+  observe.sample(1.0)
+  observe.forget()
+  same(open_lines("p_ex_none"), ["p_ex_none_total 2.0"])
+}
+
+fn test_exemplar_times_are_padded() {
+  let ex = observe.Exemplar("t1", "s1", 2.0, 1767225600005)
+  assert_eq(observe.exemplar_text(ex, true), " # \{trace_id=\"t1\",span_id=\"s1\"} 2.0 1767225600.005")
+  assert_eq(observe.exemplar_text(observe.Exemplar("t", "s", 2.0, 1767225600050), true), " # \{trace_id=\"t\",span_id=\"s\"} 2.0 1767225600.050")
+  assert_eq(observe.exemplar_text(observe.Exemplar("t", "s", 2.0, 1767225600500), true), " # \{trace_id=\"t\",span_id=\"s\"} 2.0 1767225600.500")
+  assert_eq(observe.exemplar_text(ex, false), "")
+}
+
+// ---------------------------------------------------------------- the /metrics page
+
+fn request(head: String) -> http.Request {
+  http.Request("GET", "/metrics", "", "HTTP/1.1", "GET /metrics HTTP/1.1\r\n{head}\r\n", "")
+}
+
+fn header(res: http.Response, name: String) -> String {
+  for h in res.headers {
+    if h.name == name {
+      return h.value
+    }
+  }
+  ""
+}
+
+fn test_the_page_speaks_openmetrics_when_asked_and_gzip_when_accepted() {
+  let plain = observe.metrics(request(""))
+  assert_eq(plain.content_type, "text/plain; version=0.0.4; charset=utf-8")
+  assert_eq(header(plain, "Content-Encoding"), "")
+  assert(plain.body.starts_with("# HELP binx_processes"))
+
+  let open = observe.metrics(request("Accept: application/openmetrics-text;version=1.0.0,text/plain;q=0.5\r\nAccept-Encoding: gzip\r\n"))
+  assert_eq(open.content_type, "application/openmetrics-text; version=1.0.0; charset=utf-8")
+  assert_eq(header(open, "Content-Encoding"), "gzip")
+  let text = (gzip.decompress(open.body.to_bytes()) catch e { panic(e.message) }).to_string() ?? ""
+  assert(text.starts_with("# HELP binx_processes") and text.ends_with("# EOF\n"))
+}
+
+fn test_gzip_is_read_from_accept_encoding() {
+  assert(observe.accepts_gzip("gzip"))
+  assert(observe.accepts_gzip("deflate, GZIP;q=0.5"))
+  assert(observe.accepts_gzip("br, gzip ; q=1"))
+  assert(not observe.accepts_gzip("gzip;q=0"))
+  assert(not observe.accepts_gzip("gzip; q=0.0"))
+  assert(not observe.accepts_gzip("br, deflate"))
+  assert(not observe.accepts_gzip(""))
+}
+
+fn test_the_program_reports_what_go_s_client_reports() {
+  let text = observe.metrics_text()
+  for name in ["process_cpu_seconds_total ", "process_open_fds ", "process_max_fds ", "process_virtual_memory_bytes ", "process_resident_memory_bytes ", "process_start_time_seconds "] {
+    let got = pick(text, name)
+    assert_eq(got.len(), 1)
+    assert(value_of(got[0]) >= 0.0)
+  }
+  let info = pick(text, "binx_info\{version=\"")
+  assert_eq(info.len(), 1)
+  assert(info[0].ends_with("\"} 1"))
+}
+
+// ---------------------------------------------------------------- the HTTP wrapper
+
+fn test_the_wrapper_counts_requests_in_flight_and_body_sizes() {
+  let app = observe.wrap(fn(req: http.Request) -> http.Response {
+    // Inside the request, it is in flight.
+    let busy = value_of(lines("http_server_active_requests\{method=\"PUT\"}")[0])
+    http.text(times("x", 250 + (busy.to_int() ?? 0)))
+  })
+  let req = http.Request("PUT", "/carts/1001", "", "HTTP/1.1", "PUT /carts/1001 HTTP/1.1\r\n\r\n", times("y", 1500))
+  let res = app(req)
+  assert_eq(res.body.len(), 251)
+  same(lines("http_server_active_requests\{method=\"PUT\"}"), ["http_server_active_requests\{method=\"PUT\"} 0"])
+  same(lines("http_server_request_body_size_bytes_bucket\{method=\"PUT\",route=\"/carts/\{id}\",le=\"1000\"}"), ["http_server_request_body_size_bytes_bucket\{method=\"PUT\",route=\"/carts/\{id}\",le=\"1000\"} 0"])
+  same(lines("http_server_request_body_size_bytes_bucket\{method=\"PUT\",route=\"/carts/\{id}\",le=\"10000\"}"), ["http_server_request_body_size_bytes_bucket\{method=\"PUT\",route=\"/carts/\{id}\",le=\"10000\"} 1"])
+  same(lines("http_server_response_body_size_bytes_sum\{method=\"PUT\""), ["http_server_response_body_size_bytes_sum\{method=\"PUT\",route=\"/carts/\{id}\"} 251"])
+  same(pick(observe.metrics_text(), "# HELP http_server_active"), ["# HELP http_server_active_requests HTTP requests being answered now."])
+}
+
+// ---------------------------------------------------------------- the Pushgateway
+
+// A pretend Pushgateway: answers `code` with `said`, and sends back what
+// it was asked.
+fn gateway(l: net.Listener, code: Int, said: String, asked: Channel[String]) {
+  while true {
+    let c = l.accept() ?? panic("accept failed")
+    var data = ""
+    while not complete(data) {
+      match c.read_within(5000) {
+        some(part) -> data = data + part
+        none -> break
+      }
+    }
+    // Cut short (only under --faults): no answer, as a real server.
+    if complete(data) {
+      asked.send(data)
+      let _ = c.write("HTTP/1.1 {code} X\r\nContent-Length: {said.len()}\r\nConnection: close\r\n\r\n{said}")
+    }
+    c.close()
+  }
+}
+
+fn complete(data: String) -> Bool {
+  match data.find("\r\n\r\n") {
+    some(at) -> {
+      var size = 0
+      for line in data.slice(0, at).split("\r\n") {
+        if line.lower().starts_with("content-length:") {
+          size = line.slice(15, line.len()).trim().to_int() ?? 0
+        }
+      }
+      data.len() - at - 4 >= size
+    }
+    none -> false
+  }
+}
+
+fn start_gateway(port: Int, code: Int, said: String) -> Channel[String] {
+  let l = net.listen(port) ?? panic("port {port} taken")
+  let asked: Channel[String] = channel()
+  spawn gateway(l, code, said, asked)
+  asked
+}
+
+fn test_push_sends_every_metric_to_the_group_s_address() {
+  let asked = start_gateway(54360, 200, "")
+  observe.count("p_push_rows_total")
+  observe.push("http://127.0.0.1:54360", "nightly backup", ["city", "Montréal", "path", "a/b", "empty", ""]) catch e {
+    if (env_faults()) { return }
+    panic(e.message)
+  }
+  let got = asked.receive_within(5000) ?? panic("nothing arrived")
+  assert(got.starts_with("PUT /metrics/job/nightly%20backup/city/Montr%C3%A9al/path@base64/YS9i/empty@base64/= HTTP/1.1\r\n"))
+  assert(got.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"))
+  assert(got.contains("\np_push_rows_total 1\n"))
+
+  observe.push_add("http://127.0.0.1:54360/", "import", []) catch e {
+    if (env_faults()) { return }
+    panic(e.message)
+  }
+  assert((asked.receive_within(5000) ?? "").starts_with("POST /metrics/job/import HTTP/1.1\r\n"))
+
+  observe.push_delete("http://127.0.0.1:54360", "import", ["instance", "a/b"]) catch e {
+    if (env_faults()) { return }
+    panic(e.message)
+  }
+  let deleted = asked.receive_within(5000) ?? ""
+  assert(deleted.starts_with("DELETE /metrics/job/import/instance@base64/YS9i HTTP/1.1\r\n"))
+  assert(not deleted.contains("Content-Type") and deleted.contains("Content-Length: 0\r\n"))
+}
+
+// Only under --faults can the network fail by itself.
+fn env_faults() -> Bool {
+  (env.get("BINX_FAULTS") ?? "") != ""
+}
+
+fn times(s: String, n: Int) -> String {
+  var out = ""
+  var i = 0
+  while i < n {
+    out = out + s
+    i += 1
+  }
+  out
+}
+
+fn test_push_failures_say_why() {
+  let _ = start_gateway(54361, 400, "pushed metrics are invalid")
+  let _ = start_gateway(54362, 500, "")
+  says(observe.push("http://127.0.0.1:54361", "j", []), "the Pushgateway answered HTTP 400: pushed metrics are invalid")
+  says(observe.push("http://127.0.0.1:54362", "j", []), "the Pushgateway answered HTTP 500")
+  says(observe.push("http://127.0.0.1:54399", "j", []), "no answer from the Pushgateway at http://127.0.0.1:54399")
+  says(observe.push("ftp://x", "j", []), "not an http:// or https:// address: \"ftp://x\"")
+  says(observe.push("http://x", "", []), "the Pushgateway needs a job name")
+  says(observe.push("http://x", "j", ["city"]), "the grouping is name and value pairs: \"city\" has no value")
+  says(observe.push("http://x", "j", ["job", "other"]), "\"job\" can't be in the grouping: it is the job name")
+}
+
+// The push failed with `want` (or, under --faults, found no answer).
+fn says(r: !, want: String) {
+  match r {
+    ok -> panic("it worked; expected: {want}")
+    err(e) -> assert(e.message == want or (env_faults() and e.message.starts_with("no answer")))
+  }
+}

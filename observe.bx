@@ -20,7 +20,9 @@
   pass along.
 */
 
+import base64
 import env
+import gzip
 import http
 import json
 import math
@@ -32,14 +34,23 @@ import tls
 
 // ================================================================ metrics
 
-// What one call to count, set or record sends to the registry.
+// What one call to count, set, record or summarize sends to the registry.
 enum Metric {
-  Count(name: String, labels: List[String], by: Int)
+  Count(name: String, labels: List[String], by: Float, ex: Exemplar)
   Set(name: String, labels: List[String], value: Float)
-  Record(name: String, labels: List[String], value: Float)
+  Change(name: String, labels: List[String], by: Float)
+  Record(name: String, labels: List[String], value: Float, ex: Exemplar)
+  Summarize(name: String, labels: List[String], value: Float)
   Describe(name: String, help: String)
   Buckets(name: String, bounds: List[Float])
-  Scrape(reply: Channel[String])
+  Objectives(name: String, goals: Goals)
+  Native(name: String, opts: NativeOpts)
+  Watch(name: String, kind: String, help: String, read: fn() -> Float)
+  Forget(name: String, labels: List[String])
+  Reset(name: String)
+  Unregister(name: String)
+  Scrape(reply: Channel[String], open: Bool)
+  ScrapeProto(reply: Channel[Bytes])
 }
 
 // One metric with its HELP text and every set of labels it was seen with.
@@ -47,19 +58,62 @@ type Family {
   kind: String
   help: String
   bounds: List[Float]
+  // The limits were chosen with `buckets` (a native histogram then keeps
+  // them too).
+  explicit: Bool
+  goals: Goals
+  native: NativeOpts
   // The labels, rendered (`{city="montreal"}`), in the order first seen.
   keys: List[String]
   series: Map[String, Series]
 }
 
-// One set of labels: its value (a counter or a gauge), or its histogram.
+// One set of labels: its value (a counter or a gauge), its histogram, or
+// its summary.
 type Series {
   value: Float
   // Histograms: how many values fell in each bucket (not cumulative), and
-  // their sum and count.
+  // their sum and count. Summaries: their sum and count.
   counts: List[Int]
   sum: Float
   count: Int
+  // The latest exemplar: a counter's, and a histogram's for each bucket
+  // (+Inf last).
+  ex: Exemplar
+  bucket_ex: List[Exemplar]
+  summary: Summary
+  // The labels as name and value pairs, cleaned (for the protobuf format).
+  labels: List[String]
+  // A native histogram's buckets, and its latest exemplars (up to 10).
+  nh: NativeState
+  nh_ex: List[Exemplar]
+  // When the series was made (or last started again), in ms since 1970.
+  created_ms: Int
+}
+
+/*
+  A value that links a metric to a trace: the trace and span it was
+  counted in, shown in OpenMetrics after the sample, for Grafana to jump
+  from a point on a graph to that request's trace. `labels` is "" when
+  there's none.
+*/
+type Exemplar {
+  trace_id: String
+  span_id: String
+  value: Float
+  at_ms: Int
+}
+
+/*
+  A summary's quantiles: each with the error it may have (0.5 within 0.05
+  means between the 45th and 55th percentile), computed over the values of
+  the last `max_age_ms`, in `age_buckets` steps. As in Go.
+*/
+type Goals {
+  quantiles: List[Float]
+  errors: List[Float]
+  max_age_ms: Int
+  age_buckets: Int
 }
 
 // ---------------------------------------------------------------- counting
@@ -68,7 +122,7 @@ type Series {
 //
 //   observe.count("orders_total")
 fn count(name: String) {
-  send(Count(name, [], 1))
+  send(Count(name, [], 1.0, exemplar_now(1.0)))
 }
 
 /*
@@ -77,7 +131,20 @@ fn count(name: String) {
     observe.count_with("orders_total", ["city", "montreal", "plan", "pro"], 1)
 */
 fn count_with(name: String, labels: List[String], by: Int) {
-  send(Count(name, labels, by))
+  send(Count(name, labels, by.to_float(), exemplar_now(by.to_float())))
+}
+
+// Adds an amount with a fraction to the counter `name`: seconds of work
+// done, dollars sold.
+//
+//   observe.add("sales_dollars_total", 49.95)
+fn add(name: String, by: Float) {
+  send(Count(name, [], by, exemplar_now(by)))
+}
+
+// Adds an amount with a fraction to the counter `name`, for these labels.
+fn add_with(name: String, labels: List[String], by: Float) {
+  send(Count(name, labels, by, exemplar_now(by)))
 }
 
 // Sets the gauge `name` to `value`: a number that goes up and down (a queue
@@ -92,6 +159,31 @@ fn set_with(name: String, labels: List[String], value: Float) {
 }
 
 /*
+  Moves the gauge `name` up or down by `by`: +1 when a job starts and -1
+  when it ends, without knowing the total.
+
+    observe.change("jobs_running", 1.0)
+*/
+fn change(name: String, by: Float) {
+  send(Change(name, [], by))
+}
+
+// Moves the gauge `name` up or down, for these labels.
+fn change_with(name: String, labels: List[String], by: Float) {
+  send(Change(name, labels, by))
+}
+
+// Sets the gauge `name` to the time now, in seconds since 1970: when a
+// backup last finished, for an alert when it's too long ago.
+fn set_to_now(name: String) {
+  set_to_now_with(name, [])
+}
+
+fn set_to_now_with(name: String, labels: List[String]) {
+  send(Set(name, labels, time.now().ns.to_float() / 1_000_000_000.0))
+}
+
+/*
   Records one value in the histogram `name`: how long something took (in
   seconds, as Prometheus expects), a size, an amount. Prometheus then gives
   percentiles and averages.
@@ -99,12 +191,57 @@ fn set_with(name: String, labels: List[String], value: Float) {
     observe.record("payment_seconds", 0.042)
 */
 fn record(name: String, value: Float) {
-  send(Record(name, [], value))
+  send(Record(name, [], value, exemplar_now(value)))
 }
 
 // Records one value in the histogram `name`, for these labels.
 fn record_with(name: String, labels: List[String], value: Float) {
-  send(Record(name, labels, value))
+  send(Record(name, labels, value, exemplar_now(value)))
+}
+
+/*
+  Records one value in the summary `name`. A summary counts the values
+  and adds them up; with `objectives`, it also gives quantiles (the median,
+  the 99th percentile) computed in the program, over the last ten minutes.
+  Prefer histograms, which Prometheus can add up across servers.
+
+    observe.summarize("payment_seconds", 0.042)
+*/
+fn summarize(name: String, value: Float) {
+  send(Summarize(name, [], value))
+}
+
+// Records one value in the summary `name`, for these labels.
+fn summarize_with(name: String, labels: List[String], value: Float) {
+  send(Summarize(name, labels, value))
+}
+
+/*
+  The quantiles the summary `name` gives, each with the error it may have:
+
+    observe.objectives("payment_seconds", [0.5, 0.9, 0.99], [0.05, 0.01, 0.001])
+
+  over the values of the last 10 minutes, in 5 steps, as in Go. Call it
+  before the first `summarize` for that name. A quantile outside 0 to 1
+  (exclusive), or a negative error, is left out.
+*/
+fn objectives(name: String, quantiles: List[Float], errors: List[Float]) {
+  objectives_with(name, quantiles, errors, 600_000, 5)
+}
+
+// `objectives`, over the last `max_age_ms`, in `age_buckets` steps.
+fn objectives_with(name: String, quantiles: List[Float], errors: List[Float], max_age_ms: Int, age_buckets: Int) {
+  var qs: List[Float] = []
+  var es: List[Float] = []
+  var i = 0
+  while i < quantiles.len() and i < errors.len() {
+    if quantiles[i] > 0.0 and quantiles[i] < 1.0 and errors[i] >= 0.0 {
+      qs.push(quantiles[i])
+      es.push(errors[i])
+    }
+    i += 1
+  }
+  send(Objectives(name, Goals(qs, es, max(max_age_ms, 1), max(age_buckets, 1))))
 }
 
 // The HELP text Prometheus shows for `name`.
@@ -115,7 +252,8 @@ fn describe(name: String, help: String) {
 /*
   The histogram `name`'s bucket limits, smallest first, instead of the
   default ones (5 ms to 10 s, made for request times). Call it before the
-  first `record` for that name.
+  first `record` for that name. Limits not in increasing order are refused
+  (the call does nothing, and observe_metric_errors_total says why).
 
     observe.buckets("order_total_dollars", [10.0, 50.0, 100.0, 500.0, 1000.0])
 */
@@ -128,21 +266,149 @@ fn default_buckets() -> List[Float] {
   [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
 }
 
+/*
+  `count` limits that grow by `factor`: `linear_buckets(0.0, 10.0, 5)` is
+  0, 10, 20, 30, 40 and `exponential_buckets(0.001, 2.0, 4)` is 0.001,
+  0.002, 0.004, 0.008, as Go's LinearBuckets and ExponentialBuckets.
+*/
+fn linear_buckets(start: Float, width: Float, count: Int) -> List[Float] {
+  var out: List[Float] = []
+  var i = 0
+  while i < count {
+    out.push(start + width * i.to_float())
+    i += 1
+  }
+  out
+}
+
+fn exponential_buckets(start: Float, factor: Float, count: Int) -> List[Float] {
+  var out: List[Float] = []
+  var v = start
+  var i = 0
+  while i < count {
+    out.push(v)
+    v = v * factor
+    i += 1
+  }
+  out
+}
+
+/*
+  A gauge whose value `read` gives at each scrape: the size of a cache,
+  the connections a pool holds. `read` runs in the registry's process, so
+  it must be quick and must not record metrics itself.
+
+    observe.watch_gauge("cache_entries", "Entries in the cache.", fn() => cache_size())
+*/
+fn watch_gauge(name: String, help: String, read: fn() -> Float) {
+  send(Watch(name, "gauge", help, read))
+}
+
+// A counter whose value `read` gives at each scrape: a total another
+// library keeps.
+fn watch_counter(name: String, help: String, read: fn() -> Float) {
+  send(Watch(name, "counter", help, read))
+}
+
+// Removes one set of labels from `name`: a city no longer served, a
+// worker gone. Its series stops being shown.
+fn forget_series(name: String, labels: List[String]) {
+  send(Forget(name, labels))
+}
+
+// Removes every set of labels from `name`, keeping the metric itself.
+fn reset(name: String) {
+  send(Reset(name))
+}
+
+// Removes the metric `name` entirely: it can then be made again, of
+// another kind.
+fn unregister(name: String) {
+  send(Unregister(name))
+}
+
+/*
+  The exemplar for a value counted now: the current trace and span, if the
+  trace is sampled (one that isn't sent would lead nowhere).
+*/
+fn exemplar_now(value: Float) -> Exemplar {
+  let none_yet = no_exemplar()
+  let trace = process.get(key_trace()) ?? ""
+  let span = process.get(key_span()) ?? ""
+  if trace == "" or span == "" or (process.get(key_sampled()) ?? "1") != "1" {
+    return none_yet
+  }
+  Exemplar(trace, span, value, time.now().ns / 1_000_000)
+}
+
 // ---------------------------------------------------------------- exposing
 
 // Every metric, in Prometheus's text format, with the program's own
 // (processes, memory, uptime) first.
 fn metrics_text() -> String {
+  scrape(false)
+}
+
+// Every metric in the OpenMetrics format: as `metrics_text`, with
+// exemplars, and `# EOF` at the end.
+fn openmetrics_text() -> String {
+  scrape(true)
+}
+
+// Every metric in Prometheus's protobuf format, the one that carries
+// native histograms.
+fn metrics_proto() -> Bytes {
+  let reply: Channel[Bytes] = channel(1)
+  send(ScrapeProto(reply))
+  reply.receive() ?? pb_empty()
+}
+
+fn scrape(open: Bool) -> String {
   let reply: Channel[String] = channel(1)
-  send(Scrape(reply))
+  send(Scrape(reply, open))
   reply.receive() ?? ""
 }
 
-// Answers a request for /metrics: use it in your own router.
-//
-//   "/metrics" -> observe.metrics(req)
-fn metrics(_req: http.Request) -> http.Response {
-  http.text(metrics_text()).with_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+/*
+  Answers a request for /metrics: use it in your own router.
+
+    "/metrics" -> observe.metrics(req)
+
+  Prometheus's protobuf format (with native histograms) or OpenMetrics
+  (with exemplars) when the scraper asks for it, as Prometheus does; the
+  text format otherwise. Compressed with gzip when the scraper accepts it.
+*/
+fn metrics(req: http.Request) -> http.Response {
+  let accept = req.header("accept") ?? ""
+  let proto = accept.contains("application/vnd.google.protobuf") and accept.contains("io.prometheus.client.MetricFamily")
+  let open = accept.contains("application/openmetrics-text")
+  let kind = if proto { "application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited" } else if open { "application/openmetrics-text; version=1.0.0; charset=utf-8" } else { "text/plain; version=0.0.4; charset=utf-8" }
+  let body = if proto { metrics_proto() } else { scrape(open).to_bytes() }
+  if accepts_gzip(req.header("accept-encoding") ?? "") {
+    return http.bytes(gzip.compress(body), kind).with_header("Content-Encoding", "gzip")
+  }
+  http.bytes(body, kind)
+}
+
+// "gzip", "deflate, gzip;q=1.0" accept it; "gzip;q=0" refuses it.
+fn accepts_gzip(header: String) -> Bool {
+  for part in header.split(",") {
+    let fields = part.split(";")
+    if fields[0].trim().lower() != "gzip" {
+      continue
+    }
+    var q = 1.0
+    var i = 1
+    while i < fields.len() {
+      let f = fields[i].trim()
+      if f.starts_with("q=") {
+        q = f.slice(2, f.len()).to_float() ?? 0.0
+      }
+      i += 1
+    }
+    return q > 0.0
+  }
+  false
 }
 
 /*
@@ -200,65 +466,223 @@ fn run_if(go: Channel[Bool], body: fn()) {
   }
 }
 
+// Everything the registry holds.
+type Registry {
+  families: Map[String, Family]
+  // Names in the order first seen.
+  order: List[String]
+  watchers: Map[String, Watcher]
+}
+
+// A metric read at each scrape.
+type Watcher {
+  kind: String
+  help: String
+  read: fn() -> Float
+}
+
 // The registry: the one process that holds every metric.
 fn registry() {
   let inbox: Channel[Metric] = channel_named("observe.metrics")
-  var families: Map[String, Family] = {}
-  var order: List[String] = []
+  var r = Registry({}, [], {})
   for m in inbox {
-    match m {
-      Count(name, labels, by) -> {
-        let n = metric_name(name)
-        if not families.has(n) {
-          order.push(n)
-        }
-        families[n] = add(families[n] ?? fresh(n, "counter"), labels, by.to_float())
-      }
-      Set(name, labels, value) -> {
-        let n = metric_name(name)
-        if not families.has(n) {
-          order.push(n)
-        }
-        families[n] = put(families[n] ?? fresh(n, "gauge"), labels, value)
-      }
-      Record(name, labels, value) -> {
-        let n = metric_name(name)
-        if not families.has(n) {
-          order.push(n)
-        }
-        families[n] = observe_value(families[n] ?? fresh(n, "histogram"), labels, value)
-      }
-      Describe(name, help) -> {
-        let n = metric_name(name)
-        if not families.has(n) {
-          order.push(n)
-        }
-        var f = families[n] ?? new_family("untyped")
-        f.help = help
-        families[n] = f
-      }
-      Buckets(name, bounds) -> {
-        let n = metric_name(name)
-        if not families.has(n) {
-          order.push(n)
-        }
-        var f = families[n] ?? fresh(n, "histogram")
-        f.bounds = bounds
-        families[n] = f
-      }
-      Scrape(reply) -> reply.send(render(families, order))
-    }
+    r = apply(r, m)
   }
 }
 
-fn new_family(kind: String) -> Family {
-  Family(kind, "", default_buckets(), [], {})
+fn apply(reg: Registry, m: Metric) -> Registry {
+  var r = reg
+  match m {
+    Count(name, labels, by, ex) -> r = update(r, metric_name(name), "counter", fn(f: Family) => count_in(f, labels, by, ex))
+    Set(name, labels, value) -> r = update(r, metric_name(name), "gauge", fn(f: Family) => put(f, labels, value, false))
+    Change(name, labels, by) -> r = update(r, metric_name(name), "gauge", fn(f: Family) => put(f, labels, by, true))
+    Record(name, labels, value, ex) -> r = update(r, metric_name(name), "histogram", fn(f: Family) => observe_value(f, labels, value, ex))
+    Summarize(name, labels, value) -> r = update(r, metric_name(name), "summary", fn(f: Family) => summary_value(f, labels, value))
+    Describe(name, help) -> {
+      let n = metric_name(name)
+      match r.watchers[n] {
+        some(w) -> {
+          var watched = w
+          watched.help = help
+          r.watchers[n] = watched
+        }
+        none -> {
+          r = known(r, n, "untyped")
+          var f = r.families[n] ?? new_family("untyped")
+          f.help = help
+          r.families[n] = f
+        }
+      }
+    }
+    Buckets(name, bounds) -> {
+      let n = metric_name(name)
+      match valid_bounds(bounds) {
+        some(b) -> r = update(r, n, "histogram", fn(f: Family) -> Family {
+          var g = f
+          g.bounds = b
+          g.explicit = true
+          g.series = {}
+          g.keys = []
+          g
+        })
+        none -> r = misuse(r, n, "its bucket limits aren't in increasing order")
+      }
+    }
+    Objectives(name, goals) -> r = update(r, metric_name(name), "summary", fn(f: Family) -> Family {
+      var g = f
+      g.goals = goals
+      g.series = {}
+      g.keys = []
+      g
+    })
+    Native(name, opts) -> {
+      let n = metric_name(name)
+      if opts.on {
+        r = update(r, n, "histogram", fn(f: Family) -> Family {
+          var g = f
+          g.native = opts
+          // Only native buckets, unless limits were chosen (as in Go).
+          if not g.explicit {
+            g.bounds = []
+          }
+          g.series = {}
+          g.keys = []
+          g
+        })
+      } else {
+        r = misuse(r, n, "its bucket factor must be above 1")
+      }
+    }
+    Watch(name, kind, help, read) -> {
+      let n = metric_name(name)
+      if r.families.has(n) {
+        r = misuse(r, n, "it is already a {(r.families[n] ?? new_family("")).kind}")
+      } else {
+        if not r.watchers.has(n) {
+          r.order.push(n)
+        }
+        r.watchers[n] = Watcher(kind, help, read)
+      }
+    }
+    Forget(name, labels) -> {
+      let n = metric_name(name)
+      match r.families[n] {
+        some(f) -> {
+          var g = f
+          let key = label_text(labels, reserved(f.kind))
+          g.series.remove(key)
+          var keys: List[String] = []
+          for k in g.keys {
+            if k != key {
+              keys.push(k)
+            }
+          }
+          g.keys = keys
+          r.families[n] = g
+        }
+        none -> {}
+      }
+    }
+    Reset(name) -> {
+      let n = metric_name(name)
+      match r.families[n] {
+        some(f) -> {
+          var g = f
+          g.series = {}
+          g.keys = []
+          r.families[n] = g
+        }
+        none -> {}
+      }
+    }
+    Unregister(name) -> {
+      let n = metric_name(name)
+      r.families.remove(n)
+      r.watchers.remove(n)
+      var order: List[String] = []
+      for o in r.order {
+        if o != n {
+          order.push(o)
+        }
+      }
+      r.order = order
+    }
+    Scrape(reply, open) -> reply.send(render(r, open))
+    ScrapeProto(reply) -> reply.send(render_proto(r))
+  }
+  r
 }
 
-// A new family; the package's own metrics come with their HELP text.
+// Puts `name` in the order the first time it's seen, of `kind`.
+fn known(reg: Registry, name: String, kind: String) -> Registry {
+  var r = reg
+  if not r.families.has(name) {
+    r.order.push(name)
+    r.families[name] = fresh(name, kind)
+  }
+  r
+}
+
+/*
+  Applies `change` to the family `name`, made of `kind` the first time. A
+  family is of one kind: using a counter as a gauge changes nothing, and
+  observe_metric_errors_total{metric, reason} counts it (Go would panic).
+*/
+fn update(reg: Registry, name: String, kind: String, change: fn(Family) -> Family) -> Registry {
+  if reg.watchers.has(name) {
+    return misuse(reg, name, "it is watched")
+  }
+  var r = known(reg, name, kind)
+  var f = r.families[name] ?? fresh(name, kind)
+  if f.kind == "untyped" {
+    f.kind = kind
+  }
+  if f.kind != kind {
+    return misuse(r, name, "it is a {f.kind}, used as a {kind}")
+  }
+  r.families[name] = change(f)
+  r
+}
+
+fn misuse(reg: Registry, name: String, why: String) -> Registry {
+  let errors = "observe_metric_errors_total"
+  if name == errors {
+    return reg
+  }
+  update(reg, errors, "counter", fn(f: Family) => count_in(f, ["metric", name, "reason", why], 1.0, no_exemplar()))
+}
+
+// Increasing limits, without a last +Inf (the +Inf bucket is always
+// there); none if they don't increase.
+fn valid_bounds(bounds: List[Float]) -> List[Float]? {
+  var out: List[Float] = []
+  var i = 0
+  while i < bounds.len() {
+    let b = bounds[i]
+    if b > 1.7976931348623157e308 and i == bounds.len() - 1 {
+      break
+    }
+    if b.is_nan() or (i > 0 and b <= bounds[i - 1]) {
+      return none
+    }
+    out.push(b)
+    i += 1
+  }
+  out
+}
+
+fn new_family(kind: String) -> Family {
+  Family(kind, "", default_buckets(), false, Goals([], [], 600_000, 5), no_native(), [], {})
+}
+
+// A new family; the package's own metrics come with their HELP text, and
+// body sizes with buckets from 100 bytes to 100 MB.
 fn fresh(name: String, kind: String) -> Family {
   var f = new_family(kind)
   f.help = known_help(name)
+  if name.ends_with("_body_size_bytes") and name.starts_with("http_server_") {
+    f.bounds = exponential_buckets(100.0, 10.0, 7)
+  }
   f
 }
 
@@ -267,146 +691,555 @@ fn known_help(name: String) -> String {
   match name {
     "http_server_requests_total" -> "HTTP requests answered, by method, route and status."
     "http_server_request_duration_seconds" -> "Time to answer an HTTP request, in seconds."
+    "http_server_active_requests" -> "HTTP requests being answered now."
+    "http_server_request_body_size_bytes" -> "Size of HTTP request bodies, in bytes."
+    "http_server_response_body_size_bytes" -> "Size of HTTP response bodies, in bytes."
     "observe_spans_exported_total" -> "Spans the collector received."
     "observe_spans_dropped_total" -> "Spans not sent, by why."
+    "observe_metric_errors_total" -> "Metric calls refused, by metric and reason."
     _ -> ""
   }
 }
 
-fn new_series(buckets: Int) -> Series {
-  Series(0.0, List.filled(buckets, 0), 0.0, 0)
+fn no_exemplar() -> Exemplar {
+  Exemplar("", "", 0.0, 0)
+}
+
+fn new_series(f: Family) -> Series {
+  let n = if f.kind == "histogram" { f.bounds.len() } else { 0 }
+  let ex = if f.kind == "histogram" { List.filled(n + 1, no_exemplar()) } else { [] }
+  var streams: List[Stream] = []
+  if f.kind == "summary" and f.goals.quantiles.len() > 0 {
+    var i = 0
+    while i < f.goals.age_buckets {
+      streams.push(new_stream())
+      i += 1
+    }
+  }
+  let now = time.now_ms()
+  let step = step_ms(f.goals)
+  Series(0.0, List.filled(n, 0), 0.0, 0, no_exemplar(), ex, Summary([], now + step, streams, 0, now + step), [], new_native(f.native, now), [], time.now().ns / 1_000_000)
+}
+
+// The series for these labels (new and empty the first time), and the
+// family with it in its order.
+fn series_of(family: Family, key: String) -> Series {
+  match family.series[key] {
+    some(s) -> s
+    none -> new_series(family)
+  }
+}
+
+fn store(f: Family, key: String, series: Series) -> Family {
+  var s = series
+  if s.labels.len() == 0 and key != "" {
+    s.labels = pairs_of_key(key)
+  }
+  var family = f
+  if not family.series.has(key) {
+    family.keys.push(key)
+  }
+  family.series[key] = s
+  family
 }
 
 // A counter: adds (a counter only goes up: negative amounts are ignored).
-fn add(f: Family, labels: List[String], by: Float) -> Family {
-  var family = f
-  if family.kind == "untyped" {
-    family.kind = "counter"
+fn count_in(f: Family, labels: List[String], by: Float, ex: Exemplar) -> Family {
+  if by < 0.0 or by.is_nan() {
+    return f
   }
-  if by < 0.0 {
-    return family
-  }
-  let key = label_text(labels)
-  var s = series_of(family, key)
+  let key = label_text(labels, "")
+  var s = series_of(f, key)
   s.value = s.value + by
-  family.series[key] = s
-  family
+  if ex.trace_id != "" {
+    s.ex = ex
+  }
+  store(f, key, s)
 }
 
-// A gauge: replaces.
-fn put(f: Family, labels: List[String], value: Float) -> Family {
-  var family = f
-  if family.kind == "untyped" {
-    family.kind = "gauge"
-  }
-  let key = label_text(labels)
-  var s = series_of(family, key)
-  s.value = value
-  family.series[key] = s
-  family
+// A gauge: replaces, or (`relative`) adds.
+fn put(f: Family, labels: List[String], value: Float, relative: Bool) -> Family {
+  let key = label_text(labels, "")
+  var s = series_of(f, key)
+  s.value = if relative { s.value + value } else { value }
+  store(f, key, s)
 }
 
 // A histogram: counts the value in the first bucket whose limit it doesn't
 // pass (or in none: the +Inf bucket is the total).
-fn observe_value(f: Family, labels: List[String], value: Float) -> Family {
-  var family = f
-  if family.kind == "untyped" {
-    family.kind = "histogram"
-  }
-  let key = label_text(labels)
-  var s = series_of(family, key)
+fn observe_value(f: Family, labels: List[String], value: Float, ex: Exemplar) -> Family {
+  let key = label_text(labels, "le")
+  store(f, key, observe_series(f, series_of(f, key), value, ex, time.now_ms()))
+}
+
+fn observe_series(f: Family, series: Series, value: Float, ex: Exemplar, now: Int) -> Series {
+  var s = series
   var i = 0
-  while i < family.bounds.len() and value > family.bounds[i] {
+  while i < f.bounds.len() and value > f.bounds[i] {
     i += 1
   }
-  if i < family.bounds.len() {
+  if i < f.bounds.len() {
     s.counts[i] = s.counts[i] + 1
+  }
+  if ex.trace_id != "" {
+    s.bucket_ex[i] = ex
   }
   s.sum = s.sum + value
   s.count = s.count + 1
-  family.series[key] = s
-  family
+  if f.native.on {
+    s = native_observe(f, s, value, ex, now)
+  }
+  s
 }
 
-// The series for these labels (new and empty the first time). A new one is
-// also added to the family's order.
-fn series_of(family: Family, key: String) -> Series {
-  match family.series[key] {
-    some(s) -> s
-    none -> new_series(family.bounds.len())
+// A summary: the value goes to its buffer, then to its streams.
+fn summary_value(f: Family, labels: List[String], value: Float) -> Family {
+  let key = label_text(labels, "quantile")
+  var s = series_of(f, key)
+  if f.goals.quantiles.len() == 0 {
+    s.sum = s.sum + value
+    s.count = s.count + 1
+    return store(f, key, s)
+  }
+  s = summary_observe(f.goals, s, value, time.now_ms())
+  store(f, key, s)
+}
+
+// The label name that would clash with the kind's own (`le`, `quantile`).
+fn reserved(kind: String) -> String {
+  match kind {
+    "histogram" -> "le"
+    "summary" -> "quantile"
+    _ -> ""
   }
 }
 
-// ---------------------------------------------------------------- the text format
+// ---------------------------------------------------------------- summaries
 
-// Every family, in the order first seen, after the program's own metrics.
-fn render(families: Map[String, Family], order: List[String]) -> String {
-  var out = runtime_metrics()
-  for name in order {
-    match families[name] {
-      some(f) -> out = out + render_family(name, f)
+/*
+  A summary's quantiles come from Cormode, Korn, Muthukrishnan and
+  Srivastava's "Effective Computation of Biased Quantiles over Data
+  Streams" (2005), as in Go's client (github.com/beorn7/perks): a stream
+  keeps a few hundred samples, each standing for a range of values, and
+  answers any quantile within its error, whatever the number of values.
+
+  Values wait in `hot` (up to 500) and then go to every stream. The
+  streams cover the last max_age_ms in age_buckets steps: the oldest one,
+  the head, answers, and every step it is emptied and the next becomes the
+  head. So a quantile describes about the last max_age_ms.
+*/
+type Summary {
+  hot: List[Float]
+  hot_expires: Int
+  streams: List[Stream]
+  head: Int
+  head_expires: Int
+}
+
+type Stream {
+  // How many values the samples stand for.
+  n: Float
+  samples: List[Sample]
+  // Values not yet merged (up to 500), and whether they're in order.
+  buffer: List[Float]
+  sorted: Bool
+}
+
+// One value, how many values it stands for (`width`), and how far its
+// rank may be off (`delta`).
+type Sample {
+  value: Float
+  width: Float
+  delta: Float
+}
+
+fn new_stream() -> Stream {
+  Stream(0.0, [], [], true)
+}
+
+fn buffer_size() -> Int {
+  500
+}
+
+fn step_ms(g: Goals) -> Int {
+  max(g.max_age_ms / max(g.age_buckets, 1), 1)
+}
+
+fn summary_observe(g: Goals, series: Series, value: Float, now: Int) -> Series {
+  var s = series
+  if now > s.summary.hot_expires {
+    s = flush_hot(g, s, now)
+  }
+  s.summary.hot.push(value)
+  if s.summary.hot.len() >= buffer_size() {
+    s = flush_hot(g, s, now)
+  }
+  s
+}
+
+// The waiting values go into every stream, counted in the sum and count;
+// the streams move on if their time is up.
+fn flush_hot(g: Goals, series: Series, now: Int) -> Series {
+  var s = series
+  let step = step_ms(g)
+  while now > s.summary.hot_expires {
+    s.summary.hot_expires = s.summary.hot_expires + step
+  }
+  for v in s.summary.hot {
+    var i = 0
+    while i < s.summary.streams.len() {
+      s.summary.streams[i] = stream_insert(g, s.summary.streams[i], v)
+      i += 1
+    }
+    s.sum = s.sum + v
+    s.count = s.count + 1
+  }
+  s.summary.hot = []
+  // The head stream has covered its time: emptied, it starts again as
+  // the newest, and the next one answers.
+  while now >= s.summary.head_expires {
+    s.summary.streams[s.summary.head] = new_stream()
+    s.summary.head = (s.summary.head + 1) % s.summary.streams.len()
+    s.summary.head_expires = s.summary.head_expires + step
+  }
+  s
+}
+
+fn stream_insert(g: Goals, st: Stream, v: Float) -> Stream {
+  var s = st
+  s.buffer.push(v)
+  s.sorted = false
+  if s.buffer.len() >= buffer_size() {
+    s = stream_flush(g, s)
+  }
+  s
+}
+
+fn stream_flush(g: Goals, st: Stream) -> Stream {
+  var s = st
+  s.samples = merge(g, s.n, s.samples, sort_floats(s.buffer))
+  s.n = s.n + s.buffer.len().to_float()
+  s.buffer = []
+  s.sorted = true
+  s.samples = compress(g, s.n, s.samples)
+  s
+}
+
+// How far a sample at rank `r` may be off, out of `n` values: the least
+// any target allows.
+fn allowed(g: Goals, n: Float, r: Float) -> Float {
+  var least = 1.7976931348623157e308
+  var i = 0
+  while i < g.quantiles.len() {
+    let q = g.quantiles[i]
+    let e = g.errors[i]
+    let f = if q * n <= r { 2.0 * e * r / q } else { 2.0 * e * (n - r) / (1.0 - q) }
+    if f < least {
+      least = f
+    }
+    i += 1
+  }
+  least
+}
+
+// Adds sorted new values to the samples (which stand for `n` values).
+fn merge(g: Goals, n: Float, samples: List[Sample], values: List[Float]) -> List[Sample] {
+  var out: List[Sample] = []
+  var count = n
+  var r = 0.0
+  var i = 0
+  for v in values {
+    while i < samples.len() and samples[i].value <= v {
+      out.push(samples[i])
+      r += samples[i].width
+      i += 1
+    }
+    if i < samples.len() {
+      let d = (allowed(g, count, r)).floor() - 1.0
+      out.push(Sample(v, 1.0, if d > 0.0 { d } else { 0.0 }))
+    } else {
+      out.push(Sample(v, 1.0, 0.0))
+    }
+    count += 1.0
+    r += 1.0
+  }
+  while i < samples.len() {
+    out.push(samples[i])
+    i += 1
+  }
+  out
+}
+
+// Joins neighbouring samples while the error allows it, from the largest.
+fn compress(g: Goals, n: Float, samples: List[Sample]) -> List[Sample] {
+  if samples.len() < 2 {
+    return samples
+  }
+  var x = samples[samples.len() - 1]
+  var r = n - 1.0 - x.width
+  var kept: List[Sample] = []
+  var i = samples.len() - 2
+  while i >= 0 {
+    let c = samples[i]
+    if c.width + x.width + x.delta <= allowed(g, n, r) {
+      x.width = x.width + c.width
+    } else {
+      kept.push(x)
+      x = c
+    }
+    r -= c.width
+    i -= 1
+  }
+  kept.push(x)
+  var out: List[Sample] = []
+  var j = kept.len() - 1
+  while j >= 0 {
+    out.push(kept[j])
+    j -= 1
+  }
+  out
+}
+
+// The value at quantile `q` of a stream; NaN when it holds nothing.
+fn stream_query(g: Goals, st: Stream, q: Float) -> Float {
+  if st.samples.len() == 0 {
+    // Too few values yet for a merge: exact, from the buffer.
+    let l = st.buffer.len()
+    if l == 0 {
+      return 0.0 / 0.0
+    }
+    let sorted = sort_floats(st.buffer)
+    var i = (l.to_float() * q).ceil().to_int() ?? 0
+    if i > 0 {
+      i -= 1
+    }
+    return sorted[i]
+  }
+  let s = stream_flush(g, st)
+  var t = (q * s.n).ceil()
+  t += (allowed(g, s.n, t) / 2.0).ceil()
+  var p = s.samples[0]
+  var r = 0.0
+  var i = 1
+  while i < s.samples.len() {
+    let c = s.samples[i]
+    r += p.width
+    if r + c.width + c.delta > t {
+      return p.value
+    }
+    p = c
+    i += 1
+  }
+  p.value
+}
+
+// The summary's quantiles now, in order: waiting values first go in.
+fn quantiles_now(g: Goals, series: Series, now: Int) -> Series {
+  flush_hot(g, series, now)
+}
+
+// Sorted, smallest first (merge sort).
+fn sort_floats(xs: List[Float]) -> List[Float] {
+  if xs.len() < 2 {
+    return xs
+  }
+  var half_a: List[Float] = []
+  var half_b: List[Float] = []
+  var i = 0
+  while i < xs.len() {
+    if i < xs.len() / 2 {
+      half_a.push(xs[i])
+    } else {
+      half_b.push(xs[i])
+    }
+    i += 1
+  }
+  let a = sort_floats(half_a)
+  let b = sort_floats(half_b)
+  var out: List[Float] = []
+  var ia = 0
+  var ib = 0
+  while ia < a.len() or ib < b.len() {
+    if ib >= b.len() or (ia < a.len() and a[ia] <= b[ib]) {
+      out.push(a[ia])
+      ia += 1
+    } else {
+      out.push(b[ib])
+      ib += 1
+    }
+  }
+  out
+}
+
+// ---------------------------------------------------------------- the formats
+
+/*
+  Every family, in the order first seen, after the program's own metrics:
+  in Prometheus's text format, or (`open`) in OpenMetrics, which also
+  carries exemplars and ends with `# EOF`.
+*/
+fn render(r: Registry, open: Bool) -> String {
+  var out = runtime_metrics(open)
+  let now = time.now_ms()
+  for name in r.order {
+    match r.families[name] {
+      some(f) -> out = out + render_family(name, f, open, now)
+      none -> {}
+    }
+    match r.watchers[name] {
+      some(w) -> out = out + render_watcher(name, w, open)
       none -> {}
     }
   }
+  if open {
+    out = out + "# EOF\n"
+  }
   out
 }
 
-fn render_family(name: String, f: Family) -> String {
-  var out = ""
-  if f.help != "" {
-    out = out + "# HELP {name} {escape_help(f.help)}\n"
-  }
-  let kind = if f.kind == "untyped" { "untyped" } else { f.kind }
-  out = out + "# TYPE {name} {kind}\n"
+fn render_family(name: String, f: Family, open: Bool, now: Int) -> String {
+  // OpenMetrics names a counter without `_total`, and its sample with it.
+  let family = if open and f.kind == "counter" and name.ends_with("_total") { name.slice(0, name.len() - 6) } else { name }
+  var out = head_lines(family, f.help, f.kind, open)
   for key in f.series.keys() {
-    let s = f.series[key] ?? new_series(0)
-    if f.kind == "histogram" {
-      out = out + render_histogram(name, key, f.bounds, s)
-    } else {
-      out = out + "{name}{key} {number(s.value)}\n"
+    let s = f.series[key] ?? new_series(f)
+    match f.kind {
+      "histogram" -> out = out + render_histogram(name, key, f.bounds, s, open)
+      "summary" -> out = out + render_summary(name, key, f.goals, s, open, now)
+      "counter" -> {
+        let sample = if open { "{family}_total" } else { name }
+        out = out + "{sample}{key} {value_text(s.value, open)}{exemplar_text(s.ex, open)}\n"
+      }
+      _ -> out = out + "{name}{key} {value_text(s.value, open)}\n"
     }
   }
   out
 }
 
-// A histogram's buckets are cumulative in the text format: each counts the
-// values up to its limit, and +Inf counts them all.
-fn render_histogram(name: String, key: String, bounds: List[Float], s: Series) -> String {
+fn render_watcher(name: String, w: Watcher, open: Bool) -> String {
+  let read = w.read
+  plain_text(Plain(name, w.help, w.kind, [], read()), open)
+}
+
+// `# HELP` (when there's a text) and `# TYPE`.
+fn head_lines(name: String, help: String, kind: String, open: Bool) -> String {
+  var out = ""
+  if help != "" {
+    let text = if open { escape_help(help).replace("\"", "\\\"") } else { escape_help(help) }
+    out = out + "# HELP {name} {text}\n"
+  }
+  let shown = if open and kind == "untyped" { "unknown" } else { kind }
+  out + "# TYPE {name} {shown}\n"
+}
+
+// A histogram's buckets are cumulative: each counts the values up to its
+// limit, and +Inf counts them all. A bucket's exemplar is the latest
+// value that fell in it.
+fn render_histogram(name: String, key: String, bounds: List[Float], s: Series, open: Bool) -> String {
   var out = ""
   var total = 0
   var i = 0
   while i < bounds.len() {
     total += s.counts[i]
-    out = out + "{name}_bucket{with_label(key, "le", number(bounds[i]))} {total}\n"
+    out = out + "{name}_bucket{with_label(key, "le", value_text(bounds[i], open))} {total}{exemplar_text(s.bucket_ex[i], open)}\n"
     i += 1
   }
-  out = out + "{name}_bucket{with_label(key, "le", "+Inf")} {s.count}\n"
-  out = out + "{name}_sum{key} {number(s.sum)}\n"
+  out = out + "{name}_bucket{with_label(key, "le", "+Inf")} {s.count}{exemplar_text(s.bucket_ex[bounds.len()], open)}\n"
+  out = out + "{name}_sum{key} {value_text(s.sum, open)}\n"
   out + "{name}_count{key} {s.count}\n"
 }
 
-// The program's own metrics, from process.stats().
-fn runtime_metrics() -> String {
-  let s = process.stats()
-  let started_at = time.now().ns / 1_000_000 - s.uptime_ms
+fn render_summary(name: String, key: String, g: Goals, series: Series, open: Bool, now: Int) -> String {
   var out = ""
-  out = out + gauge_line("binx_processes", "Processes alive now, main included.", s.processes)
-  out = out + counter_line("binx_processes_started_total", "Processes started since the program began.", s.started)
-  out = out + counter_line("binx_processes_crashed_total", "Processes that ended on a panic or a failure nothing handled.", s.crashed)
-  out = out + counter_line("binx_processes_stopped_total", "Processes stopped by stop, a link or a memory limit.", s.stopped)
-  out = out + gauge_line("binx_processes_ready", "Processes ready to run, waiting for a turn.", s.ready)
-  out = out + gauge_line("binx_waits", "Waits on the network, files or the clock.", s.waiting)
-  out = out + gauge_line("binx_workers", "Worker threads: processes that can run at the same time.", s.workers)
-  out = out + gauge_line("process_resident_memory_bytes", "Resident memory size in bytes.", s.memory)
-  out + "# HELP process_start_time_seconds Start time of the process since unix epoch in seconds.\n# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds {number(started_at.to_float() / 1000.0)}\n"
+  var s = series
+  if g.quantiles.len() > 0 {
+    s = quantiles_now(g, series, now)
+    let head = s.summary.streams[s.summary.head]
+    for q in g.quantiles {
+      out = out + "{name}{with_label(key, "quantile", value_text(q, open))} {value_text(stream_query(g, head, q), open)}\n"
+    }
+  }
+  out = out + "{name}_sum{key} {value_text(s.sum, open)}\n"
+  out + "{name}_count{key} {s.count}\n"
 }
 
-fn gauge_line(name: String, help: String, value: Int) -> String {
-  "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
+// ` # {trace_id="...",span_id="..."} 0.042 1767225600.123` in OpenMetrics;
+// nothing in the text format, or without an exemplar.
+fn exemplar_text(ex: Exemplar, open: Bool) -> String {
+  if not open or ex.trace_id == "" {
+    return ""
+  }
+  let ms = ex.at_ms % 1000
+  let pad = if ms < 10 { "00" } else if ms < 100 { "0" } else { "" }
+  " # \{trace_id=\"{ex.trace_id}\",span_id=\"{ex.span_id}\"} {value_text(ex.value, true)} {ex.at_ms / 1000}.{pad}{ms}"
 }
 
-fn counter_line(name: String, help: String, value: Int) -> String {
-  "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
+// A number in the text format, or in OpenMetrics (where a whole number
+// is written with ".0", as Go does).
+fn value_text(x: Float, open: Bool) -> String {
+  let n = number(x)
+  if not open or n == "NaN" or n == "+Inf" or n == "-Inf" or n.contains(".") or n.contains("e") or n.contains("E") {
+    return n
+  }
+  n + ".0"
+}
+
+// One of the program's own metrics.
+type Plain {
+  name: String
+  help: String
+  kind: String
+  labels: List[String]
+  value: Float
+}
+
+/*
+  The program's own metrics: its processes, from process.stats(), and the
+  operating system's view of it, from os.usage(), named as Go's and
+  Rust's clients name them.
+*/
+fn runtime_list() -> List[Plain] {
+  let s = process.stats()
+  let u = os.usage()
+  var out: List[Plain] = []
+  out.push(Plain("binx_processes", "Processes alive now, main included.", "gauge", [], s.processes.to_float()))
+  out.push(Plain("binx_processes_started_total", "Processes started since the program began.", "counter", [], s.started.to_float()))
+  out.push(Plain("binx_processes_crashed_total", "Processes that ended on a panic or a failure nothing handled.", "counter", [], s.crashed.to_float()))
+  out.push(Plain("binx_processes_stopped_total", "Processes stopped by stop, a link or a memory limit.", "counter", [], s.stopped.to_float()))
+  out.push(Plain("binx_processes_ready", "Processes ready to run, waiting for a turn.", "gauge", [], s.ready.to_float()))
+  out.push(Plain("binx_waits", "Waits on the network, files or the clock.", "gauge", [], s.waiting.to_float()))
+  out.push(Plain("binx_workers", "Worker threads: processes that can run at the same time.", "gauge", [], s.workers.to_float()))
+  out.push(Plain("binx_info", "Information about the BinX that built the program.", "gauge", ["version", os.binx_version()], 1.0))
+  out.push(Plain("process_cpu_seconds_total", "Total user and system CPU time spent in seconds.", "counter", [], (u.cpu_user_ns + u.cpu_system_ns).to_float() / 1_000_000_000.0))
+  if u.open_files >= 0 {
+    out.push(Plain("process_open_fds", "Number of open file descriptors.", "gauge", [], u.open_files.to_float()))
+  }
+  if u.max_files >= 0 {
+    out.push(Plain("process_max_fds", "Maximum number of open file descriptors.", "gauge", [], u.max_files.to_float()))
+  }
+  if u.virtual >= 0 {
+    out.push(Plain("process_virtual_memory_bytes", "Virtual memory size in bytes.", "gauge", [], u.virtual.to_float()))
+  }
+  let resident = if u.resident >= 0 { u.resident } else { s.memory }
+  out.push(Plain("process_resident_memory_bytes", "Resident memory size in bytes.", "gauge", [], resident.to_float()))
+  out.push(Plain("process_start_time_seconds", "Start time of the process since unix epoch in seconds.", "gauge", [], u.started_ms.to_float() / 1000.0))
+  out
+}
+
+fn runtime_metrics(open: Bool) -> String {
+  var out = ""
+  for p in runtime_list() {
+    out = out + plain_text(p, open)
+  }
+  out
+}
+
+// One metric with one value, in a text format.
+fn plain_text(p: Plain, open: Bool) -> String {
+  let counter = open and p.kind == "counter"
+  let family = if counter and p.name.ends_with("_total") { p.name.slice(0, p.name.len() - 6) } else { p.name }
+  let sample = if counter { "{family}_total" } else { p.name }
+  head_lines(family, p.help, p.kind, open) + "{sample}{label_text(p.labels, "")} {value_text(p.value, open)}\n"
 }
 
 // ---------------------------------------------------------------- names, labels, numbers
@@ -417,9 +1250,20 @@ fn metric_name(name: String) -> String {
   clean(name, true)
 }
 
-// A valid label name: the same, without `:`.
-fn label_name(name: String) -> String {
-  clean(name, false)
+/*
+  A valid label name: the same, without `:`. Names starting with `__` are
+  Prometheus's own, so one `_` goes; `reserved` (`le` on a histogram,
+  `quantile` on a summary) gets a `_` in front, so it can't clash.
+*/
+fn label_name(name: String, reserved: String) -> String {
+  var n = clean(name, false)
+  while n.starts_with("__") {
+    n = n.slice(1, n.len())
+  }
+  if reserved != "" and n == reserved {
+    return "_" + n
+  }
+  n
 }
 
 fn clean(name: String, colon: Bool) -> String {
@@ -438,22 +1282,69 @@ fn clean(name: String, colon: Bool) -> String {
   out
 }
 
-// `["city", "montreal"]` -> `{city="montreal"}`; no labels -> "". A name
-// without a value (an odd count) is left out.
-fn label_text(labels: List[String]) -> String {
-  if labels.len() < 2 {
+// `["city", "montreal"]` -> `{city="montreal"}`; no labels -> "".
+fn label_text(labels: List[String], reserved: String) -> String {
+  let pairs = label_pairs(labels, reserved)
+  if pairs.len() == 0 {
     return ""
   }
   var out = "\{"
   var i = 0
-  while i + 1 < labels.len() {
+  while i + 1 < pairs.len() {
     if i > 0 {
       out = out + ","
     }
-    out = out + "{label_name(labels[i])}=\"{escape_value(labels[i + 1])}\""
+    out = out + "{pairs[i]}=\"{escape_value(pairs[i + 1])}\""
     i += 2
   }
   out + "}"
+}
+
+/*
+  The labels, cleaned: valid names, a name without a value (an odd count)
+  left out, and so is a name given a second time (Prometheus refuses a
+  series with a label twice).
+*/
+fn label_pairs(labels: List[String], reserved: String) -> List[String] {
+  var out: List[String] = []
+  var seen: Map[String, Bool] = {}
+  var i = 0
+  while i + 1 < labels.len() {
+    let n = label_name(labels[i], reserved)
+    if not seen.has(n) {
+      seen[n] = true
+      out.push(n)
+      out.push(labels[i + 1])
+    }
+    i += 2
+  }
+  out
+}
+
+// Rendered labels back to pairs: `{a="1",b="x\"y"}` -> ["a", "1", "b", "x\"y"].
+fn pairs_of_key(key: String) -> List[String] {
+  var out: List[String] = []
+  var i = 1
+  while i < key.len() - 1 {
+    let eq = (key.slice(i, key.len()).find("=\"") ?? 0) + i
+    out.push(key.slice(i, eq))
+    var j = eq + 2
+    var value = ""
+    while j < key.len() and key.byte(j) != 34 {
+      if key.byte(j) == 92 {
+        let next = key.slice(j + 1, j + 2)
+        value = value + if next == "n" { "\n" } else { next }
+        j += 2
+      } else {
+        value = value + key.slice(j, j + 1)
+        j += 1
+      }
+    }
+    out.push(value)
+    // Past the closing quote and the comma.
+    i = j + 2
+  }
+  out
 }
 
 // Adds one label to rendered labels (a histogram bucket's `le`).
@@ -491,6 +1382,584 @@ fn number(x: Float) -> String {
     some(n) -> if n.to_float() == x and x.abs() < 1.0e15 { "{n}" } else { "{x}" }
     none -> "{x}"
   }
+}
+
+// ---------------------------------------------------------------- native histograms
+
+/*
+  A native histogram has no limits to choose: its buckets grow by a fixed
+  factor (1.1 means each is at most 10% wider than the one below), and
+  only the buckets values fell in exist, so it is precise from microseconds
+  to hours at once. Prometheus reads it in its protobuf format; the text
+  formats show the histogram's classic buckets only. As Go's client.
+
+  Bucket `key` covers (2^((key - 1) / 2^schema), 2^(key / 2^schema)]: the
+  schema, from -4 to 8, is the most precise one whose growth fits the
+  factor. Values within `zero_threshold` of 0 go to the zero bucket.
+*/
+type NativeOpts {
+  on: Bool
+  schema: Int
+  zero_threshold: Float
+  max_buckets: Int
+  min_reset_ms: Int
+  max_zero_threshold: Float
+}
+
+type NativeState {
+  schema: Int
+  zero_threshold: Float
+  zero_count: Int
+  positive: Map[Int, Int]
+  negative: Map[Int, Int]
+  // The limits within one power of two, for a schema above 0.
+  bounds: List[Float]
+  // When the histogram last started again.
+  reset_ms: Int
+}
+
+type Frexp {
+  frac: Float
+  exp: Int
+}
+
+/*
+  Makes `name` a native histogram whose buckets grow by `factor` (above 1:
+  1.1 is a good start). Call it before the first `record` for that name.
+  Unless `buckets` chose limits, it has no classic buckets.
+
+    observe.native("payment_seconds", 1.1)
+*/
+fn native(name: String, factor: Float) {
+  native_with(name, factor, default_zero_threshold(), 0, 0, 0.0)
+}
+
+/*
+  `native`, with Go's other settings: values within `zero_threshold` of 0
+  count as 0; at most `max_buckets` buckets (0: no limit). Past it, the
+  histogram starts again if `min_reset_ms` passed since it last did, or
+  else widens its zero bucket up to `max_zero_threshold`, or else halves
+  its precision.
+
+    observe.native_with("payment_seconds", 1.1, 0.000001, 160, 3_600_000, 0.001)
+*/
+fn native_with(name: String, factor: Float, zero_threshold: Float, max_buckets: Int, min_reset_ms: Int, max_zero_threshold: Float) {
+  let on = factor > 1.0 and factor < 1.0e300
+  let zero = if zero_threshold > 0.0 { zero_threshold } else { 0.0 }
+  let widest = if max_zero_threshold > zero { max_zero_threshold } else { zero }
+  send(Native(name, NativeOpts(on, if on { pick_schema(factor) } else { 0 }, zero, max(max_buckets, 0), max(min_reset_ms, 0), widest)))
+}
+
+// Go's default: 2^-128, small enough that only 0 (and what is too small
+// to matter) goes there.
+fn default_zero_threshold() -> Float {
+  2.938735877055719e-39
+}
+
+fn no_native() -> NativeOpts {
+  NativeOpts(false, 0, 0.0, 0, 0, 0.0)
+}
+
+fn new_native(o: NativeOpts, now: Int) -> NativeState {
+  NativeState(o.schema, o.zero_threshold, 0, {}, {}, if o.on { schema_bounds(o.schema) } else { [] }, now)
+}
+
+// The most precise schema whose buckets grow by at most `factor`.
+fn pick_schema(factor: Float) -> Int {
+  let f = math.log2(math.log2(factor)).floor()
+  if f <= -8.0 {
+    return 8
+  }
+  if f >= 4.0 {
+    return -4
+  }
+  -(f.to_int() ?? 0)
+}
+
+// 2^(i / 2^schema - 1), for i from 0: the limits within [0.5, 1).
+fn schema_bounds(schema: Int) -> List[Float] {
+  var out: List[Float] = []
+  if schema <= 0 {
+    return out
+  }
+  let n = 1 << schema
+  var i = 0
+  while i < n {
+    out.push(math.pow(2.0, i.to_float() / n.to_float() - 1.0))
+    i += 1
+  }
+  out
+}
+
+// `x` (above 0, finite) as frac * 2^exp, frac in [0.5, 1): C's frexp.
+fn frexp(x: Float) -> Frexp {
+  var v = x
+  var shift = 0
+  // Below the smallest normal number, scaled up first (by 2^54).
+  if v < 2.2250738585072014e-308 {
+    v = v * 18014398509481984.0
+    shift = 54
+  }
+  let exp = ((float_bits(v) >> 52) & 2047) - 1022
+  Frexp(v * math.pow(2.0, (-exp).to_float()), exp - shift)
+}
+
+// The bucket of `a` (above the zero threshold), as Go finds it. Infinity
+// goes one bucket above the largest number's.
+fn bucket_key(a: Float, st: NativeState) -> Int {
+  let largest = 1.7976931348623157e308
+  if a > largest {
+    return bucket_key(largest, st) + 1
+  }
+  let fe = frexp(a)
+  if st.schema > 0 {
+    let b = st.bounds
+    var lo = 0
+    var hi = b.len()
+    while lo < hi {
+      let mid = (lo + hi) / 2
+      if b[mid] < fe.frac {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    return lo + (fe.exp - 1) * b.len()
+  }
+  var key = fe.exp
+  if fe.frac == 0.5 {
+    key -= 1
+  }
+  let shift = -st.schema
+  (key + (1 << shift) - 1) >> shift
+}
+
+// The upper limit of bucket `key`.
+fn upper_bound(key: Int, schema: Int) -> Float {
+  math.pow(2.0, key.to_float() * math.pow(2.0, (-schema).to_float()))
+}
+
+fn native_observe(f: Family, series: Series, v: Float, ex: Exemplar, now: Int) -> Series {
+  var s = series
+  if v.is_nan() {
+    // In the count and sum (which become NaN), in no bucket: as Go.
+    return s
+  }
+  let a = v.abs()
+  if a <= s.nh.zero_threshold {
+    s.nh.zero_count = s.nh.zero_count + 1
+  } else if v > 0.0 {
+    let key = bucket_key(a, s.nh)
+    s.nh.positive[key] = (s.nh.positive[key] ?? 0) + 1
+  } else {
+    let key = bucket_key(a, s.nh)
+    s.nh.negative[key] = (s.nh.negative[key] ?? 0) + 1
+  }
+  if ex.trace_id != "" {
+    s.nh_ex = latest(s.nh_ex, ex, 10)
+  }
+  if f.native.max_buckets > 0 and s.nh.positive.len() + s.nh.negative.len() > f.native.max_buckets {
+    return limit_buckets(f, s, v, ex, now)
+  }
+  s
+}
+
+// The last `n` exemplars, the newest last.
+fn latest(xs: List[Exemplar], ex: Exemplar, n: Int) -> List[Exemplar] {
+  var out: List[Exemplar] = []
+  var i = if xs.len() >= n { xs.len() - n + 1 } else { 0 }
+  while i < xs.len() {
+    out.push(xs[i])
+    i += 1
+  }
+  out.push(ex)
+  out
+}
+
+/*
+  Too many buckets: as Go, the histogram starts again (if `min_reset_ms`
+  passed since it last did), or else its zero bucket takes the bucket
+  closest to 0 (if that stays within `max_zero_threshold`), or else every
+  two buckets become one (the schema goes down by one).
+*/
+fn limit_buckets(f: Family, series: Series, v: Float, ex: Exemplar, now: Int) -> Series {
+  var s = series
+  if f.native.min_reset_ms > 0 and now - s.nh.reset_ms >= f.native.min_reset_ms {
+    var fresh_series = new_series(f)
+    fresh_series.labels = s.labels
+    return observe_series(f, fresh_series, v, ex, now)
+  }
+  // From now, min_reset_ms must pass before starting again (as Go).
+  s.nh.reset_ms = now
+  if f.native.max_zero_threshold > s.nh.zero_threshold {
+    let smallest = min(first_key(s.nh.positive), first_key(s.nh.negative))
+    let wider = upper_bound(smallest, s.nh.schema)
+    if wider <= f.native.max_zero_threshold {
+      let moved = (s.nh.positive[smallest] ?? 0) + (s.nh.negative[smallest] ?? 0)
+      let _ = s.nh.positive.remove(smallest)
+      let _ = s.nh.negative.remove(smallest)
+      s.nh.zero_count = s.nh.zero_count + moved
+      s.nh.zero_threshold = wider
+      return s
+    }
+  }
+  if s.nh.schema > -4 {
+    s.nh = halve(s.nh)
+  }
+  s
+}
+
+// The smallest key (the bucket closest to 0), or the largest Int if none.
+fn first_key(m: Map[Int, Int]) -> Int {
+  var least = 9223372036854775807
+  for k in m.keys() {
+    if k < least {
+      least = k
+    }
+  }
+  least
+}
+
+// Half the precision: buckets 2k-1 and 2k become bucket k.
+fn halve(st: NativeState) -> NativeState {
+  var out = st
+  out.schema = st.schema - 1
+  out.bounds = schema_bounds(out.schema)
+  out.positive = merged(st.positive)
+  out.negative = merged(st.negative)
+  out
+}
+
+fn merged(m: Map[Int, Int]) -> Map[Int, Int] {
+  var out: Map[Int, Int] = {}
+  for k in m.keys() {
+    let half = if k > 0 { (k + 1) / 2 } else { -((-k) / 2) }
+    out[half] = (out[half] ?? 0) + (m[k] ?? 0)
+  }
+  out
+}
+
+// Sorted, smallest first (merge sort).
+fn sort_ints(xs: List[Int]) -> List[Int] {
+  if xs.len() < 2 {
+    return xs
+  }
+  var half_a: List[Int] = []
+  var half_b: List[Int] = []
+  var i = 0
+  while i < xs.len() {
+    if i < xs.len() / 2 {
+      half_a.push(xs[i])
+    } else {
+      half_b.push(xs[i])
+    }
+    i += 1
+  }
+  let a = sort_ints(half_a)
+  let b = sort_ints(half_b)
+  var out: List[Int] = []
+  var ia = 0
+  var ib = 0
+  while ia < a.len() or ib < b.len() {
+    if ib >= b.len() or (ia < a.len() and a[ia] <= b[ib]) {
+      out.push(a[ia])
+      ia += 1
+    } else {
+      out.push(b[ib])
+      ib += 1
+    }
+  }
+  out
+}
+
+// ---------------------------------------------------------------- the protobuf format
+
+/*
+  Prometheus's protobuf format (io.prometheus.client.MetricFamily, each
+  message after its length): the only one that carries native histograms.
+  Prometheus asks for it first when native histograms are on.
+*/
+fn render_proto(r: Registry) -> Bytes {
+  var out = pb_empty()
+  for p in runtime_list() {
+    out = out + delimited(plain_proto(p))
+  }
+  for name in r.order {
+    match r.families[name] {
+      some(f) -> out = out + delimited(family_proto(name, f, time.now_ms()))
+      none -> {}
+    }
+    match r.watchers[name] {
+      some(w) -> {
+        let read = w.read
+        out = out + delimited(plain_proto(Plain(name, w.help, w.kind, [], read())))
+      }
+      none -> {}
+    }
+  }
+  out
+}
+
+fn delimited(message: Bytes) -> Bytes {
+  pb_varint(message.len()) + message
+}
+
+// MetricFamily's type: COUNTER 0, GAUGE 1, SUMMARY 2, UNTYPED 3, HISTOGRAM 4.
+fn type_number(kind: String) -> Int {
+  match kind {
+    "counter" -> 0
+    "gauge" -> 1
+    "summary" -> 2
+    "histogram" -> 4
+    _ -> 3
+  }
+}
+
+fn family_head(name: String, help: String, kind: String) -> Bytes {
+  var out = pb_string(1, name)
+  if help != "" {
+    out = out + pb_string(2, help)
+  }
+  out + pb_uint(3, type_number(kind))
+}
+
+fn plain_proto(p: Plain) -> Bytes {
+  family_head(p.name, p.help, p.kind) + pb_message(4, label_pairs_proto(p.labels) + simple_value(p.kind, p.value))
+}
+
+// A counter's or gauge's value, in its field (an untyped metric never
+// has one: its first use gives it a kind).
+fn simple_value(kind: String, v: Float) -> Bytes {
+  pb_message(if kind == "counter" { 3 } else { 2 }, pb_double(1, v))
+}
+
+fn family_proto(name: String, f: Family, now: Int) -> Bytes {
+  var out = family_head(name, f.help, f.kind)
+  for key in f.series.keys() {
+    let s = f.series[key] ?? new_series(f)
+    let labels = label_pairs_proto(s.labels)
+    let metric = match f.kind {
+      "counter" -> labels + pb_message(3, pb_double(1, s.value) + exemplar_field(2, s.ex) + pb_message(3, timestamp_proto(s.created_ms)))
+      "histogram" -> labels + pb_message(7, histogram_proto(f, s))
+      "summary" -> labels + pb_message(4, summary_proto(f.goals, s, now))
+      _ -> labels + simple_value(f.kind, s.value)
+    }
+    out = out + pb_message(4, metric)
+  }
+  out
+}
+
+fn label_pairs_proto(pairs: List[String]) -> Bytes {
+  var out = pb_empty()
+  var i = 0
+  while i + 1 < pairs.len() {
+    out = out + pb_message(1, pb_string(1, pairs[i]) + pb_string(2, pairs[i + 1]))
+    i += 2
+  }
+  out
+}
+
+fn timestamp_proto(ms: Int) -> Bytes {
+  pb_uint(1, ms / 1000) + pb_uint(2, (ms % 1000) * 1_000_000)
+}
+
+// An exemplar in `field` (nothing without one).
+fn exemplar_field(field: Int, ex: Exemplar) -> Bytes {
+  if ex.trace_id == "" {
+    return pb_empty()
+  }
+  pb_message(field, exemplar_proto(ex))
+}
+
+fn exemplar_proto(ex: Exemplar) -> Bytes {
+  label_pairs_proto(["trace_id", ex.trace_id, "span_id", ex.span_id]) + pb_double(2, ex.value) + pb_message(3, timestamp_proto(ex.at_ms))
+}
+
+fn histogram_proto(f: Family, s: Series) -> Bytes {
+  var out = pb_uint(1, s.count) + pb_double(2, s.sum)
+  // Classic buckets, cumulative; the +Inf one is the count.
+  var total = 0
+  var i = 0
+  while i < f.bounds.len() {
+    total += s.counts[i]
+    out = out + pb_message(3, pb_uint(1, total) + pb_double(2, f.bounds[i]) + exemplar_field(3, s.bucket_ex[i]))
+    i += 1
+  }
+  if f.native.on {
+    let st = s.nh
+    out = out + pb_sint(5, st.schema) + pb_double(6, st.zero_threshold) + pb_uint(7, st.zero_count)
+    let negative = spans_proto(st.negative, 9, 10)
+    var positive = spans_proto(st.positive, 12, 13)
+    // Nothing yet, and no zero bucket: one empty span says "native".
+    if st.zero_threshold == 0.0 and st.zero_count == 0 and positive.len() == 0 and negative.len() == 0 {
+      positive = pb_message(12, pb_sint(1, 0) + pb_uint(2, 0))
+    }
+    out = out + negative + positive
+    for ex in s.nh_ex {
+      out = out + pb_message(16, exemplar_proto(ex))
+    }
+  }
+  out + pb_message(15, timestamp_proto(s.created_ms))
+}
+
+/*
+  A native histogram's buckets as Go writes them: spans of keys next to
+  each other (a gap of up to 2 is filled with empty buckets), and each
+  count as its difference from the previous one.
+*/
+fn spans_proto(m: Map[Int, Int], span_field: Int, delta_field: Int) -> Bytes {
+  let keys = sort_ints(m.keys())
+  if keys.len() == 0 {
+    return pb_empty()
+  }
+  var offsets: List[Int] = []
+  var lengths: List[Int] = []
+  var deltas = pb_empty()
+  var previous = 0
+  var next = 0
+  var n = 0
+  for k in keys {
+    let gap = k - next
+    if n == 0 or gap > 2 {
+      offsets.push(gap)
+      lengths.push(0)
+    } else {
+      var j = 0
+      while j < gap {
+        lengths[lengths.len() - 1] = lengths[lengths.len() - 1] + 1
+        deltas = deltas + pb_sint(delta_field, -previous)
+        previous = 0
+        j += 1
+      }
+    }
+    let count = m[k] ?? 0
+    lengths[lengths.len() - 1] = lengths[lengths.len() - 1] + 1
+    deltas = deltas + pb_sint(delta_field, count - previous)
+    previous = count
+    next = k + 1
+    n += 1
+  }
+  var spans = pb_empty()
+  var i = 0
+  while i < offsets.len() {
+    spans = spans + pb_message(span_field, pb_sint(1, offsets[i]) + pb_uint(2, lengths[i]))
+    i += 1
+  }
+  spans + deltas
+}
+
+fn summary_proto(g: Goals, series: Series, now: Int) -> Bytes {
+  var s = series
+  var quantiles = pb_empty()
+  if g.quantiles.len() > 0 {
+    s = quantiles_now(g, series, now)
+    let head = s.summary.streams[s.summary.head]
+    for q in g.quantiles {
+      quantiles = quantiles + pb_message(3, pb_double(1, q) + pb_double(2, stream_query(g, head, q)))
+    }
+  }
+  pb_uint(1, s.count) + pb_double(2, s.sum) + quantiles + pb_message(4, timestamp_proto(s.created_ms))
+}
+
+// A double (wire type 1).
+fn pb_double(field: Int, x: Float) -> Bytes {
+  pb_fixed64(field, float_bits(x))
+}
+
+// A signed number, zigzag-encoded (sint32, sint64).
+fn pb_sint(field: Int, n: Int) -> Bytes {
+  pb_key(field, 0) + pb_varint((n << 1) ^ (n >> 63))
+}
+
+// ---------------------------------------------------------------- the Pushgateway
+
+/*
+  Sends every metric to a Prometheus Pushgateway, for a job that ends
+  before Prometheus could scrape it (a nightly backup, a batch import).
+  `grouping` names the group, in pairs: ["instance", "montreal-1"]. The
+  group's metrics are replaced by these, as Go's Push does.
+
+    observe.push("http://pushgateway:9091", "nightly_backup", ["city", "montreal"])?
+*/
+fn push(gateway: String, job: String, grouping: List[String]) -> ! {
+  push_as("PUT", gateway, job, grouping)
+}
+
+// As `push`, but only the metrics with these names are replaced; the
+// group's others stay (Go's Add).
+fn push_add(gateway: String, job: String, grouping: List[String]) -> ! {
+  push_as("POST", gateway, job, grouping)
+}
+
+// Removes the group from the Pushgateway, when the job is gone for good.
+fn push_delete(gateway: String, job: String, grouping: List[String]) -> ! {
+  push_as("DELETE", gateway, job, grouping)
+}
+
+fn push_as(method: String, gateway: String, job: String, grouping: List[String]) -> ! {
+  if job == "" {
+    return Invalid("the Pushgateway needs a job name")
+  }
+  if grouping.len() % 2 == 1 {
+    return Invalid("the grouping is name and value pairs: \"{grouping[grouping.len() - 1]}\" has no value")
+  }
+  let base = if gateway.ends_with("/") { gateway.slice(0, gateway.len() - 1) } else { gateway }
+  var url = base + "/metrics/job" + group_part(job)
+  var i = 0
+  while i + 1 < grouping.len() {
+    let name = label_name(grouping[i], "")
+    if name == "job" {
+      return Invalid("\"job\" can't be in the grouping: it is the job name")
+    }
+    url = url + "/" + name + group_part(grouping[i + 1])
+    i += 2
+  }
+  var o = options("pushgateway")
+  o.timeout_ms = 10_000
+  match url_target(url, o) {
+    some(target) -> {
+      let body = if method == "DELETE" { pb_empty() } else { metrics_text().to_bytes() }
+      let kind = if method == "DELETE" { "" } else { "text/plain; version=0.0.4; charset=utf-8" }
+      let a = exchange(target, method, kind, [], body)
+      if a.code == 0 {
+        return Unavailable("no answer from the Pushgateway at {gateway}")
+      }
+      if a.code != 200 and a.code != 202 {
+        let said = (a.body.to_string() ?? "").trim()
+        let more = if said == "" { "" } else { ": {said}" }
+        return Invalid("the Pushgateway answered HTTP {a.code}{more}")
+      }
+    }
+    none -> return Invalid("not an http:// or https:// address: \"{gateway}\"")
+  }
+}
+
+/*
+  One value in a Pushgateway address: `/value`, escaped; a value with a
+  `/` (or empty) goes in base64, as `@base64/...`, as Go's client does.
+*/
+fn group_part(value: String) -> String {
+  if value == "" {
+    return "@base64/="
+  }
+  if value.contains("/") {
+    return "@base64/" + base64.encode(value.to_bytes()).replace("+", "-").replace("/", "_").replace("=", "")
+  }
+  "/" + path_escape(value)
+}
+
+// Percent-escapes everything but letters, digits and `-._~`.
+fn path_escape(v: String) -> String {
+  let hex = "0123456789ABCDEF"
+  var out = ""
+  var i = 0
+  while i < v.len() {
+    let b = v.byte(i)
+    let plain = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 45 or b == 46 or b == 95 or b == 126
+    out = out + if plain { v.slice(i, i + 1) } else { "%" + hex.slice(b / 16, b / 16 + 1) + hex.slice(b % 16, b % 16 + 1) }
+    i += 1
+  }
+  out
 }
 
 // ================================================================ traces
@@ -629,11 +2098,16 @@ type Options {
   // Find and send host.name, os.type, process.pid and the rest about this
   // program (true by default).
   detect: Bool
+  // OTLP's encodings: "http/protobuf" (the default, as in the SDKs),
+  // "http/json", or "grpc" (protobuf over HTTP/2, port 4317).
+  protocol: String
+  // "gzip" or "none" (the default).
+  compression: String
 }
 
 // The defaults, as OpenTelemetry's SDKs have them.
 fn options(service: String) -> Options {
-  Options(service, [], [], "", 10000, 5000, 30000, 2048, 512, 5000, 30000, 128, -1, 128, 128, 128, 128, true)
+  Options(service, [], [], "", 10000, 5000, 30000, 2048, 512, 5000, 30000, 128, -1, 128, 128, 128, 128, true, "http/protobuf", "none")
 }
 
 // Where spans go: an OTLP/HTTP endpoint, and how.
@@ -774,6 +2248,14 @@ fn options_from_env() -> Options {
   o.link_count = env_ms("OTEL_SPAN_LINK_COUNT_LIMIT", o.link_count)
   o.event_attr_count = env_ms("OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT", count)
   o.link_attr_count = env_ms("OTEL_LINK_ATTRIBUTE_COUNT_LIMIT", count)
+  let protocol = (env.get("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL") ?? env.get("OTEL_EXPORTER_OTLP_PROTOCOL") ?? "").trim().lower()
+  if protocol == "http/protobuf" or protocol == "http/json" or protocol == "grpc" {
+    o.protocol = protocol
+  }
+  let compression = (env.get("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION") ?? env.get("OTEL_EXPORTER_OTLP_COMPRESSION") ?? "").trim().lower()
+  if compression == "gzip" or compression == "none" {
+    o.compression = compression
+  }
   o
 }
 
@@ -878,7 +2360,21 @@ fn with_traces_path(base: String) -> String {
 
 // "http://collector:4318/v1/traces" -> where to connect, and what to ask.
 fn target_of(endpoint: String, o: Options) -> Target? {
-  let url = with_traces_path(endpoint)
+  match url_target(with_traces_path(endpoint), o) {
+    some(t) -> {
+      // A batch can't be larger than the queue.
+      var fixed = t
+      if fixed.o.max_batch > fixed.o.max_queue {
+        fixed.o.max_batch = fixed.o.max_queue
+      }
+      fixed
+    }
+    none -> none
+  }
+}
+
+// "https://host:port/path" -> where to connect, and the path to ask for.
+fn url_target(url: String, o: Options) -> Target? {
   var https = false
   var rest = ""
   if url.starts_with("https://") {
@@ -904,12 +2400,7 @@ fn target_of(endpoint: String, o: Options) -> Target? {
   if host == "" or port <= 0 or port > 65535 {
     return none
   }
-  // A batch can't be larger than the queue.
-  var fixed = o
-  if fixed.max_batch > fixed.max_queue {
-    fixed.max_batch = fixed.max_queue
-  }
-  Target(https, host, port, path, fixed)
+  Target(https, host, port, if path == "" { "/" } else { path }, o)
 }
 
 // "a=1, b=two" -> ["a", "1", "b", "two"] (OpenTelemetry's lists of pairs).
@@ -1110,7 +2601,9 @@ type Answer {
   why: String
   // Retry-After, in ms (-1: none given).
   retry_after_ms: Int
-  body: String
+  body: Bytes
+  // The body is JSON (by its Content-Type); protobuf otherwise.
+  json: Bool
 }
 
 /*
@@ -1124,13 +2617,13 @@ type Answer {
   is away.
 */
 fn deliver(t: Target, batch: List[Done]) -> Bool {
-  let body = otlp_json(t, batch)
+  let body = encode_batch(t, batch)
   let started = time.now_ms()
   var wait = t.o.retry_first_ms
   while true {
     let a = post(t, body)
     if a.why == "" {
-      let rejected = rejected_spans(a.body)
+      let rejected = if a.json { rejected_spans(a.body.to_string() ?? "") } else { rejected_spans_proto(a.body) }
       if rejected > 0 {
         count_with("observe_spans_dropped_total", ["reason", "rejected by the collector"], rejected)
       }
@@ -1147,9 +2640,16 @@ fn deliver(t: Target, batch: List[Done]) -> Bool {
   }
 }
 
+// The batch as the options say: protobuf or JSON, gzipped or not.
+fn encode_batch(t: Target, batch: List[Done]) -> Bytes {
+  let raw = if t.o.protocol == "http/json" { otlp_json(t, batch).to_bytes() } else { otlp_proto(t, batch) }
+  // gRPC compresses its message itself, in its framing.
+  if t.o.compression == "gzip" and t.o.protocol != "grpc" { gzip.compress(raw) } else { raw }
+}
+
 // Worth sending again: no answer, or an HTTP status OTLP calls temporary.
 fn retryable(a: Answer) -> Bool {
-  a.code == 0 or a.code == 429 or a.code == 502 or a.code == 503 or a.code == 504
+  a.code == 0 or a.code == 429 or a.code == 502 or a.code == 503 or a.code == 504 or grpc_retryable(a.code, a.retry_after_ms)
 }
 
 // `ms`, 50% more or less at random (as OpenTelemetry's exporters wait).
@@ -1196,31 +2696,53 @@ fn rejected_spans(body: String) -> Int {
 }
 
 // One POST to the collector, within timeout_ms.
-fn post(t: Target, body: String) -> Answer {
-  var head = "POST {t.path} HTTP/1.1\r\nHost: {t.host}:{t.port}\r\nContent-Type: application/json\r\nContent-Length: {body.len()}\r\nConnection: close\r\nUser-Agent: binx-observe/0.1.0\r\n"
+fn post(t: Target, body: Bytes) -> Answer {
+  if t.o.protocol == "grpc" {
+    return grpc_post(t, body)
+  }
+  let kind = if t.o.protocol == "http/json" { "application/json" } else { "application/x-protobuf" }
+  var extra: List[String] = []
+  if t.o.compression == "gzip" {
+    extra = ["Content-Encoding", "gzip"]
+  }
+  exchange(t, "POST", kind, extra, body)
+}
+
+/*
+  One HTTP request and its answer, on a new connection: `extra` headers
+  (name and value pairs) and then the target's own. No Content-Type
+  when `kind` is "".
+*/
+fn exchange(t: Target, method: String, kind: String, extra: List[String], body: Bytes) -> Answer {
+  var head = "{method} {t.path} HTTP/1.1\r\nHost: {t.host}:{t.port}\r\n"
+  if kind != "" {
+    head = head + "Content-Type: {kind}\r\n"
+  }
+  head = head + "Content-Length: {body.len()}\r\nConnection: close\r\nUser-Agent: binx-observe/0.1.0\r\n"
+  let all = chunks_of(extra, t.o.headers)
   var i = 0
-  while i + 1 < t.o.headers.len() {
-    head = head + "{t.o.headers[i]}: {t.o.headers[i + 1]}\r\n"
+  while i + 1 < all.len() {
+    head = head + "{all[i]}: {all[i + 1]}\r\n"
     i += 2
   }
-  let request = head + "\r\n" + body
+  let request = (head + "\r\n").to_bytes() + body
   let deadline = time.now_ms() + t.o.timeout_ms
   if t.https {
     let attempt = if t.o.ca_file == "" { tls.connect(t.host, t.port) } else { tls.connect_with(t.host, t.port, t.o.ca_file) }
     let c = attempt catch e {
-      return Answer(0, "can't connect with TLS", -1, "")
+      return Answer(0, "can't connect with TLS", -1, pb_empty(), false)
     }
     // A write that fails shows up as no answer.
-    let _ = c.write(request)
-    let a = answer_of(fn(ms: Int) => c.read_within(ms), deadline)
+    let _ = c.write_bytes(request)
+    let a = answer_of(fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
     c.close()
     return a
   }
   let c = net.connect_within(t.host, t.port, t.o.timeout_ms) catch e {
-    return Answer(0, "can't connect", -1, "")
+    return Answer(0, "can't connect", -1, pb_empty(), false)
   }
-  let _ = c.write(request)
-  let a = answer_of(fn(ms: Int) => c.read_within(ms), deadline)
+  let _ = c.write_bytes(request)
+  let a = answer_of(fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
   c.close()
   a
 }
@@ -1231,8 +2753,8 @@ fn post(t: Target, body: String) -> Answer {
   incomplete at `deadline` is no answer (as in Go's exporter): the batch
   is tried again.
 */
-fn answer_of(read: fn(Int) -> String?, deadline: Int) -> Answer {
-  var data = ""
+fn answer_of(read: fn(Int) -> Bytes?, deadline: Int) -> Answer {
+  var data = pb_empty()
   var whole = false
   var late = false
   while not whole and not late {
@@ -1255,26 +2777,27 @@ fn answer_of(read: fn(Int) -> String?, deadline: Int) -> Answer {
       }
     }
   }
-  let code = status_code(data)
-  let split = data.find("\r\n\r\n") ?? -1
-  let head = if split >= 0 { data.slice(0, split) } else { "" }
+  let split = data.find("\r\n\r\n".to_bytes()) ?? -1
+  let head = if split >= 0 { data.slice(0, split).to_string() ?? "" } else { data.slice(0, min(data.len(), 16)).to_string() ?? "" }
+  let code = status_code(head)
   // Whole: every byte Content-Length announced came, or, without one, the
   // collector closed the connection after its head (the end of such an
   // answer). Anything less was cut short.
   let ended = whole or not late and split >= 0 and header_of(head, "content-length") == ""
   if code == 0 or not ended {
-    return Answer(0, "no answer", -1, "")
+    return Answer(0, "no answer", -1, pb_empty(), false)
   }
-  let body = if split + 4 <= data.len() { data.slice(split + 4, data.len()) } else { "" }
+  let body = data.slice(split + 4, data.len())
   let why = if code >= 200 and code < 300 { "" } else { "HTTP {code}" }
-  Answer(code, why, retry_after(head), body)
+  Answer(code, why, retry_after(head), body, header_of(head, "content-type").contains("json"))
 }
 
 // The head and the whole body (by Content-Length) have arrived.
-fn answer_complete(data: String) -> Bool {
-  match data.find("\r\n\r\n") {
+fn answer_complete(data: Bytes) -> Bool {
+  match data.find("\r\n\r\n".to_bytes()) {
     some(split) -> {
-      let size = header_of(data.slice(0, split), "content-length").to_int() ?? -1
+      let head = data.slice(0, split).to_string() ?? ""
+      let size = header_of(head, "content-length").to_int() ?? -1
       size >= 0 and data.len() - split - 4 >= size
     }
     none -> false
@@ -1283,6 +2806,14 @@ fn answer_complete(data: String) -> Bool {
 
 // A header's value in an HTTP head ("" when it's not there), by its name
 // in lower case.
+fn chunks_of(a: List[String], b: List[String]) -> List[String] {
+  var out = a
+  for x in b {
+    out.push(x)
+  }
+  out
+}
+
 fn header_of(head: String, name: String) -> String {
   for line in head.split("\r\n") {
     match line.find(":") {
@@ -1439,6 +2970,26 @@ type Encoded {
   characters (-1: no limit) is cut.
 */
 fn attributes_json(attrs: List[Attribute], count: Int, length: Int) -> Encoded {
+  let l = limit_attrs(attrs, count)
+  var out = ""
+  for a in l.kept {
+    if out != "" {
+      out = out + ","
+    }
+    out = out + '{"key":' + json.encode(a.key) + ',"value":' + value_json(a, length) + "}"
+  }
+  Encoded(out, l.dropped)
+}
+
+// Attributes within the count limit, and how many were dropped.
+type Limited {
+  kept: List[Attribute]
+  dropped: Int
+}
+
+// A name set again keeps its last value, in its first place; past `count`
+// names (-1: no limit) the rest are dropped.
+fn limit_attrs(attrs: List[Attribute], count: Int) -> Limited {
   var kept: List[Attribute] = []
   var dropped = 0
   for a in attrs {
@@ -1458,14 +3009,7 @@ fn attributes_json(attrs: List[Attribute], count: Int, length: Int) -> Encoded {
       dropped += 1
     }
   }
-  var out = ""
-  for a in kept {
-    if out != "" {
-      out = out + ","
-    }
-    out = out + '{"key":' + json.encode(a.key) + ',"value":' + value_json(a, length) + "}"
-  }
-  Encoded(out, dropped)
+  Limited(kept, dropped)
 }
 
 fn value_json(a: Attribute, length: Int) -> String {
@@ -1515,6 +3059,949 @@ fn cut(v: String, length: Int) -> String {
     i += 1
   }
   v
+}
+
+// ---------------------------------------------------------------- OTLP protobuf
+
+/*
+  A batch as OTLP's protobuf (ExportTraceServiceRequest), the encoding
+  OpenTelemetry's SDKs send by default: field numbers from
+  opentelemetry/proto/trace/v1/trace.proto and common/v1/common.proto.
+*/
+fn otlp_proto(t: Target, batch: List[Done]) -> Bytes {
+  let resource = pb_message(1, pb_attrs(1, limit_attrs(resource_of(t.o), -1).kept, -1))
+  let scope = pb_message(1, pb_string(1, "observe") + pb_string(2, "0.1.0"))
+  var spans = pb_empty()
+  for d in batch {
+    spans = spans + pb_message(2, span_proto(d, t.o))
+  }
+  pb_message(1, resource + pb_message(2, scope + spans))
+}
+
+fn span_proto(d: Done, o: Options) -> Bytes {
+  let s = d.span
+  var out = pb_id(1, s.trace_id) + pb_id(2, s.span_id) + pb_string(3, s.state)
+  if s.parent_id != "" {
+    out = out + pb_id(4, s.parent_id)
+  }
+  out = out + pb_string(5, s.name) + pb_uint(6, s.kind) + pb_fixed64(7, s.start_ns) + pb_fixed64(8, d.end_ns)
+  let attrs = limit_attrs(s.attrs, o.attr_count)
+  out = out + pb_attrs(9, attrs.kept, o.attr_length) + pb_uint(10, attrs.dropped)
+  let first_event = max(0, s.events.len() - o.event_count)
+  var i = first_event
+  while i < s.events.len() {
+    let e = s.events[i]
+    let a = limit_attrs(e.attrs, o.event_attr_count)
+    out = out + pb_message(11, pb_fixed64(1, e.time_ns) + pb_string(2, e.name) + pb_attrs(3, a.kept, o.attr_length) + pb_uint(4, a.dropped))
+    i += 1
+  }
+  out = out + pb_uint(12, first_event)
+  let first_link = max(0, s.links.len() - o.link_count)
+  i = first_link
+  while i < s.links.len() {
+    let l = s.links[i]
+    let a = limit_attrs(l.attrs, o.link_attr_count)
+    let flags = (if l.sampled { 1 } else { 0 }) + 256 + if l.remote { 512 } else { 0 }
+    out = out + pb_message(13, pb_id(1, l.trace_id) + pb_id(2, l.span_id) + pb_attrs(4, a.kept, o.attr_length) + pb_uint(5, a.dropped) + pb_fixed32(6, flags))
+    i += 1
+  }
+  out = out + pb_uint(14, first_link)
+  if d.status != 0 {
+    out = out + pb_message(15, pb_string(2, if d.status == 2 { d.message } else { "" }) + pb_uint(3, d.status))
+  }
+  out + pb_fixed32(16, 257 + if s.remote_parent { 512 } else { 0 })
+}
+
+// Repeated KeyValue in field `field`.
+fn pb_attrs(field: Int, attrs: List[Attribute], length: Int) -> Bytes {
+  var out = pb_empty()
+  for a in attrs {
+    out = out + pb_message(field, pb_string(1, a.key) + pb_message(2, any_value(a, length)))
+  }
+  out
+}
+
+// An AnyValue: its one field is always written, even when it's 0 or "".
+fn any_value(a: Attribute, length: Int) -> Bytes {
+  let one = a.kind.lower()
+  if a.kind == one {
+    return scalar_proto(one, a.values[0], length)
+  }
+  var items = pb_empty()
+  for v in a.values {
+    items = items + pb_message(1, scalar_proto(one, v, length))
+  }
+  pb_message(5, items)
+}
+
+fn scalar_proto(kind: String, v: String, length: Int) -> Bytes {
+  if kind == "i" {
+    return pb_key(3, 0) + pb_varint(v.to_int() ?? 0)
+  }
+  if kind == "f" {
+    return pb_key(4, 1) + pb_le(float_bits(v.to_float() ?? 0.0), 8)
+  }
+  if kind == "b" {
+    return pb_key(2, 0) + pb_varint(if v == "true" { 1 } else { 0 })
+  }
+  let text = cut(v, length).to_bytes()
+  pb_key(1, 2) + pb_varint(text.len()) + text
+}
+
+// ---------------------------------------------------------------- protobuf's wire format
+
+/*
+  The 64 bits of an IEEE 754 double, as protobuf's `double` is sent.
+  Multiplying or dividing by 2 is exact, so finding the exponent this way
+  loses nothing.
+*/
+fn float_bits(x: Float) -> Int {
+  if x.is_nan() {
+    return 9221120237041090560
+  }
+  let sign = if x < 0.0 or x == 0.0 and 1.0 / x < 0.0 { 1 << 63 } else { 0 }
+  var m = x.abs()
+  if m == 0.0 {
+    return sign
+  }
+  if m * 0.5 == m {
+    // Infinity.
+    return sign | 2047 << 52
+  }
+  var e = 0
+  while m >= 2.0 {
+    m = m * 0.5
+    e += 1
+  }
+  while m < 1.0 and e > -1022 {
+    m = m * 2.0
+    e -= 1
+  }
+  if m < 1.0 {
+    // Subnormal: no hidden 1, exponent field 0.
+    return sign | ((m * 4503599627370496.0).to_int() ?? 0)
+  }
+  sign | (e + 1023) << 52 | (((m - 1.0) * 4503599627370496.0).to_int() ?? 0)
+}
+
+fn pb_empty() -> Bytes {
+  "".to_bytes()
+}
+
+fn pb_list(bytes: List[Int]) -> Bytes {
+  Bytes.from_list(bytes) ?? pb_empty()
+}
+
+// A varint: 7 bits a byte, lowest first; a negative Int takes ten bytes,
+// as protobuf's int64 does.
+fn pb_varint(n: Int) -> Bytes {
+  var out: List[Int] = []
+  var v = n
+  while true {
+    let low = v & 127
+    // Shift as unsigned: drop the sign bits an arithmetic shift copies.
+    v = (v >> 7) & 144115188075855871
+    if v == 0 {
+      out.push(low)
+      break
+    }
+    out.push(low | 128)
+  }
+  pb_list(out)
+}
+
+// A field's key: its number and wire type (0 varint, 1 64-bit, 2 length,
+// 5 32-bit).
+fn pb_key(field: Int, wire: Int) -> Bytes {
+  pb_varint(field << 3 | wire)
+}
+
+// `size` bytes of `n`, least significant first.
+fn pb_le(n: Int, size: Int) -> Bytes {
+  var out: List[Int] = []
+  for i in 0..size {
+    out.push((n >> (8 * i)) & 255)
+  }
+  pb_list(out)
+}
+
+// An embedded message (or bytes) in field `field`.
+fn pb_message(field: Int, data: Bytes) -> Bytes {
+  pb_key(field, 2) + pb_varint(data.len()) + data
+}
+
+// A text field; empty text is left out, as proto3 does.
+fn pb_string(field: Int, s: String) -> Bytes {
+  if s == "" { pb_empty() } else { pb_message(field, s.to_bytes()) }
+}
+
+// A whole-number field; 0 is left out.
+fn pb_uint(field: Int, n: Int) -> Bytes {
+  if n == 0 { pb_empty() } else { pb_key(field, 0) + pb_varint(n) }
+}
+
+fn pb_fixed64(field: Int, n: Int) -> Bytes {
+  pb_key(field, 1) + pb_le(n, 8)
+}
+
+fn pb_fixed32(field: Int, n: Int) -> Bytes {
+  pb_key(field, 5) + pb_le(n, 4)
+}
+
+// An id, from its hex, as bytes.
+fn pb_id(field: Int, hex: String) -> Bytes {
+  var out: List[Int] = []
+  var i = 0
+  while i + 1 < hex.len() {
+    out.push(hex_digit(hex.byte(i)) * 16 + hex_digit(hex.byte(i + 1)))
+    i += 2
+  }
+  pb_message(field, pb_list(out))
+}
+
+/*
+  Reads rejected_spans from an ExportTraceServiceResponse: field 1
+  (partial_success), and in it field 1. 0 for anything it can't read.
+*/
+fn rejected_spans_proto(body: Bytes) -> Int {
+  match pb_field(body, 1) {
+    some(partial) -> {
+      match pb_field(partial, 1) {
+        some(n) -> pb_read_varint(n, 0).value
+        none -> 0
+      }
+    }
+    none -> 0
+  }
+}
+
+// A number read from protobuf, and where the next byte is (-1: broken).
+type PbRead {
+  value: Int
+  next: Int
+}
+
+fn pb_read_varint(b: Bytes, at: Int) -> PbRead {
+  var v = 0
+  var shift = 0
+  var i = at
+  while i < b.len() and shift < 64 {
+    let x = b.byte(i)
+    v = v | ((x & 127) << shift)
+    i += 1
+    if x < 128 {
+      return PbRead(v, i)
+    }
+    shift += 7
+  }
+  PbRead(0, -1)
+}
+
+/*
+  The contents of field `field` in a message: a varint's bytes, or a
+  length-delimited field's data (the last one, if it's there several
+  times). none if it isn't there or the message is broken.
+*/
+fn pb_field(msg: Bytes, field: Int) -> Bytes? {
+  let all = pb_fields(msg, field)
+  if all.len() == 0 { none } else { all[all.len() - 1] }
+}
+
+/*
+  Every occurrence of field `field` in a message, in order. None at all if
+  the message is broken.
+*/
+fn pb_fields(msg: Bytes, field: Int) -> List[Bytes] {
+  var found: List[Bytes] = []
+  var at = 0
+  while at < msg.len() {
+    let key = pb_read_varint(msg, at)
+    if key.next < 0 {
+      return []
+    }
+    let wire = key.value & 7
+    let start = key.next
+    var end = -1
+    var data_start = start
+    if wire == 0 {
+      end = pb_read_varint(msg, start).next
+    } else if wire == 1 {
+      end = start + 8
+    } else if wire == 5 {
+      end = start + 4
+    } else if wire == 2 {
+      let len = pb_read_varint(msg, start)
+      if len.next >= 0 and len.value >= 0 {
+        data_start = len.next
+        end = len.next + len.value
+      }
+    }
+    if end < 0 or end > msg.len() {
+      return []
+    }
+    if key.value >> 3 == field {
+      found.push(msg.slice(data_start, end))
+    }
+    at = end
+  }
+  found
+}
+
+// ---------------------------------------------------------------- OTLP over gRPC
+
+/*
+  gRPC is OTLP's other transport (port 4317): the same protobuf, sent as
+  one call to TraceService/Export over HTTP/2. This is a small HTTP/2
+  client for exactly that call: one stream, flow control, settings, pings
+  and goaway, and HPACK to read the answer's headers.
+*/
+
+fn grpc_path() -> String {
+  "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+}
+
+// gRPC's status codes, by number, for observe_spans_dropped_total.
+fn grpc_code_name(n: Int) -> String {
+  let names = ["OK", "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED", "NOT_FOUND", "ALREADY_EXISTS",
+    "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION", "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED",
+    "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED"]
+  if n >= 0 and n < names.len() { names[n] } else { "{n}" }
+}
+
+// A gRPC failure becomes an Answer with code 1000 + its status, so the
+// retry rules can tell them from HTTP's.
+fn grpc_retryable(code: Int, retry_after_ms: Int) -> Bool {
+  // CANCELLED, DEADLINE_EXCEEDED, ABORTED, OUT_OF_RANGE, UNAVAILABLE,
+  // DATA_LOSS; RESOURCE_EXHAUSTED only when the server says when to retry.
+  code == 1001 or code == 1004 or code == 1010 or code == 1011 or code == 1014 or code == 1015 or code == 1008 and retry_after_ms >= 0
+}
+
+// One HTTP/2 frame: length, type, flags, stream, payload.
+fn h2_frame(kind: Int, flags: Int, stream: Int, payload: Bytes) -> Bytes {
+  let n = payload.len()
+  pb_list([(n >> 16) & 255, (n >> 8) & 255, n & 255, kind, flags, (stream >> 24) & 127, (stream >> 16) & 255, (stream >> 8) & 255, stream & 255]) + payload
+}
+
+fn be32(n: Int) -> Bytes {
+  pb_list([(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255])
+}
+
+// HPACK's integer with an n-bit prefix, after the `first` bits.
+fn hp_int(value: Int, prefix: Int, first: Int) -> Bytes {
+  let top = (1 << prefix) - 1
+  if value < top {
+    return pb_list([first | value])
+  }
+  var out = [first | top]
+  var v = value - top
+  while v >= 128 {
+    out.push(v % 128 + 128)
+    v = v / 128
+  }
+  out.push(v)
+  pb_list(out)
+}
+
+// A string as HPACK sends it, without Huffman.
+fn hp_str(s: String) -> Bytes {
+  let b = s.to_bytes()
+  hp_int(b.len(), 7, 0) + b
+}
+
+// A header by the static table's index for its name, not indexed.
+fn hp_named(index: Int, value: String) -> Bytes {
+  hp_int(index, 4, 0) + hp_str(value)
+}
+
+// A header with a new name, not indexed.
+fn hp_new(name: String, value: String) -> Bytes {
+  pb_list([0]) + hp_str(name) + hp_str(value)
+}
+
+// The call's headers: POST, the path, the authority, gRPC's own.
+fn grpc_headers(t: Target) -> Bytes {
+  var out = pb_list([131, if t.https { 135 } else { 134 }])
+  out = out + hp_named(4, grpc_path()) + hp_named(1, "{t.host}:{t.port}") + hp_named(31, "application/grpc")
+  out = out + hp_new("te", "trailers") + hp_named(58, "grpc-binx-observe/0.1.0")
+  out = out + hp_new("grpc-timeout", "{min(t.o.timeout_ms, 99999999)}m")
+  out = out + hp_new("grpc-accept-encoding", "gzip")
+  if t.o.compression == "gzip" {
+    out = out + hp_new("grpc-encoding", "gzip")
+  }
+  var i = 0
+  while i + 1 < t.o.headers.len() {
+    out = out + hp_new(t.o.headers[i].lower(), t.o.headers[i + 1])
+    i += 2
+  }
+  out
+}
+
+// ---------------------------------------------------------------- HPACK
+
+// The decoder's dynamic table: its entries oldest first, from `first`.
+type Hpack {
+  // The static table: name, value, name, value...
+  fixed: List[String]
+  names: List[String]
+  values: List[String]
+  first: Int
+  size: Int
+  max: Int
+}
+
+fn hpack() -> Hpack {
+  Hpack(hp_static(), [], [], 0, 0, 4096)
+}
+
+// HPACK's static table (RFC 7541, appendix A): name, value, name, value...
+fn hp_static() -> List[String] {
+  [
+    ":authority", "",
+    ":method", "GET",
+    ":method", "POST",
+    ":path", "/",
+    ":path", "/index.html",
+    ":scheme", "http",
+    ":scheme", "https",
+    ":status", "200",
+    ":status", "204",
+    ":status", "206",
+    ":status", "304",
+    ":status", "400",
+    ":status", "404",
+    ":status", "500",
+    "accept-charset", "",
+    "accept-encoding", "gzip, deflate",
+    "accept-language", "",
+    "accept-ranges", "",
+    "accept", "",
+    "access-control-allow-origin", "",
+    "age", "",
+    "allow", "",
+    "authorization", "",
+    "cache-control", "",
+    "content-disposition", "",
+    "content-encoding", "",
+    "content-language", "",
+    "content-length", "",
+    "content-location", "",
+    "content-range", "",
+    "content-type", "",
+    "cookie", "",
+    "date", "",
+    "etag", "",
+    "expect", "",
+    "expires", "",
+    "from", "",
+    "host", "",
+    "if-match", "",
+    "if-modified-since", "",
+    "if-none-match", "",
+    "if-range", "",
+    "if-unmodified-since", "",
+    "last-modified", "",
+    "link", "",
+    "location", "",
+    "max-forwards", "",
+    "proxy-authenticate", "",
+    "proxy-authorization", "",
+    "range", "",
+    "referer", "",
+    "refresh", "",
+    "retry-after", "",
+    "server", "",
+    "set-cookie", "",
+    "strict-transport-security", "",
+    "transfer-encoding", "",
+    "user-agent", "",
+    "vary", "",
+    "via", "",
+    "www-authenticate", ""
+  ]
+}
+
+// The length of each byte's Huffman code (RFC 7541, appendix B). The code
+// is canonical: the codes themselves follow from the lengths.
+fn huffman_lengths() -> List[Int] {
+  [
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
+    28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6,
+    5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10,
+    13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
+    15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5,
+    6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28,
+    20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23,
+    24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
+    22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23,
+    21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
+    26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25,
+    19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
+    20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23,
+    26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26
+  ]
+}
+
+// The symbols in canonical order, and for each length its first code and
+// where its symbols start.
+type Huffman {
+  symbols: List[Int]
+  first_code: List[Int]
+  first_index: List[Int]
+  count: List[Int]
+}
+
+fn huffman() -> Huffman {
+  var symbols: List[Int] = []
+  var first_code: List[Int] = []
+  var first_index: List[Int] = []
+  var count: List[Int] = []
+  let lengths = huffman_lengths()
+  var code = 0
+  for length in 0..31 {
+    first_code.push(code)
+    first_index.push(symbols.len())
+    var n = 0
+    for sym in 0..256 {
+      if lengths[sym] == length {
+        symbols.push(sym)
+        n += 1
+      }
+    }
+    count.push(n)
+    code = (code + n) << 1
+  }
+  Huffman(symbols, first_code, first_index, count)
+}
+
+// Decodes Huffman-coded bytes; none if they aren't valid (the end must be
+// padding of at most 7 one bits).
+fn huffman_decode(h: Huffman, data: Bytes) -> Bytes? {
+  var out: List[Int] = []
+  var code = 0
+  var length = 0
+  var ones = true
+  for i in 0..data.len() {
+    let byte = data.byte(i)
+    var bit = 7
+    while bit >= 0 {
+      let b = (byte >> bit) & 1
+      code = code << 1 | b
+      length += 1
+      ones = ones and b == 1
+      if length > 30 {
+        return none
+      }
+      let offset = code - h.first_code[length]
+      if offset >= 0 and offset < h.count[length] {
+        out.push(h.symbols[h.first_index[length] + offset])
+        code = 0
+        length = 0
+        ones = true
+      }
+      bit -= 1
+    }
+  }
+  if length > 7 or not ones {
+    return none
+  }
+  Bytes.from_list(out)
+}
+
+// A number read from a header block, and where the next byte is (-1:
+// broken).
+fn hp_read_int(b: Bytes, at: Int, prefix: Int) -> PbRead {
+  if at >= b.len() {
+    return PbRead(0, -1)
+  }
+  let top = (1 << prefix) - 1
+  var v = b.byte(at) & top
+  if v < top {
+    return PbRead(v, at + 1)
+  }
+  var shift = 0
+  var i = at + 1
+  while i < b.len() and shift < 56 {
+    let x = b.byte(i)
+    v += (x & 127) << shift
+    i += 1
+    if x < 128 {
+      return PbRead(v, i)
+    }
+    shift += 7
+  }
+  PbRead(0, -1)
+}
+
+// A string read from a header block.
+type HpString {
+  text: String
+  next: Int
+}
+
+fn hp_read_str(h: Huffman, b: Bytes, at: Int) -> HpString {
+  if at >= b.len() {
+    return HpString("", -1)
+  }
+  let coded = b.byte(at) >= 128
+  let len = hp_read_int(b, at, 7)
+  if len.next < 0 or len.next + len.value > b.len() {
+    return HpString("", -1)
+  }
+  let raw = b.slice(len.next, len.next + len.value)
+  let decoded = if coded { huffman_decode(h, raw) } else { raw }
+  match decoded {
+    some(bytes) -> {
+      match bytes.to_string() {
+        some(text) -> return HpString(text, len.next + len.value)
+        none -> {}
+      }
+    }
+    none -> {}
+  }
+  HpString("", -1)
+}
+
+// Entry `i` of the static table (1 to 61) and then the dynamic one.
+fn hp_entry(t: Hpack, i: Int) -> List[String]? {
+  if i >= 1 and i <= 61 {
+    return [t.fixed[(i - 1) * 2], t.fixed[(i - 1) * 2 + 1]]
+  }
+  let at = t.names.len() - 1 - (i - 62)
+  if i >= 62 and at >= t.first {
+    return [t.names[at], t.values[at]]
+  }
+  none
+}
+
+// Adds an entry, dropping the oldest ones that no longer fit.
+fn hp_add(t: Hpack, name: String, value: String) -> Hpack {
+  var out = t
+  out.names.push(name)
+  out.values.push(value)
+  out.size += name.len() + value.len() + 32
+  hp_fit(out)
+}
+
+fn hp_fit(t: Hpack) -> Hpack {
+  var out = t
+  while out.size > out.max and out.first < out.names.len() {
+    out.size -= out.names[out.first].len() + out.values[out.first].len() + 32
+    out.first += 1
+  }
+  out
+}
+
+// A header block's headers (name, value, name, value...) and the table
+// after it.
+type Decoded {
+  table: Hpack
+  headers: List[String]
+  ok: Bool
+}
+
+fn hpack_decode(h: Huffman, table: Hpack, block: Bytes) -> Decoded {
+  var t = table
+  var headers: List[String] = []
+  var at = 0
+  let broken = Decoded(table, [], false)
+  while at < block.len() {
+    let b = block.byte(at)
+    if b >= 128 {
+      // An entry from a table.
+      let i = hp_read_int(block, at, 7)
+      match hp_entry(t, i.value) {
+        some(e) -> {
+          headers.push(e[0])
+          headers.push(e[1])
+        }
+        none -> return broken
+      }
+      at = i.next
+    } else if b >= 32 and b < 64 {
+      // A new size for the dynamic table.
+      let size = hp_read_int(block, at, 5)
+      if size.next < 0 or size.value > 4096 {
+        return broken
+      }
+      t.max = size.value
+      t = hp_fit(t)
+      at = size.next
+    } else {
+      // A literal: 01 adds it to the table, 0000 and 0001 don't.
+      let indexing = b >= 64
+      let index = hp_read_int(block, at, if indexing { 6 } else { 4 })
+      if index.next < 0 {
+        return broken
+      }
+      var name = ""
+      var next = index.next
+      if index.value == 0 {
+        let n = hp_read_str(h, block, next)
+        if n.next < 0 {
+          return broken
+        }
+        name = n.text
+        next = n.next
+      } else {
+        match hp_entry(t, index.value) {
+          some(e) -> name = e[0]
+          none -> return broken
+        }
+      }
+      let v = hp_read_str(h, block, next)
+      if v.next < 0 {
+        return broken
+      }
+      headers.push(name)
+      headers.push(v.text)
+      if indexing {
+        t = hp_add(t, name, v.text)
+      }
+      at = v.next
+    }
+  }
+  Decoded(t, headers, true)
+}
+
+// ---------------------------------------------------------------- the call
+
+// Connects and makes the call, over TLS (with ALPN's "h2") or not.
+fn grpc_post(t: Target, body: Bytes) -> Answer {
+  let deadline = time.now_ms() + t.o.timeout_ms
+  if t.https {
+    let c = tls.connect_alpn(t.host, t.port, ["h2"], t.o.ca_file) catch e {
+      return Answer(0, "can't connect with TLS", -1, pb_empty(), false)
+    }
+    // gRPC needs HTTP/2, agreed inside TLS.
+    if c.alpn() != "h2" {
+      c.close()
+      return Answer(0, "the collector doesn't offer HTTP/2 over TLS", -1, pb_empty(), false)
+    }
+    let a = grpc_call(t, body, fn(b: Bytes) => c.write_bytes(b), fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
+    c.close()
+    return a
+  }
+  let c = net.connect_within(t.host, t.port, t.o.timeout_ms) catch e {
+    return Answer(0, "can't connect", -1, pb_empty(), false)
+  }
+  let a = grpc_call(t, body, fn(b: Bytes) => c.write_bytes(b), fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
+  c.close()
+  a
+}
+
+/*
+  Sends one Export call with `body` (a request, as otlp_proto makes it)
+  and reads its answer: writes go through `write`, reads through `read`
+  (which waits at most the ms it's given), until `deadline`.
+*/
+fn grpc_call(t: Target, body: Bytes, write: fn(Bytes) -> Bool, read: fn(Int) -> Bytes?, deadline: Int) -> Answer {
+  let none_answer = Answer(0, "no answer", -1, pb_empty(), false)
+  let gz = t.o.compression == "gzip"
+  let message = if gz { gzip.compress(body) } else { body }
+  let framed = pb_list([if gz { 1 } else { 0 }]) + be32(message.len()) + message
+  // The preface, our settings (no server push), the headers.
+  let settings = h2_frame(4, 0, 0, pb_list([0, 2, 0, 0, 0, 0]))
+  if not write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_bytes() + settings + h2_frame(1, 4, 1, grpc_headers(t))) {
+    return none_answer
+  }
+  let h = huffman()
+  var table = hpack()
+  var conn_window = 65535
+  var stream_window = 65535
+  var initial_window = 65535
+  var max_frame = 16384
+  var sent = 0
+  var buf = pb_empty()
+  var status = -1
+  var grpc = -1
+  var message_text = ""
+  var details = ""
+  var data = pb_empty()
+  var ended = false
+  var block = pb_empty()
+  var block_ends = false
+  while not ended {
+    // Send what the windows allow.
+    while sent < framed.len() and conn_window > 0 and stream_window > 0 {
+      let n = min(min(framed.len() - sent, max_frame), min(conn_window, stream_window))
+      let last = if sent + n == framed.len() { 1 } else { 0 }
+      if not write(h2_frame(0, last, 1, framed.slice(sent, sent + n))) {
+        return none_answer
+      }
+      sent += n
+      conn_window -= n
+      stream_window -= n
+    }
+    // Read one frame.
+    match fill(buf, 9, read, deadline) {
+      some(b) -> buf = b
+      none -> return none_answer
+    }
+    let size = buf.byte(0) << 16 | buf.byte(1) << 8 | buf.byte(2)
+    let kind = buf.byte(3)
+    let flags = buf.byte(4)
+    let stream = buf.int32_be(5) & 2147483647
+    match fill(buf, 9 + size, read, deadline) {
+      some(b) -> buf = b
+      none -> return none_answer
+    }
+    var payload = buf.slice(9, 9 + size)
+    buf = buf.slice(9 + size, buf.len())
+    if (kind == 0 or kind == 1) and flags & 8 != 0 {
+      // Padding: its length first, the padding last.
+      if size < 1 or payload.byte(0) >= size {
+        return none_answer
+      }
+      payload = payload.slice(1, size - payload.byte(0))
+    }
+    if kind == 0 and stream == 1 {
+      data = data + payload
+      ended = flags & 1 != 0
+    } else if (kind == 1 or kind == 9) and stream == 1 {
+      // Headers, or more of them (CONTINUATION).
+      if kind == 1 {
+        if flags & 32 != 0 {
+          // A priority before the block.
+          if payload.len() < 5 {
+            return none_answer
+          }
+          payload = payload.slice(5, payload.len())
+        }
+        block_ends = flags & 1 != 0
+      }
+      block = block + payload
+      if flags & 4 != 0 {
+        let d = hpack_decode(h, table, block)
+        if not d.ok {
+          return none_answer
+        }
+        table = d.table
+        var i = 0
+        while i + 1 < d.headers.len() {
+          let name = d.headers[i]
+          let value = d.headers[i + 1]
+          if name == ":status" {
+            status = value.to_int() ?? -1
+          } else if name == "grpc-status" {
+            grpc = value.to_int() ?? -1
+          } else if name == "grpc-message" {
+            message_text = percent_decode(value)
+          } else if name == "grpc-status-details-bin" {
+            details = value
+          }
+          i += 2
+        }
+        block = pb_empty()
+        ended = block_ends
+      }
+    } else if kind == 3 and stream == 1 {
+      // The stream was reset.
+      return none_answer
+    } else if kind == 4 and flags & 1 == 0 {
+      // The server's settings: the window for streams, the largest frame.
+      var i = 0
+      while i + 6 <= payload.len() {
+        let id = payload.byte(i) << 8 | payload.byte(i + 1)
+        let value = payload.int32_be(i + 2) & 4294967295
+        if id == 4 {
+          stream_window += value - initial_window
+          initial_window = value
+        } else if id == 5 {
+          max_frame = value
+        }
+        i += 6
+      }
+      if not write(h2_frame(4, 1, 0, pb_empty())) {
+        return none_answer
+      }
+    } else if kind == 6 and flags & 1 == 0 {
+      if not write(h2_frame(6, 1, 0, payload)) {
+        return none_answer
+      }
+    } else if kind == 7 {
+      // Going away: if before our stream, it was never processed.
+      if payload.len() < 4 or payload.int32_be(0) & 2147483647 < 1 {
+        return none_answer
+      }
+    } else if kind == 8 and payload.len() >= 4 {
+      let more = payload.int32_be(0) & 2147483647
+      if stream == 0 {
+        conn_window += more
+      } else if stream == 1 {
+        stream_window += more
+      }
+    }
+  }
+  grpc_answer(status, grpc, message_text, details, data)
+}
+
+// Reads until `buf` has `need` bytes; none if the connection ends first or
+// the deadline passes.
+fn fill(buf: Bytes, need: Int, read: fn(Int) -> Bytes?, deadline: Int) -> Bytes? {
+  var out = buf
+  while out.len() < need {
+    let left = deadline - time.now_ms()
+    if left <= 0 {
+      return none
+    }
+    match read(left) {
+      some(part) -> out = out + part
+      none -> return none
+    }
+  }
+  out
+}
+
+// What the call's headers, trailers and data come to.
+fn grpc_answer(status: Int, grpc: Int, message: String, details: String, data: Bytes) -> Answer {
+  if status != 200 {
+    // Not gRPC's answer: a proxy's, or none at all.
+    if status < 0 {
+      return Answer(0, "no answer", -1, pb_empty(), false)
+    }
+    return Answer(status, "HTTP {status}", -1, pb_empty(), false)
+  }
+  if grpc < 0 {
+    return Answer(0, "no answer", -1, pb_empty(), false)
+  }
+  if grpc > 0 {
+    let why = if message == "" { "gRPC {grpc_code_name(grpc)}" } else { "gRPC {grpc_code_name(grpc)}: {message}" }
+    return Answer(1000 + grpc, why, retry_info(details), pb_empty(), false)
+  }
+  // The answer's message, after its 5-byte prefix (gzipped if its flag
+  // says so).
+  if data.len() < 5 {
+    return Answer(200, "", -1, pb_empty(), false)
+  }
+  let body = data.slice(5, data.len())
+  let unpacked = if data.byte(0) == 1 { gzip.decompress(body) ?? pb_empty() } else { body }
+  Answer(200, "", -1, unpacked, false)
+}
+
+/*
+  The delay in a google.rpc.RetryInfo inside grpc-status-details-bin (a
+  google.rpc.Status, base64 without padding), in ms; -1 if there's none.
+*/
+fn retry_info(details: String) -> Int {
+  var padded = details
+  while padded.len() % 4 != 0 {
+    padded = padded + "="
+  }
+  let status = base64.decode(padded) ?? pb_empty()
+  for any in pb_fields(status, 3) {
+    let url = (pb_field(any, 1) ?? pb_empty()).to_string() ?? ""
+    if url.ends_with("/google.rpc.RetryInfo") {
+      // RetryInfo { retry_delay: Duration { seconds, nanos } }; a missing
+      // field is 0.
+      let delay = pb_field(pb_field(any, 2) ?? pb_empty(), 1) ?? pb_empty()
+      let seconds = pb_read_varint(pb_field(delay, 1) ?? pb_list([0]), 0).value
+      let nanos = pb_read_varint(pb_field(delay, 2) ?? pb_list([0]), 0).value
+      return seconds * 1000 + nanos / 1000000
+    }
+  }
+  -1
 }
 
 // ---------------------------------------------------------------- spans
@@ -2382,6 +4869,7 @@ fn wrap(app: fn(http.Request) -> http.Response) -> fn(http.Request) -> http.Resp
 fn handle(app: fn(http.Request) -> http.Response, req: http.Request) -> http.Response {
   let started = time.now().ns
   let route = route_of(req.path)
+  change_with("http_server_active_requests", ["method", req.method], 1.0)
   // A connection serves its requests one after the other in one process:
   // each starts clean, with what its own headers bring.
   forget()
@@ -2400,6 +4888,9 @@ fn handle(app: fn(http.Request) -> http.Response, req: http.Request) -> http.Res
   let seconds = (time.now().ns - started).to_float() / 1_000_000_000.0
   count_with("http_server_requests_total", ["method", req.method, "route", route, "code", "{res.code}"], 1)
   record_with("http_server_request_duration_seconds", ["method", req.method, "route", route], seconds)
+  record_with("http_server_request_body_size_bytes", ["method", req.method, "route", route], req.body.len().to_float())
+  record_with("http_server_response_body_size_bytes", ["method", req.method, "route", route], res.body.len().to_float())
+  change_with("http_server_active_requests", ["method", req.method], -1.0)
   res
 }
 
