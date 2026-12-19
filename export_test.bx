@@ -1,0 +1,429 @@
+// Sending spans: a pretend collector, in this program, receives what the
+// exporter posts (plain HTTP and HTTPS), answers 200 or an error, or isn't
+// there at all. Each test runs as a program of its own, with its own port.
+
+import env
+import net
+import observe
+import tls
+
+// ---------------------------------------------------------------- the pretend collector
+
+// Listens on `port` and answers every request with `code`, after sending
+// the whole request (head and body) to `got`. A request cut short (the
+// connection broke: `binx test --faults`) gets no answer, as from a real
+// collector, and isn't passed on.
+fn collector(port: Int, code: Int, got: Channel[String], ready: Channel[Bool]) {
+  let l = net.listen(port) ?? panic("port {port} is taken")
+  ready.send(true)
+  while true {
+    let c = l.accept() ?? panic("accept failed")
+    let request = read_request(c)
+    if complete(request) {
+      got.send(request)
+      let _ = c.write("HTTP/1.1 {code} Pretend\r\nContent-Length: 2\r\nConnection: close\r\n\r\n\{}")
+    }
+    c.close()
+  }
+}
+
+// Reads until the body announced by Content-Length has arrived.
+fn read_request(c: net.Conn) -> String {
+  var data = ""
+  while not complete(data) {
+    match c.read_within(5000) {
+      some(part) -> data = data + part
+      none -> return data
+    }
+  }
+  data
+}
+
+fn complete(data: String) -> Bool {
+  match data.find("\r\n\r\n") {
+    some(end) -> {
+      let head = data.slice(0, end)
+      let at = head.find("Content-Length: ") ?? -1
+      if at < 0 {
+        return true
+      }
+      let rest = head.slice(at + 16, head.len())
+      let line = rest.slice(0, rest.find("\r\n") ?? rest.len())
+      data.len() - end - 4 >= (line.to_int() ?? 0)
+    }
+    none -> false
+  }
+}
+
+// The same over TLS, with the test certificate; `quiet`: it reads the
+// request and closes without answering.
+fn tls_collector(port: Int, got: Channel[String], quiet: Bool, ready: Channel[Bool]) {
+  let l = tls.listen(port, "testdata/server.pem", "testdata/server.key") catch e {
+    panic("can't listen with TLS: {e.message}")
+  }
+  ready.send(true)
+  while true {
+    let c = l.accept() ?? panic("accept failed")
+    var data = ""
+    while not complete(data) {
+      match c.read_within(5000) {
+        some(part) -> data = data + part
+        none -> break
+      }
+    }
+    if complete(data) and not quiet {
+      got.send(data)
+      let _ = c.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n\{}")
+    }
+    c.close()
+  }
+}
+
+// A collector that takes the connection and closes it without a word, or
+// answers something that isn't HTTP.
+fn rude_collector(port: Int, answer: String, ready: Channel[Bool]) {
+  let l = net.listen(port) ?? panic("port {port} is taken")
+  ready.send(true)
+  while true {
+    let c = l.accept() ?? panic("accept failed")
+    let _ = read_request(c)
+    if answer != "" {
+      let _ = c.write(answer)
+    }
+    c.close()
+  }
+}
+
+fn observe_exported(n: Int) -> Bool {
+  metric("observe_spans_exported_total {n}")
+}
+
+// Starts a pretend collector and waits until it listens: a request sent
+// before would be refused, and the test would be about that instead.
+fn started(ready: Channel[Bool]) {
+  let _ = ready.receive_within(5000) ?? panic("the collector didn't start")
+}
+
+fn count_of(text: String, part: String) -> Int {
+  text.split(part).len() - 1
+}
+
+// Is the network simulated with failures (`binx test --faults`)? Then a
+// broken connection can change how many tries a batch takes, or the
+// reason it was dropped: the tests check what must hold even so.
+fn faults() -> Bool {
+  (env.get("BINX_FAULTS") ?? "") != ""
+}
+
+// Did the flush deliver? Without simulated failures it must. With them,
+// three tries can all break (the package retries, then gives up and
+// counts it, rather than block the program): then it must be counted,
+// and the rest of the test, about what arrived, doesn't apply.
+fn delivered() -> Bool {
+  if observe.flush() {
+    return true
+  }
+  assert(faults())
+  assert(dropped())
+  false
+}
+
+// How long to wait for the collector: a stall (`--faults stall`) delays a
+// request by up to 30 seconds, of the virtual clock, so waiting costs nothing.
+fn patience(ms: Int) -> Int {
+  if faults() { 60000 } else { ms }
+}
+
+// A batch was dropped, for whatever reason.
+fn dropped() -> Bool {
+  observe.metrics_text().contains("\nobserve_spans_dropped_total\{reason=")
+}
+
+fn metric(line: String) -> Bool {
+  for l in observe.metrics_text().split("\n") {
+    if l == line {
+      return true
+    }
+  }
+  false
+}
+
+// ---------------------------------------------------------------- plain HTTP
+
+fn test_spans_reach_the_collector_on_flush() {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54321, 200, got, ready)
+  started(ready)
+  assert(observe.trace_to("http://127.0.0.1:54321", "orders"))
+  let outer = observe.span("checkout").attr("city", "montreal")
+  let inner = observe.span("charge card").attr_int("cents", 4599)
+  inner.end()
+  outer.end()
+  if not delivered() {
+    return
+  }
+  let request = got.receive_within(patience(5000)) ?? panic("nothing arrived")
+  assert(request.starts_with("POST /v1/traces HTTP/1.1\r\n"))
+  assert(request.contains("\r\nHost: 127.0.0.1:54321\r\n"))
+  assert(request.contains("\r\nContent-Type: application/json\r\n"))
+  assert(request.contains('"service.name","value":{"stringValue":"orders"}'))
+  assert(request.contains('"spanId":"' + inner.span_id + '","parentSpanId":"' + outer.span_id + '","name":"charge card"'))
+  assert(request.contains('{"key":"cents","value":{"intValue":"4599"}}'))
+  assert_eq(count_of(request, '"spanId"'), 2)
+  assert(metric("observe_spans_exported_total 2"))
+  assert(metric("# HELP observe_spans_exported_total Spans the collector received."))
+  // Nothing left: a second flush sends nothing. (With simulated failures,
+  // a batch whose answer was lost comes again: at least once.)
+  if not delivered() or faults() {
+    return
+  }
+  assert((got.receive_within(300) ?? "") == "")
+}
+
+fn test_spans_go_within_a_second_without_flush() {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54322, 200, got, ready)
+  started(ready)
+  assert(observe.trace_to("http://127.0.0.1:54322", "orders"))
+  let s = observe.span("alone")
+  s.end()
+  let request = got.receive_within(patience(3000)) ?? panic("nothing arrived within the second")
+  assert(request.contains('"name":"alone"'))
+  // The exporter has its answer once it handles the next message.
+  if not delivered() {
+    return
+  }
+  assert(observe_exported(1))
+}
+
+fn test_a_full_batch_goes_at_once() {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54323, 200, got, ready)
+  started(ready)
+  assert(observe.trace_to("http://127.0.0.1:54323", "orders"))
+  for i in 0..600 {
+    let s = observe.span("span {i}")
+    s.end()
+  }
+  let first = got.receive_within(patience(5000)) ?? panic("the full batch didn't go")
+  assert_eq(count_of(first, '"spanId"'), 512)
+  if not delivered() {
+    return
+  }
+  if faults() {
+    // A batch whose answer was lost is sent again: every span arrives at
+    // least once.
+    var total = 512
+    while true {
+      match got.receive_within(300) {
+        some(r) -> total += count_of(r, '"spanId"')
+        none -> break
+      }
+    }
+    assert(total >= 600)
+    return
+  }
+  let rest = got.receive_within(patience(5000)) ?? panic("the rest didn't go")
+  assert_eq(count_of(rest, '"spanId"'), 88)
+}
+
+fn test_unsampled_spans_are_not_sent() {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54324, 200, got, ready)
+  started(ready)
+  assert(observe.trace_to("http://127.0.0.1:54324", "orders"))
+  observe.sample(0.0)
+  let s = observe.span("skipped")
+  s.end()
+  if not delivered() {
+    return
+  }
+  assert((got.receive_within(300) ?? "") == "")
+}
+
+fn test_a_second_trace_to_keeps_the_first_exporter() {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54325, 200, got, ready)
+  started(ready)
+  assert(observe.trace_to("http://127.0.0.1:54325", "orders"))
+  assert(observe.trace_to("http://127.0.0.1:54399", "other"))
+  let s = observe.span("first wins")
+  s.end()
+  if not delivered() {
+    return
+  }
+  assert((got.receive_within(patience(5000)) ?? "").contains('"stringValue":"orders"'))
+}
+
+// ---------------------------------------------------------------- when the collector fails
+
+fn test_a_collector_error_drops_the_batch_and_counts_it() {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54326, 500, got, ready)
+  started(ready)
+  assert(observe.trace_to("http://127.0.0.1:54326", "orders"))
+  let s = observe.span("lost")
+  s.end()
+  assert(not observe.flush())
+  if faults() {
+    assert(dropped())
+    return
+  }
+  assert(metric("# HELP observe_spans_dropped_total Spans dropped after three tries, by the last reason."))
+  // Tried three times.
+  let _ = got.receive_within(patience(5000)) ?? panic("first try didn't arrive")
+  let _ = got.receive_within(patience(5000)) ?? panic("second try didn't arrive")
+  let _ = got.receive_within(patience(5000)) ?? panic("third try didn't arrive")
+  assert(metric("observe_spans_dropped_total\{reason=\"HTTP 500\"} 1"))
+}
+
+fn test_an_absent_collector_never_stops_the_program() {
+  assert(observe.trace_to("http://127.0.0.1:54398", "orders"))
+  let s = observe.span("nobody listens")
+  s.end()
+  assert(not observe.flush())
+  assert(metric("observe_spans_dropped_total\{reason=\"can't connect\"} 1"))
+}
+
+fn test_a_collector_that_says_nothing() {
+  let ready: Channel[Bool] = channel(1)
+  spawn rude_collector(54327, "", ready)
+  started(ready)
+  assert(observe.trace_to("http://127.0.0.1:54327", "orders"))
+  let s = observe.span("silence")
+  s.end()
+  assert(not observe.flush())
+  assert(if faults() { dropped() } else { metric("observe_spans_dropped_total\{reason=\"no answer\"} 1") })
+}
+
+fn test_a_collector_that_isnt_http() {
+  let ready: Channel[Bool] = channel(1)
+  spawn rude_collector(54328, "SSH-2.0-OpenSSH\r\n", ready)
+  started(ready)
+  assert(observe.trace_to("http://127.0.0.1:54328", "orders"))
+  let s = observe.span("wrong server")
+  s.end()
+  assert(not observe.flush())
+  assert(if faults() { dropped() } else { metric("observe_spans_dropped_total\{reason=\"no answer\"} 1") })
+}
+
+// ---------------------------------------------------------------- HTTPS
+
+fn test_spans_go_over_https_with_the_given_certificate_authority() -> ! {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn tls_collector(54329, got, false, ready)
+  started(ready)
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "https://localhost:54329")?
+  env.set("OTEL_EXPORTER_OTLP_CERTIFICATE", "testdata/ca.pem")?
+  env.set("OTEL_SERVICE_NAME", "billing")?
+  assert(observe.trace_from_env())
+  let s = observe.span("encrypted")
+  s.end()
+  if not delivered() {
+    return
+  }
+  let request = got.receive_within(patience(5000)) ?? panic("nothing arrived")
+  assert(request.contains('"stringValue":"billing"'))
+  assert(request.contains('"name":"encrypted"'))
+}
+
+fn test_an_https_collector_that_says_nothing() -> ! {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn tls_collector(54333, got, true, ready)
+  started(ready)
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "https://localhost:54333")?
+  env.set("OTEL_EXPORTER_OTLP_CERTIFICATE", "testdata/ca.pem")?
+  assert(observe.trace_from_env())
+  let s = observe.span("unanswered")
+  s.end()
+  assert(not observe.flush())
+  assert(if faults() { dropped() } else { metric("observe_spans_dropped_total\{reason=\"no answer\"} 1") })
+}
+
+fn test_https_refuses_a_certificate_it_doesnt_trust() {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn tls_collector(54330, got, false, ready)
+  started(ready)
+  assert(observe.trace_to("https://localhost:54330", "orders"))
+  let s = observe.span("untrusted")
+  s.end()
+  assert(not observe.flush())
+  assert(if faults() { dropped() } else { metric("observe_spans_dropped_total\{reason=\"can't connect with TLS\"} 1") })
+}
+
+// ---------------------------------------------------------------- the environment
+
+fn test_the_environment_sets_headers_and_resource_attributes() -> ! {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54331, 200, got, ready)
+  started(ready)
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54331/")?
+  env.set("OTEL_EXPORTER_OTLP_HEADERS", "x-api-key=secret, x-team=payments")?
+  env.set("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment=test,service.version=1.2.0")?
+  assert(observe.trace_from_env())
+  let s = observe.span("configured")
+  s.end()
+  if not delivered() {
+    return
+  }
+  let request = got.receive_within(patience(5000)) ?? panic("nothing arrived")
+  assert(request.starts_with("POST /v1/traces HTTP/1.1"))
+  assert(request.contains("\r\nx-api-key: secret\r\n"))
+  assert(request.contains("\r\nx-team: payments\r\n"))
+  assert(request.contains('"service.name","value":{"stringValue":"unknown_service"}'))
+  assert(request.contains('{"key":"deployment.environment","value":{"stringValue":"test"}}'))
+  assert(request.contains('{"key":"service.version","value":{"stringValue":"1.2.0"}}'))
+}
+
+fn test_the_traces_endpoint_is_used_as_it_is() -> ! {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54332, 200, got, ready)
+  started(ready)
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54399")?
+  env.set("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:54332/v1/traces")?
+  env.set("OTEL_TRACES_SAMPLER_ARG", "1.0")?
+  assert(observe.trace_from_env())
+  let s = observe.span("traces endpoint")
+  s.end()
+  if not delivered() {
+    return
+  }
+  assert((got.receive_within(patience(5000)) ?? "").contains('"name":"traces endpoint"'))
+}
+
+fn test_the_environment_can_sample() -> ! {
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54399")?
+  env.set("OTEL_TRACES_SAMPLER_ARG", "0")?
+  assert(observe.trace_from_env())
+  let s = observe.span("not kept")
+  assert(not s.sampled)
+  s.end()
+}
+
+fn test_no_endpoint_means_no_tracing() -> ! {
+  assert(not observe.trace_from_env())
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "")?
+  assert(not observe.trace_from_env())
+}
+
+fn test_a_bad_endpoint_in_the_environment_means_no_tracing() -> ! {
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "collector:4318")?
+  assert(not observe.trace_from_env())
+}
+
+fn test_tracing_can_be_turned_off() -> ! {
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")?
+  env.set("OTEL_SDK_DISABLED", "TRUE")?
+  assert(not observe.trace_from_env())
+}

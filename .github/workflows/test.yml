@@ -1,0 +1,40 @@
+# Every push and pull request runs the package's tests (100% coverage, 50
+# process orders, a network that fails) and checks it against a real
+# OpenTelemetry Collector and Prometheus's promtool (test.sh). Once a week
+# too, so a new release of BinX, the Collector or Prometheus that breaks
+# something shows up even when nothing here changed.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 6 * * 1"
+
+jobs:
+  observe:
+    name: OpenTelemetry Collector ${{ matrix.collector }}, Prometheus ${{ matrix.prometheus }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - collector: "0.142.0"
+            prometheus: "v3.8.1"
+          - collector: "latest"
+            prometheus: "latest"
+    steps:
+      - uses: actions/checkout@v7
+
+      # BinX from its source, until it has releases to install.
+      - uses: actions/checkout@v7
+        with:
+          repository: binx-lang/compiler
+          path: .compiler
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y clang
+      - run: cargo build --release --manifest-path .compiler/Cargo.toml
+      - run: echo "$PWD/.compiler/target/release" >> "$GITHUB_PATH"
+
+      - run: OTEL_COLLECTOR=${{ matrix.collector }} PROMETHEUS=${{ matrix.prometheus }} ./test.sh

@@ -1,0 +1,203 @@
+// Metrics: counters, gauges, histograms, labels and the text format
+// Prometheus reads. Each test uses its own metric names: the registry is
+// one for the whole program, as it is in an application.
+
+import observe
+import process
+
+// The lines of the metrics text that start with `prefix`.
+fn lines(prefix: String) -> List[String] {
+  var out: List[String] = []
+  for line in observe.metrics_text().split("\n") {
+    if line.starts_with(prefix) {
+      out.push(line)
+    }
+  }
+  out
+}
+
+// The two lists hold the same lines, in the same order.
+fn same(got: List[String], want: List[String]) {
+  assert_eq(got.len(), want.len())
+  var i = 0
+  while i < got.len() {
+    assert_eq(got[i], want[i])
+    i += 1
+  }
+}
+
+fn has(line: String) -> Bool {
+  for l in observe.metrics_text().split("\n") {
+    if l == line {
+      return true
+    }
+  }
+  false
+}
+
+// ---------------------------------------------------------------- counters
+
+fn test_a_counter_counts() {
+  observe.count("c_orders_total")
+  observe.count("c_orders_total")
+  observe.count_with("c_orders_total", [], 3)
+  same(lines("c_orders_total"), ["c_orders_total 5"])
+  assert(has("# TYPE c_orders_total counter"))
+}
+
+fn test_labels_make_their_own_series_in_the_order_first_seen() {
+  observe.count_with("c_city_total", ["city", "montreal"], 2)
+  observe.count_with("c_city_total", ["city", "laval"], 1)
+  observe.count_with("c_city_total", ["city", "montreal"], 1)
+  observe.count_with("c_city_total", ["city", "quebec", "plan", "pro"], 1)
+  same(lines("c_city_total"), ["c_city_total\{city=\"montreal\"} 3", "c_city_total\{city=\"laval\"} 1", "c_city_total\{city=\"quebec\",plan=\"pro\"} 1"])
+}
+
+fn test_a_counter_never_goes_down() {
+  observe.count_with("c_down_total", [], 4)
+  observe.count_with("c_down_total", [], -10)
+  same(lines("c_down_total"), ["c_down_total 4"])
+}
+
+fn test_a_name_without_a_value_is_left_out() {
+  observe.count_with("c_odd_total", ["city"], 1)
+  observe.count_with("c_odd2_total", ["city", "laval", "plan"], 1)
+  same(lines("c_odd_total"), ["c_odd_total 1"])
+  same(lines("c_odd2_total"), ["c_odd2_total\{city=\"laval\"} 1"])
+}
+
+// ---------------------------------------------------------------- gauges
+
+fn test_a_gauge_keeps_the_last_value() {
+  observe.set("g_queue", 3.5)
+  observe.set("g_queue", 7.0)
+  observe.set_with("g_room", ["room", "server"], -2.25)
+  same(lines("g_queue"), ["g_queue 7"])
+  same(lines("g_room"), ["g_room\{room=\"server\"} -2.25"])
+  assert(has("# TYPE g_queue gauge"))
+}
+
+fn test_special_numbers_are_written_by_name() {
+  observe.set("g_nan", 0.0 / 0.0)
+  observe.set("g_inf", 1.0 / 0.0)
+  observe.set("g_neg_inf", -1.0 / 0.0)
+  observe.set("g_big", 1.0e20)
+  observe.set("g_tiny", 0.000001)
+  same(lines("g_nan"), ["g_nan NaN"])
+  same(lines("g_inf"), ["g_inf +Inf"])
+  same(lines("g_neg_inf"), ["g_neg_inf -Inf"])
+  same(lines("g_big"), ["g_big 1e20"])
+  same(lines("g_tiny"), ["g_tiny 1e-6"])
+}
+
+// ---------------------------------------------------------------- histograms
+
+fn test_a_histogram_has_cumulative_buckets_a_sum_and_a_count() {
+  observe.record("h_pay_seconds", 0.042)
+  observe.record("h_pay_seconds", 0.3)
+  observe.record("h_pay_seconds", 30.0)
+  let got = lines("h_pay_seconds")
+  assert_eq(got.len(), 14)
+  assert_eq(got[0], "h_pay_seconds_bucket\{le=\"0.005\"} 0")
+  assert_eq(got[3], "h_pay_seconds_bucket\{le=\"0.05\"} 1")
+  assert_eq(got[6], "h_pay_seconds_bucket\{le=\"0.5\"} 2")
+  assert_eq(got[10], "h_pay_seconds_bucket\{le=\"10\"} 2")
+  assert_eq(got[11], "h_pay_seconds_bucket\{le=\"+Inf\"} 3")
+  assert_eq(got[12], "h_pay_seconds_sum 30.342")
+  assert_eq(got[13], "h_pay_seconds_count 3")
+}
+
+fn test_a_value_on_a_limit_counts_in_that_bucket() {
+  observe.buckets("h_edge", [1.0, 2.0])
+  observe.record("h_edge", 1.0)
+  observe.record("h_edge", 2.0)
+  observe.record("h_edge", 2.5)
+  same(lines("h_edge_bucket"), ["h_edge_bucket\{le=\"1\"} 1", "h_edge_bucket\{le=\"2\"} 2", "h_edge_bucket\{le=\"+Inf\"} 3"])
+}
+
+fn test_histogram_labels_go_before_le() {
+  observe.buckets("h_by", [0.5])
+  observe.record_with("h_by", ["route", "/orders"], 0.1)
+  same(lines("h_by"), ["h_by_bucket\{route=\"/orders\",le=\"0.5\"} 1", "h_by_bucket\{route=\"/orders\",le=\"+Inf\"} 1", "h_by_sum\{route=\"/orders\"} 0.1", "h_by_count\{route=\"/orders\"} 1"])
+}
+
+fn test_the_default_buckets_are_prometheus_ones() {
+  assert_eq(observe.default_buckets().len(), 11)
+  assert_eq(observe.default_buckets()[0], 0.005)
+  assert_eq(observe.default_buckets()[10], 10.0)
+}
+
+// ---------------------------------------------------------------- HELP, names, escaping
+
+fn test_help_text_is_written_and_escaped() {
+  observe.describe("d_total", "Orders taken.\nIn Montreal \\ Laval.")
+  observe.count("d_total")
+  assert(has("# HELP d_total Orders taken.\\nIn Montreal \\\\ Laval."))
+  assert(has("# TYPE d_total counter"))
+}
+
+fn test_a_described_metric_takes_its_kind_from_its_first_use() {
+  observe.describe("d_gauge", "A gauge.")
+  observe.set("d_gauge", 1.0)
+  observe.describe("d_hist", "A histogram.")
+  observe.buckets("d_hist", [1.0])
+  observe.record("d_hist", 0.5)
+  observe.describe("d_unused", "Never used.")
+  assert(has("# TYPE d_gauge gauge"))
+  assert(has("# TYPE d_hist histogram"))
+  assert(has("# TYPE d_unused untyped"))
+}
+
+fn test_a_described_counter_and_histogram() {
+  observe.describe("d_count_total", "Counted.")
+  observe.count("d_count_total")
+  observe.describe("d_record", "Recorded.")
+  observe.record("d_record", 1.0)
+  assert(has("# TYPE d_count_total counter"))
+  assert(has("# TYPE d_record histogram"))
+}
+
+fn test_invalid_names_become_valid() {
+  observe.count("n.http-requests total")
+  observe.count("9lives")
+  observe.count("")
+  observe.count_with("n_labels_total", ["9city.name", "x", "", "y"], 1)
+  assert(has("n_http_requests_total 1"))
+  assert(has("_lives 1"))
+  assert(has("_ 1"))
+  assert(has("n_labels_total\{_city_name=\"x\",_=\"y\"} 1"))
+}
+
+fn test_colons_are_kept_in_metric_names_only() {
+  observe.count_with("n:rule:total", ["a:b", "1"], 1)
+  assert(has("n:rule:total\{a_b=\"1\"} 1"))
+}
+
+fn test_label_values_are_escaped() {
+  observe.count_with("e_total", ["q", "say \"hi\"\nback\\slash"], 1)
+  assert(has("e_total\{q=\"say \\\"hi\\\"\\nback\\\\slash\"} 1"))
+}
+
+// ---------------------------------------------------------------- the program's own
+
+fn test_the_program_reports_its_processes_and_memory() {
+  let text = observe.metrics_text()
+  assert(text.starts_with("# HELP binx_processes "))
+  for name in ["binx_processes", "binx_processes_started_total", "binx_processes_crashed_total", "binx_processes_stopped_total", "binx_processes_ready", "binx_waits", "binx_workers", "process_resident_memory_bytes", "process_start_time_seconds"] {
+    assert(text.contains("\n{name} "))
+  }
+}
+
+fn test_the_registry_is_started_once() {
+  let before = process.stats().started
+  observe.count("once_a_total")
+  observe.count("once_b_total")
+  observe.count("once_c_total")
+  let _ = observe.metrics_text()
+  // At most the registry itself, whatever ran before this test.
+  assert(process.stats().started - before <= 1)
+  let after = process.stats().started
+  observe.count("once_d_total")
+  let _ = observe.metrics_text()
+  assert_eq(process.stats().started, after)
+}

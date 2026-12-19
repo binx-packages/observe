@@ -1,0 +1,17 @@
+# The OpenTelemetry Collector of test.sh: receives OTLP over HTTP (JSON or
+# protobuf) and prints every span in full, for the script to check.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+exporters:
+  debug:
+    verbosity: detailed
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [debug]

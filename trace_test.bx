@@ -1,0 +1,335 @@
+// Traces without a collector: span ids and parents, the W3C trace context
+// (traceparent), what follows spawn, sampling, and the small helpers.
+
+import http
+import observe
+import process
+
+// ---------------------------------------------------------------- spans
+
+fn missing(v: String?) -> Bool {
+  match v {
+    some(_) -> false
+    none -> true
+  }
+}
+
+fn test_a_first_span_starts_a_trace_and_a_second_is_its_child() {
+  assert(missing(observe.trace_id()))
+  let a = observe.span("checkout")
+  assert_eq(a.trace_id.len(), 32)
+  assert_eq(a.span_id.len(), 16)
+  assert_eq(a.parent_id, "")
+  assert(a.root)
+  assert(a.sampled)
+  assert_eq(a.kind, 1)
+  assert_eq(observe.trace_id() ?? "", a.trace_id)
+
+  let b = observe.span("charge card")
+  assert_eq(b.trace_id, a.trace_id)
+  assert_eq(b.parent_id, a.span_id)
+  assert(not b.root)
+  assert_eq(observe.traceparent() ?? "", "00-{a.trace_id}-{b.span_id}-01")
+
+  b.end()
+  assert_eq(observe.traceparent() ?? "", "00-{a.trace_id}-{a.span_id}-01")
+  a.end()
+  assert(missing(observe.trace_id()))
+  assert(missing(observe.traceparent()))
+
+  let c = observe.span("next request")
+  assert(c.trace_id != a.trace_id)
+  c.fail("it went wrong")
+  assert(missing(observe.trace_id()))
+}
+
+fn test_a_client_span_has_the_client_kind() {
+  let s = observe.client_span("GET api.example.com")
+  assert_eq(s.kind, 3)
+  s.end()
+}
+
+fn test_attributes_keep_their_type_and_order() {
+  let s = observe.span("work").attr("order.id", "1001").attr_int("items", 3)
+  assert_eq(s.attrs.len(), 6)
+  assert_eq(s.attrs[0], "order.id")
+  assert_eq(s.attrs[1], "s")
+  assert_eq(s.attrs[2], "1001")
+  assert_eq(s.attrs[3], "items")
+  assert_eq(s.attrs[4], "i")
+  assert_eq(s.attrs[5], "3")
+  s.end()
+}
+
+fn test_ids_are_lower_case_hex_and_never_zero() {
+  for _ in 0..50 {
+    let id = observe.new_id(8)
+    assert_eq(id.len(), 16)
+    assert(observe.is_hex(id))
+    assert(not observe.all_zeros(id))
+  }
+}
+
+// ---------------------------------------------------------------- following the work
+
+fn child(out: Channel[String]) {
+  let s = observe.span("send receipt")
+  out.send("{s.trace_id} {s.parent_id}")
+  s.end()
+}
+
+fn test_a_trace_follows_spawn_into_another_process() {
+  let s = observe.span("handle order")
+  let out: Channel[String] = channel(1)
+  spawn child(out)
+  assert_eq(out.receive() ?? "", "{s.trace_id} {s.span_id}")
+  s.end()
+}
+
+fn later(go: Channel[Bool], out: Channel[String]) {
+  let _ = go.receive()
+  out.send(observe.trace_id() ?? "no trace")
+}
+
+fn test_a_process_keeps_the_trace_it_started_with() {
+  let s = observe.span("handle order")
+  let go: Channel[Bool] = channel(1)
+  let out: Channel[String] = channel(1)
+  spawn later(go, out)
+  s.end()
+  go.send(true)
+  assert_eq(out.receive() ?? "", s.trace_id)
+}
+
+// ---------------------------------------------------------------- W3C trace context
+
+fn test_a_valid_traceparent_is_read() {
+  match observe.parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") {
+    some(c) -> {
+      assert_eq(c.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736")
+      assert_eq(c.span_id, "00f067aa0ba902b7")
+      assert(c.sampled)
+    }
+    none -> panic("should be read")
+  }
+  match observe.parse_traceparent("  00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00 ") {
+    some(c) -> assert(not c.sampled)
+    none -> panic("should be read")
+  }
+}
+
+fn test_a_later_version_is_read_by_its_first_fields() {
+  match observe.parse_traceparent("cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-what-comes-next") {
+    some(c) -> assert(c.sampled)
+    none -> panic("a later version should be read")
+  }
+  match observe.parse_traceparent("cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") {
+    some(c) -> assert(c.sampled)
+    none -> panic("a later version without more fields should be read")
+  }
+}
+
+fn test_invalid_traceparents_are_refused() {
+  let bad = [
+    "",
+    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7",
+    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+    "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+    "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+    "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+    "00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    "00-4bf92f3577b34da6a3ce929d0e0e4736_00f067aa0ba902b7-01",
+    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7_01",
+    "0g-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    "00-4bf92f3577b34da6a3ce929d0e0e473x-00f067aa0ba902b7-01",
+    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902bx-01",
+    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0x",
+    "cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01x",
+  ]
+  for text in bad {
+    match observe.parse_traceparent(text) {
+      some(_) -> panic("should be refused: {text}")
+      none -> {}
+    }
+  }
+}
+
+fn test_continuing_a_trace_makes_the_next_span_its_child() {
+  assert(not observe.continue_trace("not a traceparent"))
+  assert(missing(observe.trace_id()))
+  assert(observe.continue_trace("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"))
+  let s = observe.span("consume message")
+  assert_eq(s.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736")
+  assert_eq(s.parent_id, "00f067aa0ba902b7")
+  assert(not s.sampled)
+  assert(not s.root)
+  assert_eq(observe.traceparent() ?? "", "00-4bf92f3577b34da6a3ce929d0e0e4736-{s.span_id}-00")
+  s.end()
+  assert_eq(observe.traceparent() ?? "", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00")
+  observe.forget()
+  assert(missing(observe.trace_id()))
+}
+
+fn test_headers_carry_the_trace_to_the_next_service() {
+  assert_eq(observe.headers().len(), 0)
+  let s = observe.client_span("call")
+  var h = observe.headers()
+  assert_eq(h.len(), 1)
+  assert_eq(h[0].name, "traceparent")
+  assert_eq(h[0].value, observe.traceparent() ?? "")
+  process.put("observe.tracestate", "vendor=abc")
+  h = observe.headers()
+  assert_eq(h.len(), 2)
+  assert_eq(h[1].name, "tracestate")
+  assert_eq(h[1].value, "vendor=abc")
+  s.end()
+  assert_eq(observe.headers().len(), 0)
+}
+
+fn test_a_span_ended_without_a_parent_clears_the_current_span() {
+  assert(observe.continue_trace("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+  process.remove("observe.span")
+  let s = observe.span("orphan")
+  assert_eq(s.parent_id, "")
+  s.end()
+  assert(missing(process.get("observe.span")))
+  assert_eq(observe.trace_id() ?? "", "4bf92f3577b34da6a3ce929d0e0e4736")
+}
+
+// ---------------------------------------------------------------- sampling
+
+fn test_sampling_none_marks_new_traces_unsampled() {
+  observe.sample(0.0)
+  let s = observe.span("dropped")
+  assert(not s.sampled)
+  assert((observe.traceparent() ?? "").ends_with("-00"))
+  let inner = observe.span("inner")
+  assert(not inner.sampled)
+  inner.end()
+  s.end()
+  observe.sample(1.0)
+  let t = observe.span("kept")
+  assert(t.sampled)
+  t.end()
+}
+
+fn test_the_ratio_is_decided_from_the_trace_id() {
+  observe.sample(0.5)
+  assert(observe.keep("4bf92f3577b34da6a300000000000000"))
+  assert(not observe.keep("4bf92f3577b34da6a3ffffffffffffff"))
+  observe.sample(0.0)
+  assert(not observe.keep("4bf92f3577b34da6a300000000000000"))
+  observe.sample(2.0)
+  assert(observe.keep("4bf92f3577b34da6a3ffffffffffffff"))
+}
+
+fn test_hex_is_read() {
+  assert_eq(observe.from_hex("ff"), 255)
+  assert_eq(observe.from_hex("0a"), 10)
+  assert_eq(observe.from_hex("00000000000001"), 1)
+  assert(not observe.is_hex(""))
+  assert(not observe.is_hex("abcg"))
+}
+
+// ---------------------------------------------------------------- routes
+
+fn test_ids_in_paths_become_one_route() {
+  assert_eq(observe.route_of("/orders/1001"), "/orders/\{id}")
+  assert_eq(observe.route_of("/orders/1001/items/7"), "/orders/\{id}/items/\{id}")
+  assert_eq(observe.route_of("/users/550e8400-e29b-41d4-a716-446655440000"), "/users/\{id}")
+  assert_eq(observe.route_of("/files/4BF92F3577B34DA6"), "/files/\{id}")
+  assert_eq(observe.route_of("/cities/montreal"), "/cities/montreal")
+  assert_eq(observe.route_of("/cities/montreal-and-laval-region"), "/cities/montreal-and-laval-region")
+  assert_eq(observe.route_of("/"), "/")
+  assert_eq(observe.route_of(""), "/")
+  assert_eq(observe.route_of("//orders//"), "/orders")
+  assert_eq(observe.route_of("/api/v2"), "/api/v2")
+}
+
+// ---------------------------------------------------------------- the collector's address
+
+fn test_an_endpoint_is_read() {
+  match observe.target_of("http://localhost:4318", "orders") {
+    some(t) -> {
+      assert(not t.https)
+      assert_eq(t.host, "localhost")
+      assert_eq(t.port, 4318)
+      assert_eq(t.path, "/v1/traces")
+      assert_eq(t.service, "orders")
+    }
+    none -> panic("should be read")
+  }
+  match observe.target_of("https://otlp.example.com/", "orders") {
+    some(t) -> {
+      assert(t.https)
+      assert_eq(t.port, 443)
+      assert_eq(t.path, "/v1/traces")
+    }
+    none -> panic("should be read")
+  }
+  match observe.target_of("http://collector/custom/v1/traces", "orders") {
+    some(t) -> {
+      assert_eq(t.port, 80)
+      assert_eq(t.path, "/custom/v1/traces")
+    }
+    none -> panic("should be read")
+  }
+}
+
+fn test_bad_endpoints_are_refused() {
+  for url in ["localhost:4318", "ftp://x", "http://:4318", "http://host:0", "http://host:99999", "http://host:port"] {
+    match observe.target_of(url, "orders") {
+      some(_) -> panic("should be refused: {url}")
+      none -> {}
+    }
+  }
+  assert(not observe.trace_to("not a url", "orders"))
+}
+
+fn test_pairs_are_read_from_the_environment_format() {
+  let p = observe.pairs(" api-key = secret ,team=payments,broken,=x, region=qc")
+  assert_eq(p.len(), 6)
+  assert_eq(p[0], "api-key")
+  assert_eq(p[1], "secret")
+  assert_eq(p[3], "payments")
+  assert_eq(p[5], "qc")
+  assert_eq(observe.pairs("").len(), 0)
+}
+
+fn test_a_status_line_is_read() {
+  assert_eq(observe.status_code("HTTP/1.1 200 OK\r\n\r\n"), 200)
+  assert_eq(observe.status_code("HTTP/1.1 503 Service Unavailable"), 503)
+  assert_eq(observe.status_code("HTTP/1.1 20"), 0)
+  assert_eq(observe.status_code("HTTP/1.1"), 0)
+  assert_eq(observe.status_code("SSH-2.0"), 0)
+}
+
+fn test_no_tracing_means_flush_has_nothing_to_wait_for() {
+  assert(observe.flush())
+  let s = observe.span("nowhere to go")
+  s.end()
+  assert(observe.flush())
+}
+
+// ---------------------------------------------------------------- OTLP JSON
+
+fn test_spans_are_written_as_otlp_json() {
+  let t = observe.Target(false, "localhost", 4318, "/v1/traces", "orders", [], ["deployment.environment", "prod", "service.name", "ignored"], "")
+  let root = observe.Span("GET /orders/\{id}", "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", "", 2, 1000, ["http.route", "s", "/orders/\{id}", "http.response.status_code", "i", "200"], true, true)
+  let inner = observe.Span("say \"hi\"", "4bf92f3577b34da6a3ce929d0e0e4736", "1111111111111111", "00f067aa0ba902b7", 1, 1500, [], true, false)
+  let text = observe.otlp_json(t, [observe.Done(root, 2000, false, ""), observe.Done(inner, 1800, true, "card declined")])
+  assert(text.starts_with('{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"orders"}}'))
+  assert(text.contains('{"key":"deployment.environment","value":{"stringValue":"prod"}}'))
+  assert(not text.contains("ignored"))
+  assert(text.contains('"scope":{"name":"observe","version":"0.1.0"}'))
+  assert(text.contains('{"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7","name":"GET /orders/{id}","kind":2,"startTimeUnixNano":"1000","endTimeUnixNano":"2000","attributes":[{"key":"http.route","value":{"stringValue":"/orders/{id}"}},{"key":"http.response.status_code","value":{"intValue":"200"}}]}'))
+  assert(text.contains('"parentSpanId":"00f067aa0ba902b7","name":"say \"hi\""'))
+  assert(text.contains('"status":{"code":2,"message":"card declined"}'))
+  assert(text.ends_with("]}]}]}"))
+}
+
+fn test_a_request_header_is_read_by_wrap() {
+  let req = http.Request("GET", "/", "", "HTTP/1.1", "GET / HTTP/1.1\r\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n", "")
+  assert_eq(req.header("traceparent") ?? "", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+}

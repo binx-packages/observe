@@ -1,0 +1,211 @@
+// HTTP servers: observe.wrap (a server span and metrics per request) and
+// the /metrics endpoint Prometheus scrapes.
+
+import http
+import net
+import observe
+import process
+
+// ---------------------------------------------------------------- an application
+
+// Answers like a small shop: what it saw of the trace is in the body.
+fn app(req: http.Request) -> http.Response {
+  if req.path == "/boom" {
+    return http.text("down").status(503)
+  }
+  if req.path == "/missing" {
+    return http.text("no such order").status(404)
+  }
+  let s = observe.span("load order")
+  s.end()
+  http.text("{observe.trace_id() ?? "none"} {s.parent_id}")
+}
+
+fn request(path: String, extra: String) -> http.Request {
+  http.Request("GET", path, "", "HTTP/1.1", "GET {path} HTTP/1.1\r\nHost: shop\r\n{extra}", "")
+}
+
+fn metric(line: String) -> Bool {
+  for l in observe.metrics_text().split("\n") {
+    if l == line {
+      return true
+    }
+  }
+  false
+}
+
+fn missing(v: String?) -> Bool {
+  match v {
+    some(_) -> false
+    none -> true
+  }
+}
+
+// ---------------------------------------------------------------- wrap
+
+fn test_a_request_joins_the_callers_trace() {
+  let handler = observe.wrap(app)
+  let res = handler(request("/orders/1001", "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n"))
+  assert_eq(res.code, 200)
+  let parts = res.body.split(" ")
+  assert_eq(parts[0], "4bf92f3577b34da6a3ce929d0e0e4736")
+  // "load order" is a child of the server span, not of the caller's.
+  assert(parts[1] != "00f067aa0ba902b7")
+  assert_eq(parts[1].len(), 16)
+  // The next request on the same connection starts clean.
+  assert(missing(observe.trace_id()))
+  assert(missing(process.get("observe.tracestate")))
+}
+
+fn test_a_request_without_a_trace_starts_one() {
+  let handler = observe.wrap(app)
+  let res = handler(request("/orders/7", ""))
+  let parts = res.body.split(" ")
+  assert_eq(parts[0].len(), 32)
+  assert(missing(observe.trace_id()))
+}
+
+fn test_tracestate_is_kept_for_the_request() {
+  let seen: Channel[String] = channel(1)
+  let handler = observe.wrap(fn(req: http.Request) -> http.Response {
+    var line = ""
+    for h in observe.headers() {
+      line = line + "{h.name}={h.value};"
+    }
+    seen.send(line)
+    http.text("ok")
+  })
+  let _ = handler(request("/", "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\ntracestate: shop=1\r\n"))
+  let line = seen.receive() ?? ""
+  assert(line.starts_with("traceparent=00-4bf92f3577b34da6a3ce929d0e0e4736-"))
+  assert(line.ends_with(";tracestate=shop=1;"))
+  assert(missing(process.get("observe.tracestate")))
+}
+
+fn test_requests_are_counted_by_method_route_and_status() {
+  let handler = observe.wrap(app)
+  let _ = handler(request("/orders/1001", ""))
+  let _ = handler(request("/orders/1002", ""))
+  let _ = handler(request("/boom", ""))
+  let _ = handler(request("/missing", ""))
+  assert(metric("http_server_requests_total\{method=\"GET\",route=\"/orders/\{id}\",code=\"200\"} 2"))
+  assert(metric("http_server_requests_total\{method=\"GET\",route=\"/boom\",code=\"503\"} 1"))
+  assert(metric("http_server_requests_total\{method=\"GET\",route=\"/missing\",code=\"404\"} 1"))
+  assert(metric("http_server_request_duration_seconds_count\{method=\"GET\",route=\"/orders/\{id}\"} 2"))
+  assert(metric("http_server_request_duration_seconds_bucket\{method=\"GET\",route=\"/orders/\{id}\",le=\"+Inf\"} 2"))
+  assert(metric("# HELP http_server_requests_total HTTP requests answered, by method, route and status."))
+  assert(metric("# HELP http_server_request_duration_seconds Time to answer an HTTP request, in seconds."))
+}
+
+// ---------------------------------------------------------------- server spans, exported
+
+fn collector(port: Int, got: Channel[String], ready: Channel[Bool]) {
+  let l = net.listen(port) ?? panic("port {port} is taken")
+  ready.send(true)
+  while true {
+    let c = l.accept() ?? panic("accept failed")
+    var data = ""
+    while not data.contains("]}]}]}") {
+      match c.read_within(5000) {
+        some(part) -> data = data + part
+        none -> break
+      }
+    }
+    if data.contains("]}]}]}") {
+      got.send(data)
+      let _ = c.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n\{}")
+    }
+    c.close()
+  }
+}
+
+fn test_server_spans_carry_the_request_and_fail_on_5xx() {
+  let got: Channel[String] = channel()
+  let ready: Channel[Bool] = channel(1)
+  spawn collector(54341, got, ready)
+  let _ = ready.receive_within(5000) ?? panic("the collector didn't start")
+  assert(observe.trace_to("http://127.0.0.1:54341", "shop"))
+  let handler = observe.wrap(app)
+  let _ = handler(request("/orders/1001", "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n"))
+  let _ = handler(request("/boom", ""))
+  assert(observe.flush())
+  let body = got.receive_within(5000) ?? panic("nothing arrived")
+  assert(body.contains('"parentSpanId":"00f067aa0ba902b7","name":"GET /orders/{id}","kind":2'))
+  assert(body.contains('{"key":"http.request.method","value":{"stringValue":"GET"}}'))
+  assert(body.contains('{"key":"url.path","value":{"stringValue":"/orders/1001"}}'))
+  assert(body.contains('{"key":"http.route","value":{"stringValue":"/orders/{id}"}}'))
+  assert(body.contains('{"key":"http.response.status_code","value":{"intValue":"200"}}'))
+  assert(body.contains('"name":"GET /boom","kind":2'))
+  assert(body.contains('"status":{"code":2,"message":"HTTP 503"}'))
+  assert(body.contains('"name":"load order","kind":1'))
+}
+
+// ---------------------------------------------------------------- /metrics
+
+// Asks the metrics server, as Prometheus does, until a whole answer comes
+// back: the server may not listen yet, and under `binx test --faults` a
+// connection can break midway (Prometheus would scrape again too).
+fn get(port: Int, path: String) -> String {
+  var tries = 0
+  while tries < 50 {
+    tries += 1
+    match net.connect("127.0.0.1", port) {
+      ok(c) -> {
+        let _ = c.write("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        var data = ""
+        while not whole(data) {
+          match c.read_within(5000) {
+            some(part) -> data = data + part
+            none -> break
+          }
+        }
+        c.close()
+        if whole(data) {
+          return data
+        }
+      }
+      err(_) -> {
+        let wait: Channel[Int] = channel(1)
+        let _ = wait.receive_within(20)
+      }
+    }
+  }
+  panic("no whole answer from the metrics server")
+}
+
+// The head and as much body as its Content-Length says.
+fn whole(data: String) -> Bool {
+  match data.find("\r\n\r\n") {
+    some(end) -> {
+      let head = data.slice(0, end).lower()
+      let at = head.find("content-length: ") ?? -1
+      if at < 0 {
+        return false
+      }
+      let rest = head.slice(at + 16, head.len())
+      let n = rest.slice(0, rest.find("\r\n") ?? rest.len()).trim().to_int() ?? -1
+      n >= 0 and data.len() - end - 4 >= n
+    }
+    none -> false
+  }
+}
+
+fn test_prometheus_can_scrape_the_metrics() {
+  observe.count_with("orders_total", ["city", "montreal"], 3)
+  observe.serve_metrics(54342)
+  let answer = get(54342, "/metrics")
+  assert(answer.starts_with("HTTP/1.1 200"))
+  assert(answer.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"))
+  assert(answer.contains("\nbinx_processes "))
+  assert(answer.contains("\norders_total\{city=\"montreal\"} 3\n"))
+  let other = get(54342, "/")
+  assert(other.starts_with("HTTP/1.1 404"))
+  assert(other.contains("the metrics are at /metrics"))
+}
+
+fn test_metrics_can_be_mounted_in_your_own_router() {
+  observe.set("temperature_celsius", -18.5)
+  let res = observe.metrics(request("/internal/metrics", ""))
+  assert_eq(res.code, 200)
+  assert(res.body.contains("\ntemperature_celsius -18.5\n"))
+}

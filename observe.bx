@@ -1,0 +1,1214 @@
+/*
+  observe: Prometheus metrics and OpenTelemetry traces for BinX programs.
+
+    import observe
+    import http
+
+    fn main() {
+      observe.serve_metrics(9464)                           // Prometheus scrapes :9464/metrics
+      observe.trace_to("http://localhost:4318", "orders")   // an OpenTelemetry collector
+      http.serve(8080, observe.wrap(app))                   // every request: a span and metrics
+    }
+
+  Metrics live in one process (the registry), which every other process
+  sends its counts to through a named channel: BinX processes share no
+  memory, so nothing needs a lock. Spans go to another process (the
+  exporter), which sends them to the collector in batches, once a second.
+
+  The trace a request belongs to is a process value (process.put), so it
+  follows the request into every process it starts, with no parameter to
+  pass along.
+*/
+
+import crypto
+import env
+import http
+import json
+import net
+import process
+import time
+import tls
+
+// ================================================================ metrics
+
+// What one call to count, set or record sends to the registry.
+enum Metric {
+  Count(name: String, labels: List[String], by: Int)
+  Set(name: String, labels: List[String], value: Float)
+  Record(name: String, labels: List[String], value: Float)
+  Describe(name: String, help: String)
+  Buckets(name: String, bounds: List[Float])
+  Scrape(reply: Channel[String])
+}
+
+// One metric with its HELP text and every set of labels it was seen with.
+type Family {
+  kind: String
+  help: String
+  bounds: List[Float]
+  // The labels, rendered (`{city="montreal"}`), in the order first seen.
+  keys: List[String]
+  series: Map[String, Series]
+}
+
+// One set of labels: its value (a counter or a gauge), or its histogram.
+type Series {
+  value: Float
+  // Histograms: how many values fell in each bucket (not cumulative), and
+  // their sum and count.
+  counts: List[Int]
+  sum: Float
+  count: Int
+}
+
+// ---------------------------------------------------------------- counting
+
+// Adds 1 to the counter `name` (made the first time).
+//
+//   observe.count("orders_total")
+fn count(name: String) {
+  send(Count(name, [], 1))
+}
+
+/*
+  Adds `by` to the counter `name`, for these labels: name and value pairs.
+
+    observe.count_with("orders_total", ["city", "montreal", "plan", "pro"], 1)
+*/
+fn count_with(name: String, labels: List[String], by: Int) {
+  send(Count(name, labels, by))
+}
+
+// Sets the gauge `name` to `value`: a number that goes up and down (a queue
+// length, connections open, the temperature in the server room).
+fn set(name: String, value: Float) {
+  send(Set(name, [], value))
+}
+
+// Sets the gauge `name`, for these labels.
+fn set_with(name: String, labels: List[String], value: Float) {
+  send(Set(name, labels, value))
+}
+
+/*
+  Records one value in the histogram `name`: how long something took (in
+  seconds, as Prometheus expects), a size, an amount. Prometheus then gives
+  percentiles and averages.
+
+    observe.record("payment_seconds", 0.042)
+*/
+fn record(name: String, value: Float) {
+  send(Record(name, [], value))
+}
+
+// Records one value in the histogram `name`, for these labels.
+fn record_with(name: String, labels: List[String], value: Float) {
+  send(Record(name, labels, value))
+}
+
+// The HELP text Prometheus shows for `name`.
+fn describe(name: String, help: String) {
+  send(Describe(name, help))
+}
+
+/*
+  The histogram `name`'s bucket limits, smallest first, instead of the
+  default ones (5 ms to 10 s, made for request times). Call it before the
+  first `record` for that name.
+
+    observe.buckets("order_total_dollars", [10.0, 50.0, 100.0, 500.0, 1000.0])
+*/
+fn buckets(name: String, bounds: List[Float]) {
+  send(Buckets(name, bounds))
+}
+
+// Prometheus's default histogram buckets, in seconds.
+fn default_buckets() -> List[Float] {
+  [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+}
+
+// ---------------------------------------------------------------- exposing
+
+// Every metric, in Prometheus's text format, with the program's own
+// (processes, memory, uptime) first.
+fn metrics_text() -> String {
+  let reply: Channel[String] = channel(1)
+  send(Scrape(reply))
+  reply.receive() ?? ""
+}
+
+// Answers a request for /metrics: use it in your own router.
+//
+//   "/metrics" -> observe.metrics(req)
+fn metrics(_req: http.Request) -> http.Response {
+  http.text(metrics_text()).with_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+}
+
+/*
+  Serves the metrics at http://...:port/metrics, for Prometheus to scrape,
+  from a process of its own: keep it on a port the internet can't reach,
+  apart from the application's.
+*/
+fn serve_metrics(port: Int) {
+  spawn serve_metrics_on(port)
+}
+
+fn serve_metrics_on(port: Int) {
+  http.serve(port, fn(req: http.Request) -> http.Response {
+    if req.path == "/metrics" {
+      return metrics(req)
+    }
+    http.text("not found: the metrics are at /metrics").status(404)
+  })
+}
+
+// ---------------------------------------------------------------- the registry
+
+// Sends to the registry, starting it if no process runs it yet.
+fn send(m: Metric) {
+  let inbox: Channel[Metric] = channel_named("observe.metrics")
+  if not running("observe.registry") {
+    start_once("observe.registry", registry)
+  }
+  inbox.send(m)
+}
+
+// Is a process registered under this name running?
+fn running(name: String) -> Bool {
+  match process.named(name) {
+    some(_) -> true
+    none -> false
+  }
+}
+
+/*
+  Starts `body` in a process registered as `name`, unless another process
+  got the name first (two processes may try at the same moment): then the
+  new one leaves before doing anything. The name is given by the caller,
+  right after `spawn`, so no second one can start meanwhile.
+*/
+fn start_once(name: String, body: fn()) {
+  let go: Channel[Bool] = channel(1)
+  let p = spawn run_if(go, body)
+  go.send(process.register(p, name))
+}
+
+fn run_if(go: Channel[Bool], body: fn()) {
+  if go.receive() ?? false {
+    body()
+  }
+}
+
+// The registry: the one process that holds every metric.
+fn registry() {
+  let inbox: Channel[Metric] = channel_named("observe.metrics")
+  var families: Map[String, Family] = {}
+  var order: List[String] = []
+  for m in inbox {
+    match m {
+      Count(name, labels, by) -> {
+        let n = metric_name(name)
+        if not families.has(n) {
+          order.push(n)
+        }
+        families[n] = add(families[n] ?? fresh(n, "counter"), labels, by.to_float())
+      }
+      Set(name, labels, value) -> {
+        let n = metric_name(name)
+        if not families.has(n) {
+          order.push(n)
+        }
+        families[n] = put(families[n] ?? fresh(n, "gauge"), labels, value)
+      }
+      Record(name, labels, value) -> {
+        let n = metric_name(name)
+        if not families.has(n) {
+          order.push(n)
+        }
+        families[n] = observe_value(families[n] ?? fresh(n, "histogram"), labels, value)
+      }
+      Describe(name, help) -> {
+        let n = metric_name(name)
+        if not families.has(n) {
+          order.push(n)
+        }
+        var f = families[n] ?? new_family("untyped")
+        f.help = help
+        families[n] = f
+      }
+      Buckets(name, bounds) -> {
+        let n = metric_name(name)
+        if not families.has(n) {
+          order.push(n)
+        }
+        var f = families[n] ?? fresh(n, "histogram")
+        f.bounds = bounds
+        families[n] = f
+      }
+      Scrape(reply) -> reply.send(render(families, order))
+    }
+  }
+}
+
+fn new_family(kind: String) -> Family {
+  Family(kind, "", default_buckets(), [], {})
+}
+
+// A new family; the package's own metrics come with their HELP text.
+fn fresh(name: String, kind: String) -> Family {
+  var f = new_family(kind)
+  f.help = known_help(name)
+  f
+}
+
+// The HELP text of the metrics this package makes itself.
+fn known_help(name: String) -> String {
+  match name {
+    "http_server_requests_total" -> "HTTP requests answered, by method, route and status."
+    "http_server_request_duration_seconds" -> "Time to answer an HTTP request, in seconds."
+    "observe_spans_exported_total" -> "Spans the collector received."
+    "observe_spans_dropped_total" -> "Spans dropped after three tries, by the last reason."
+    _ -> ""
+  }
+}
+
+fn new_series(buckets: Int) -> Series {
+  Series(0.0, List.filled(buckets, 0), 0.0, 0)
+}
+
+// A counter: adds (a counter only goes up: negative amounts are ignored).
+fn add(f: Family, labels: List[String], by: Float) -> Family {
+  var family = f
+  if family.kind == "untyped" {
+    family.kind = "counter"
+  }
+  if by < 0.0 {
+    return family
+  }
+  let key = label_text(labels)
+  var s = series_of(family, key)
+  s.value = s.value + by
+  family.series[key] = s
+  family
+}
+
+// A gauge: replaces.
+fn put(f: Family, labels: List[String], value: Float) -> Family {
+  var family = f
+  if family.kind == "untyped" {
+    family.kind = "gauge"
+  }
+  let key = label_text(labels)
+  var s = series_of(family, key)
+  s.value = value
+  family.series[key] = s
+  family
+}
+
+// A histogram: counts the value in the first bucket whose limit it doesn't
+// pass (or in none: the +Inf bucket is the total).
+fn observe_value(f: Family, labels: List[String], value: Float) -> Family {
+  var family = f
+  if family.kind == "untyped" {
+    family.kind = "histogram"
+  }
+  let key = label_text(labels)
+  var s = series_of(family, key)
+  var i = 0
+  while i < family.bounds.len() and value > family.bounds[i] {
+    i += 1
+  }
+  if i < family.bounds.len() {
+    s.counts[i] = s.counts[i] + 1
+  }
+  s.sum = s.sum + value
+  s.count = s.count + 1
+  family.series[key] = s
+  family
+}
+
+// The series for these labels (new and empty the first time). A new one is
+// also added to the family's order.
+fn series_of(family: Family, key: String) -> Series {
+  match family.series[key] {
+    some(s) -> s
+    none -> new_series(family.bounds.len())
+  }
+}
+
+// ---------------------------------------------------------------- the text format
+
+// Every family, in the order first seen, after the program's own metrics.
+fn render(families: Map[String, Family], order: List[String]) -> String {
+  var out = runtime_metrics()
+  for name in order {
+    match families[name] {
+      some(f) -> out = out + render_family(name, f)
+      none -> {}
+    }
+  }
+  out
+}
+
+fn render_family(name: String, f: Family) -> String {
+  var out = ""
+  if f.help != "" {
+    out = out + "# HELP {name} {escape_help(f.help)}\n"
+  }
+  let kind = if f.kind == "untyped" { "untyped" } else { f.kind }
+  out = out + "# TYPE {name} {kind}\n"
+  for key in f.series.keys() {
+    let s = f.series[key] ?? new_series(0)
+    if f.kind == "histogram" {
+      out = out + render_histogram(name, key, f.bounds, s)
+    } else {
+      out = out + "{name}{key} {number(s.value)}\n"
+    }
+  }
+  out
+}
+
+// A histogram's buckets are cumulative in the text format: each counts the
+// values up to its limit, and +Inf counts them all.
+fn render_histogram(name: String, key: String, bounds: List[Float], s: Series) -> String {
+  var out = ""
+  var total = 0
+  var i = 0
+  while i < bounds.len() {
+    total += s.counts[i]
+    out = out + "{name}_bucket{with_label(key, "le", number(bounds[i]))} {total}\n"
+    i += 1
+  }
+  out = out + "{name}_bucket{with_label(key, "le", "+Inf")} {s.count}\n"
+  out = out + "{name}_sum{key} {number(s.sum)}\n"
+  out + "{name}_count{key} {s.count}\n"
+}
+
+// The program's own metrics, from process.stats().
+fn runtime_metrics() -> String {
+  let s = process.stats()
+  let started_at = time.now().ns / 1_000_000 - s.uptime_ms
+  var out = ""
+  out = out + gauge_line("binx_processes", "Processes alive now, main included.", s.processes)
+  out = out + counter_line("binx_processes_started_total", "Processes started since the program began.", s.started)
+  out = out + counter_line("binx_processes_crashed_total", "Processes that ended on a panic or a failure nothing handled.", s.crashed)
+  out = out + counter_line("binx_processes_stopped_total", "Processes stopped by stop, a link or a memory limit.", s.stopped)
+  out = out + gauge_line("binx_processes_ready", "Processes ready to run, waiting for a turn.", s.ready)
+  out = out + gauge_line("binx_waits", "Waits on the network, files or the clock.", s.waiting)
+  out = out + gauge_line("binx_workers", "Worker threads: processes that can run at the same time.", s.workers)
+  out = out + gauge_line("process_resident_memory_bytes", "Resident memory size in bytes.", s.memory)
+  out + "# HELP process_start_time_seconds Start time of the process since unix epoch in seconds.\n# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds {number(started_at.to_float() / 1000.0)}\n"
+}
+
+fn gauge_line(name: String, help: String, value: Int) -> String {
+  "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
+}
+
+fn counter_line(name: String, help: String, value: Int) -> String {
+  "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
+}
+
+// ---------------------------------------------------------------- names, labels, numbers
+
+// A valid metric name: letters, digits, `_` and `:`, not starting with a
+// digit. Anything else becomes `_` (`http.requests` -> `http_requests`).
+fn metric_name(name: String) -> String {
+  clean(name, true)
+}
+
+// A valid label name: the same, without `:`.
+fn label_name(name: String) -> String {
+  clean(name, false)
+}
+
+fn clean(name: String, colon: Bool) -> String {
+  if name == "" {
+    return "_"
+  }
+  var out = ""
+  var i = 0
+  while i < name.len() {
+    let b = name.byte(i)
+    let letter = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 95
+    let ok = letter or (colon and b == 58) or (i > 0 and b >= 48 and b <= 57)
+    out = out + if ok { name.slice(i, i + 1) } else { "_" }
+    i += 1
+  }
+  out
+}
+
+// `["city", "montreal"]` -> `{city="montreal"}`; no labels -> "". A name
+// without a value (an odd count) is left out.
+fn label_text(labels: List[String]) -> String {
+  if labels.len() < 2 {
+    return ""
+  }
+  var out = "\{"
+  var i = 0
+  while i + 1 < labels.len() {
+    if i > 0 {
+      out = out + ","
+    }
+    out = out + "{label_name(labels[i])}=\"{escape_value(labels[i + 1])}\""
+    i += 2
+  }
+  out + "}"
+}
+
+// Adds one label to rendered labels (a histogram bucket's `le`).
+fn with_label(key: String, name: String, value: String) -> String {
+  if key == "" {
+    return "\{{name}=\"{value}\"}"
+  }
+  "{key.slice(0, key.len() - 1)},{name}=\"{value}\"}"
+}
+
+// A label value: `\`, `"` and line breaks escaped.
+fn escape_value(v: String) -> String {
+  v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+}
+
+// HELP text: `\` and line breaks escaped.
+fn escape_help(v: String) -> String {
+  v.replace("\\", "\\\\").replace("\n", "\\n")
+}
+
+// A number as Prometheus writes it: whole numbers without ".0", +Inf, -Inf
+// and NaN by name.
+fn number(x: Float) -> String {
+  if x.is_nan() {
+    return "NaN"
+  }
+  // Past the largest Float is only infinity.
+  if x > 1.7976931348623157e308 {
+    return "+Inf"
+  }
+  if x < -1.7976931348623157e308 {
+    return "-Inf"
+  }
+  match x.to_int() {
+    some(n) -> if n.to_float() == x and x.abs() < 1.0e15 { "{n}" } else { "{x}" }
+    none -> "{x}"
+  }
+}
+
+// ================================================================ traces
+
+/*
+  A span: one piece of work in a trace (handling a request, a query, a
+  payment), with its own id, its parent's, and when it started. Start one
+  with `observe.span`, end it with `s.end()` or `s.fail(message)`.
+
+    let s = observe.span("charge card").attr("order", order.id)
+    charge(order)?
+    s.end()
+*/
+type Span {
+  name: String
+  trace_id: String
+  span_id: String
+  // "" for a span with no parent.
+  parent_id: String
+  // OpenTelemetry's kinds: 1 internal, 2 server, 3 client.
+  kind: Int
+  start_ns: Int
+  // key, type ("s" text, "i" whole number), value; three at a time.
+  attrs: List[String]
+  sampled: Bool
+  // It started its trace in this process: ending it ends the trace here.
+  root: Bool
+}
+
+// A span once it has ended, as the exporter sends it.
+type Done {
+  span: Span
+  end_ns: Int
+  failed: Bool
+  message: String
+}
+
+// What the exporter process receives.
+enum Export {
+  Add(done: Done)
+  Flush(reply: Channel[Bool])
+}
+
+// Where spans go: an OTLP/HTTP endpoint (JSON), and who sends them.
+type Target {
+  https: Bool
+  host: String
+  port: Int
+  path: String
+  service: String
+  // name, value, name, value: extra request headers (an API key).
+  headers: List[String]
+  // name, value: resource attributes beyond service.name.
+  resource: List[String]
+  // A CA certificate file for https (""; the system's).
+  ca_file: String
+}
+
+// W3C trace context, as it comes in a `traceparent` header.
+type Context {
+  trace_id: String
+  span_id: String
+  sampled: Bool
+}
+
+// The process values this package uses (see process.put).
+fn key_trace() -> String {
+  "observe.trace"
+}
+
+fn key_span() -> String {
+  "observe.span"
+}
+
+fn key_sampled() -> String {
+  "observe.sampled"
+}
+
+fn key_state() -> String {
+  "observe.tracestate"
+}
+
+fn key_ratio() -> String {
+  "observe.ratio"
+}
+
+// ---------------------------------------------------------------- sending spans
+
+/*
+  Sends spans to an OpenTelemetry collector (or any OTLP/HTTP endpoint:
+  Jaeger, Grafana Tempo, Honeycomb...), as `service`. `endpoint` is the
+  collector's address, like http://localhost:4318: spans go to its
+  /v1/traces. Call it once, in `main`, before starting other processes.
+  false if the address isn't one.
+*/
+fn trace_to(endpoint: String, service: String) -> Bool {
+  match target_of(endpoint, service) {
+    some(t) -> {
+      start_exporter(t)
+      true
+    }
+    none -> false
+  }
+}
+
+/*
+  The same, from OpenTelemetry's standard environment variables:
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT (or OTEL_EXPORTER_OTLP_ENDPOINT, plus
+  /v1/traces), OTEL_SERVICE_NAME, OTEL_RESOURCE_ATTRIBUTES,
+  OTEL_EXPORTER_OTLP_HEADERS, OTEL_EXPORTER_OTLP_CERTIFICATE and
+  OTEL_TRACES_SAMPLER_ARG. false (and no tracing) when no endpoint is set
+  or OTEL_SDK_DISABLED is true.
+*/
+fn trace_from_env() -> Bool {
+  if (env.get("OTEL_SDK_DISABLED") ?? "").lower() == "true" {
+    return false
+  }
+  let service = env.get("OTEL_SERVICE_NAME") ?? "unknown_service"
+  let traces = env.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") ?? ""
+  let base = env.get("OTEL_EXPORTER_OTLP_ENDPOINT") ?? ""
+  let endpoint = if traces != "" { traces } else if base != "" { with_traces_path(base) } else { "" }
+  if endpoint == "" {
+    return false
+  }
+  match target_of(endpoint, service) {
+    some(found) -> {
+      var t = found
+      t.headers = pairs(env.get("OTEL_EXPORTER_OTLP_TRACES_HEADERS") ?? env.get("OTEL_EXPORTER_OTLP_HEADERS") ?? "")
+      t.resource = pairs(env.get("OTEL_RESOURCE_ATTRIBUTES") ?? "")
+      t.ca_file = env.get("OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE") ?? env.get("OTEL_EXPORTER_OTLP_CERTIFICATE") ?? ""
+      match (env.get("OTEL_TRACES_SAMPLER_ARG") ?? "").to_float() {
+        some(r) -> sample(r)
+        none -> {}
+      }
+      start_exporter(t)
+      true
+    }
+    none -> false
+  }
+}
+
+/*
+  Keeps only this share of new traces (0.0 to 1.0; 1.0, every one, is the
+  default): `observe.sample(0.1)` keeps one in ten. A trace that comes in
+  with a request keeps the caller's choice. Like trace_to, call it in
+  `main` before starting other processes: processes inherit it.
+*/
+fn sample(ratio: Float) {
+  process.put(key_ratio(), "{ratio}")
+}
+
+// The endpoint's /v1/traces, unless it already ends there.
+fn with_traces_path(base: String) -> String {
+  if base.ends_with("/v1/traces") {
+    return base
+  }
+  if base.ends_with("/") {
+    return base + "v1/traces"
+  }
+  base + "/v1/traces"
+}
+
+// "http://collector:4318/v1/traces" -> where to connect, and what to ask.
+fn target_of(endpoint: String, service: String) -> Target? {
+  let url = with_traces_path(endpoint)
+  var https = false
+  var rest = ""
+  if url.starts_with("https://") {
+    https = true
+    rest = url.slice(8, url.len())
+  } else if url.starts_with("http://") {
+    rest = url.slice(7, url.len())
+  } else {
+    return none
+  }
+  let slash = rest.find("/") ?? rest.len()
+  let hostport = rest.slice(0, slash)
+  let path = rest.slice(slash, rest.len())
+  var host = hostport
+  var port = if https { 443 } else { 80 }
+  match hostport.find(":") {
+    some(c) -> {
+      host = hostport.slice(0, c)
+      port = hostport.slice(c + 1, hostport.len()).to_int() ?? -1
+    }
+    none -> {}
+  }
+  if host == "" or port <= 0 or port > 65535 {
+    return none
+  }
+  Target(https, host, port, path, service, [], [], "")
+}
+
+// "a=1, b=two" -> ["a", "1", "b", "two"] (OpenTelemetry's lists of pairs).
+fn pairs(text: String) -> List[String] {
+  var out: List[String] = []
+  for part in text.split(",") {
+    match part.find("=") {
+      some(i) -> {
+        let k = part.slice(0, i).trim()
+        if k != "" {
+          out.push(k)
+          out.push(part.slice(i + 1, part.len()).trim())
+        }
+      }
+      none -> {}
+    }
+  }
+  out
+}
+
+fn start_exporter(t: Target) {
+  if not running("observe.exporter") {
+    start_once("observe.exporter", fn() => exporter(t))
+  }
+}
+
+/*
+  Sends every span ended so far to the collector now, and waits for its
+  answer: call it before a program ends, or spans of its last second are
+  lost. true if they all arrived (or there's no tracing). It returns as
+  soon as the collector answers or refuses; only a collector that stops
+  answering midway makes it wait, at most a minute (three tries).
+*/
+fn flush() -> Bool {
+  if not running("observe.exporter") {
+    return true
+  }
+  let reply: Channel[Bool] = channel(1)
+  let inbox: Channel[Export] = channel_named("observe.spans")
+  inbox.send(Flush(reply))
+  reply.receive_within(60000) ?? false
+}
+
+// The exporter: collects spans and sends them in batches of up to 512, at
+// most a second after the first one of a batch ended.
+fn exporter(t: Target) {
+  let inbox: Channel[Export] = channel_named("observe.spans")
+  var batch: List[Done] = []
+  var since = 0
+  while true {
+    let next = if batch.len() == 0 { inbox.receive() } else { inbox.receive_within(max(1, since + 1000 - time.now_ms())) }
+    match next {
+      some(m) -> {
+        match m {
+          Add(d) -> {
+            if batch.len() == 0 {
+              since = time.now_ms()
+            }
+            batch.push(d)
+            if batch.len() >= 512 {
+              deliver(t, batch)
+              batch = []
+            }
+          }
+          Flush(reply) -> {
+            let ok = batch.len() == 0 or deliver(t, batch)
+            batch = []
+            reply.send(ok)
+          }
+        }
+      }
+      none -> {
+        if batch.len() > 0 {
+          deliver(t, batch)
+          batch = []
+        }
+      }
+    }
+  }
+}
+
+fn max(a: Int, b: Int) -> Int {
+  if a > b { a } else { b }
+}
+
+// Sends a batch: up to 3 tries, 200 ms then 1 s apart, so a collector
+// that restarts or a connection that breaks loses nothing. Counted in
+// observe_spans_exported_total, or observe_spans_dropped_total with the
+// last reason: a program never stops or slows down because its collector
+// is away.
+fn deliver(t: Target, batch: List[Done]) -> Bool {
+  let body = otlp_json(t, batch)
+  var why = post(t, body)
+  var tries = 1
+  while why != "" and tries < 3 {
+    time.sleep(if tries == 1 { 200 } else { 1000 })
+    why = post(t, body)
+    tries += 1
+  }
+  if why == "" {
+    count_with("observe_spans_exported_total", [], batch.len())
+    return true
+  }
+  count_with("observe_spans_dropped_total", ["reason", why], batch.len())
+  false
+}
+
+// One POST to the collector: "" when it answered 2xx, else why not.
+fn post(t: Target, body: String) -> String {
+  var head = "POST {t.path} HTTP/1.1\r\nHost: {t.host}:{t.port}\r\nContent-Type: application/json\r\nContent-Length: {body.len()}\r\nConnection: close\r\nUser-Agent: binx-observe/0.1.0\r\n"
+  var i = 0
+  while i + 1 < t.headers.len() {
+    head = head + "{t.headers[i]}: {t.headers[i + 1]}\r\n"
+    i += 2
+  }
+  let request = head + "\r\n" + body
+  let answer = if t.https { exchange_tls(t, request) } else { exchange(t, request) }
+  if answer.starts_with("!") {
+    return answer.slice(1, answer.len())
+  }
+  let code = status_code(answer)
+  if code >= 200 and code < 300 {
+    return ""
+  }
+  if code == 0 { "no answer" } else { "HTTP {code}" }
+}
+
+// Writes the request and reads the answer until its status line is
+// complete (it may come in pieces). "!why" when it can't connect.
+fn exchange(t: Target, request: String) -> String {
+  let c = net.connect_within(t.host, t.port, 5000) catch e {
+    return "!can't connect"
+  }
+  // A write that fails shows up as no answer below.
+  let _ = c.write(request)
+  var answer = ""
+  while not answer.contains("\r\n") {
+    match c.read_within(10000) {
+      some(part) -> answer = answer + part
+      none -> break
+    }
+  }
+  c.close()
+  answer
+}
+
+fn exchange_tls(t: Target, request: String) -> String {
+  let attempt = if t.ca_file == "" { tls.connect(t.host, t.port) } else { tls.connect_with(t.host, t.port, t.ca_file) }
+  let c = attempt catch e {
+    return "!can't connect with TLS"
+  }
+  let _ = c.write(request)
+  var answer = ""
+  while not answer.contains("\r\n") {
+    match c.read_within(10000) {
+      some(part) -> answer = answer + part
+      none -> break
+    }
+  }
+  c.close()
+  answer
+}
+
+// "HTTP/1.1 200 OK..." -> 200; 0 if it isn't an HTTP answer.
+fn status_code(answer: String) -> Int {
+  if not answer.starts_with("HTTP/") {
+    return 0
+  }
+  match answer.find(" ") {
+    some(i) -> if answer.len() >= i + 4 { answer.slice(i + 1, i + 4).to_int() ?? 0 } else { 0 }
+    none -> 0
+  }
+}
+
+// ---------------------------------------------------------------- OTLP JSON
+
+// A batch as OTLP/HTTP's JSON: one resource (the service), one scope (this
+// package), its spans.
+fn otlp_json(t: Target, batch: List[Done]) -> String {
+  var resource = attribute("service.name", "s", t.service) + "," + attribute("telemetry.sdk.name", "s", "observe") + "," + attribute("telemetry.sdk.language", "s", "binx") + "," + attribute("telemetry.sdk.version", "s", "0.1.0")
+  var i = 0
+  while i + 1 < t.resource.len() {
+    if t.resource[i] != "service.name" {
+      resource = resource + "," + attribute(t.resource[i], "s", t.resource[i + 1])
+    }
+    i += 2
+  }
+  var spans = ""
+  for d in batch {
+    if spans != "" {
+      spans = spans + ","
+    }
+    spans = spans + span_json(d)
+  }
+  '{"resourceSpans":[{"resource":{"attributes":[' + resource + ']},"scopeSpans":[{"scope":{"name":"observe","version":"0.1.0"},"spans":[' + spans + ']}]}]}'
+}
+
+fn span_json(d: Done) -> String {
+  let s = d.span
+  var out = '{"traceId":"' + s.trace_id + '","spanId":"' + s.span_id + '"'
+  if s.parent_id != "" {
+    out = out + ',"parentSpanId":"' + s.parent_id + '"'
+  }
+  out = out + ',"name":' + json.encode(s.name) + ',"kind":' + "{s.kind}"
+  out = out + ',"startTimeUnixNano":"' + "{s.start_ns}" + '","endTimeUnixNano":"' + "{d.end_ns}" + '"'
+  var attrs = ""
+  var i = 0
+  while i + 2 < s.attrs.len() {
+    if attrs != "" {
+      attrs = attrs + ","
+    }
+    attrs = attrs + attribute(s.attrs[i], s.attrs[i + 1], s.attrs[i + 2])
+    i += 3
+  }
+  out = out + ',"attributes":[' + attrs + ']'
+  if d.failed {
+    out = out + ',"status":{"code":2,"message":' + json.encode(d.message) + '}'
+  }
+  out + "}"
+}
+
+// One OTLP attribute: a text ("s") or a whole number ("i").
+fn attribute(key: String, kind: String, value: String) -> String {
+  let v = if kind == "i" { '{"intValue":"' + value + '"}' } else { '{"stringValue":' + json.encode(value) + "}" }
+  '{"key":' + json.encode(key) + ',"value":' + v + "}"
+}
+
+// ---------------------------------------------------------------- spans
+
+// Starts a span inside the current one (or a new trace when there's none).
+// It becomes the current span until it ends.
+fn span(name: String) -> Span {
+  start_span(name, 1)
+}
+
+// A span for a call to another service (an HTTP request, a database):
+// send `observe.headers()` with the call, so that service's spans join the
+// same trace.
+fn client_span(name: String) -> Span {
+  start_span(name, 3)
+}
+
+fn start_span(name: String, kind: Int) -> Span {
+  var root = false
+  var sampled = true
+  let trace = match process.get(key_trace()) {
+    some(t) -> {
+      sampled = (process.get(key_sampled()) ?? "1") == "1"
+      t
+    }
+    none -> {
+      root = true
+      let id = new_id(16)
+      sampled = keep(id)
+      process.put(key_trace(), id)
+      process.put(key_sampled(), if sampled { "1" } else { "0" })
+      id
+    }
+  }
+  let parent = process.get(key_span()) ?? ""
+  let id = new_id(8)
+  process.put(key_span(), id)
+  Span(name, trace, id, parent, kind, time.now().ns, [], sampled, root)
+}
+
+// Adds a text attribute (OpenTelemetry's names, like "http.route", or your
+// own, like "order.id").
+fn attr(s: Span, key: String, value: String) -> Span {
+  var out = s
+  out.attrs.push(key)
+  out.attrs.push("s")
+  out.attrs.push(value)
+  out
+}
+
+// Adds a whole-number attribute.
+fn attr_int(s: Span, key: String, value: Int) -> Span {
+  var out = s
+  out.attrs.push(key)
+  out.attrs.push("i")
+  out.attrs.push("{value}")
+  out
+}
+
+// Ends the span: its parent becomes the current span again.
+fn end(s: Span) {
+  finish(s, false, "")
+}
+
+// Ends the span as failed, with why: the trace shows it in red.
+fn fail(s: Span, message: String) {
+  finish(s, true, message)
+}
+
+fn finish(s: Span, failed: Bool, message: String) {
+  if s.parent_id == "" {
+    process.remove(key_span())
+  } else {
+    process.put(key_span(), s.parent_id)
+  }
+  if s.root {
+    forget()
+  }
+  if s.sampled and running("observe.exporter") {
+    let inbox: Channel[Export] = channel_named("observe.spans")
+    inbox.send(Add(Done(s, time.now().ns, failed, message)))
+  }
+}
+
+// Forgets the current trace in this process (the next span starts a new one).
+fn forget() {
+  process.remove(key_trace())
+  process.remove(key_span())
+  process.remove(key_sampled())
+  process.remove(key_state())
+}
+
+// Should a new trace be kept? Decided from its id, so every service that
+// sees the trace decides the same way.
+fn keep(trace_id: String) -> Bool {
+  let ratio = (process.get(key_ratio()) ?? "1.0").to_float() ?? 1.0
+  if ratio >= 1.0 {
+    return true
+  }
+  if ratio <= 0.0 {
+    return false
+  }
+  let n = from_hex(trace_id.slice(18, 32))
+  n.to_float() < ratio * 72057594037927936.0
+}
+
+fn from_hex(h: String) -> Int {
+  var n = 0
+  var i = 0
+  while i < h.len() {
+    let b = h.byte(i)
+    let d = if b >= 97 { b - 87 } else { b - 48 }
+    n = n * 16 + d
+    i += 1
+  }
+  n
+}
+
+// A random id of `bytes` bytes, in lower-case hex, never all zeros.
+fn new_id(bytes: Int) -> String {
+  let id = crypto.random_bytes(bytes).hex()
+  if all_zeros(id) { new_id(bytes) } else { id }
+}
+
+// ---------------------------------------------------------------- trace context
+
+// The id of the trace the running process works for, if any: put it in
+// log lines to find them from the trace.
+fn trace_id() -> String? {
+  process.get(key_trace())
+}
+
+// The `traceparent` header for the current span, if any (W3C trace context).
+fn traceparent() -> String? {
+  let t = process.get(key_trace()) ?? ""
+  let s = process.get(key_span()) ?? ""
+  if t == "" or s == "" {
+    return none
+  }
+  let flags = if (process.get(key_sampled()) ?? "1") == "1" { "01" } else { "00" }
+  "00-{t}-{s}-{flags}"
+}
+
+// The headers to send with a call to another service, so its spans join
+// this trace: traceparent, and tracestate if one came in. Empty with no
+// current span.
+fn headers() -> List[http.Header] {
+  var out: List[http.Header] = []
+  match traceparent() {
+    some(tp) -> out.push(http.Header("traceparent", tp))
+    none -> return out
+  }
+  match process.get(key_state()) {
+    some(state) -> out.push(http.Header("tracestate", state))
+    none -> {}
+  }
+  out
+}
+
+/*
+  Continues a trace that came from elsewhere (a message from a queue, a
+  job): the next span is its child. false, and nothing changes, if the
+  text isn't a valid traceparent.
+*/
+fn continue_trace(traceparent: String) -> Bool {
+  match parse_traceparent(traceparent) {
+    some(c) -> {
+      process.put(key_trace(), c.trace_id)
+      process.put(key_span(), c.span_id)
+      process.put(key_sampled(), if c.sampled { "1" } else { "0" })
+      true
+    }
+    none -> false
+  }
+}
+
+/*
+  Reads a W3C traceparent: "00-<32 hex>-<16 hex>-<2 hex>". A later
+  version's longer header is read by its first four fields, as the
+  standard asks; version ff, upper-case hex and all-zero ids are refused.
+*/
+fn parse_traceparent(text: String) -> Context? {
+  let h = text.trim()
+  if h.len() < 55 {
+    return none
+  }
+  let version = h.slice(0, 2)
+  if not is_hex(version) or version == "ff" {
+    return none
+  }
+  if version == "00" and h.len() != 55 {
+    return none
+  }
+  if h.len() > 55 and h.slice(55, 56) != "-" {
+    return none
+  }
+  if h.slice(2, 3) != "-" or h.slice(35, 36) != "-" or h.slice(52, 53) != "-" {
+    return none
+  }
+  let trace = h.slice(3, 35)
+  let span = h.slice(36, 52)
+  let flags = h.slice(53, 55)
+  if not is_hex(trace) or not is_hex(span) or not is_hex(flags) {
+    return none
+  }
+  if all_zeros(trace) or all_zeros(span) {
+    return none
+  }
+  Context(trace, span, from_hex(flags) % 2 == 1)
+}
+
+// Only "0"s (an invalid trace or span id).
+fn all_zeros(s: String) -> Bool {
+  s.replace("0", "") == ""
+}
+
+// Lower-case hex digits only (W3C trace context's rule).
+fn is_hex(s: String) -> Bool {
+  var i = 0
+  while i < s.len() {
+    let b = s.byte(i)
+    if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)) {
+      return false
+    }
+    i += 1
+  }
+  s.len() > 0
+}
+
+// ================================================================ HTTP servers
+
+/*
+  Wraps an HTTP handler: each request gets a server span (joined to the
+  caller's trace when it sends a traceparent) and is counted in
+  http_server_requests_total and http_server_request_duration_seconds, by
+  method, route and status.
+
+    http.serve(8080, observe.wrap(app))
+*/
+fn wrap(app: fn(http.Request) -> http.Response) -> fn(http.Request) -> http.Response {
+  fn(req: http.Request) -> http.Response {
+    handle(app, req)
+  }
+}
+
+fn handle(app: fn(http.Request) -> http.Response, req: http.Request) -> http.Response {
+  let started = time.now().ns
+  let route = route_of(req.path)
+  let _ = continue_trace(req.header("traceparent") ?? "")
+  match req.header("tracestate") {
+    some(state) -> process.put(key_state(), state)
+    none -> {}
+  }
+  let s = start_span("{req.method} {route}", 2).attr("http.request.method", req.method).attr("url.path", req.path).attr("http.route", route)
+  let res = app(req)
+  let done = s.attr_int("http.response.status_code", res.code)
+  if res.code >= 500 {
+    done.fail("HTTP {res.code}")
+  } else {
+    done.end()
+  }
+  // A connection serves its requests one after the other in one process:
+  // the next request starts clean.
+  forget()
+  let seconds = (time.now().ns - started).to_float() / 1_000_000_000.0
+  count_with("http_server_requests_total", ["method", req.method, "route", route, "code", "{res.code}"], 1)
+  record_with("http_server_request_duration_seconds", ["method", req.method, "route", route], seconds)
+  res
+}
+
+/*
+  The route a path belongs to, for metrics and span names: each part that
+  is a number or a long id becomes {id}, so /orders/1001 and /orders/1002
+  are counted together as /orders/{id} (a metric per order would make
+  Prometheus run out of memory).
+*/
+fn route_of(path: String) -> String {
+  var out = ""
+  for part in path.split("/") {
+    if part == "" {
+      continue
+    }
+    out = out + "/" + if looks_like_id(part) { "\{id}" } else { part }
+  }
+  if out == "" { "/" } else { out }
+}
+
+fn looks_like_id(part: String) -> Bool {
+  match part.to_int() {
+    some(_) -> return true
+    none -> {}
+  }
+  if part.len() < 16 {
+    return false
+  }
+  var i = 0
+  while i < part.len() {
+    let b = part.byte(i)
+    let ok = (b >= 48 and b <= 57) or (b >= 97 and b <= 102) or (b >= 65 and b <= 70) or b == 45
+    if not ok {
+      return false
+    }
+    i += 1
+  }
+  true
+}

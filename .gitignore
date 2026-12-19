@@ -1,0 +1,8 @@
+/binx.lock
+/.binx/
+/examples/binx.lock
+/examples/.binx/
+/integration/binx.lock
+/integration/.binx/
+/integration/metrics.txt
+/.compiler/

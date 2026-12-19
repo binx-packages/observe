@@ -1,0 +1,6 @@
+{
+  "name": "observe_examples",
+  "dependencies": {
+    "observe": ".."
+  }
+}

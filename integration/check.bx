@@ -1,0 +1,91 @@
+// What test.sh runs against a real OpenTelemetry Collector and Prometheus's
+// promtool: a small shop answers real HTTP requests (one with a caller's
+// traceparent), starts work in other processes, and sends its spans; then
+// its /metrics page is saved for promtool to check.
+//
+//   OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:54318 OTEL_SERVICE_NAME=shop binx run check.bx
+
+import fs
+import http
+import net
+import observe
+import process
+
+// ---------------------------------------------------------------- the shop
+
+fn shop(req: http.Request) -> http.Response {
+  if req.path == "/broken" {
+    return http.text("the kitchen is closed").status(503)
+  }
+  let s = observe.span("load order").attr("city", "montreal")
+  let done: Channel[Bool] = channel(1)
+  spawn send_receipt(done)
+  let _ = done.receive_within(5000)
+  s.end()
+  http.text("ok")
+}
+
+// In a process of its own: its span still belongs to the request's trace.
+fn send_receipt(done: Channel[Bool]) {
+  let s = observe.client_span("POST mail.example.com/receipts").attr_int("receipts", 1)
+  s.end()
+  done.send(true)
+}
+
+// ---------------------------------------------------------------- a client
+
+fn call(port: Int, path: String, extra: String) -> String {
+  var tries = 0
+  while tries < 100 {
+    tries += 1
+    match net.connect("127.0.0.1", port) {
+      ok(c) -> {
+        let _ = c.write("GET {path} HTTP/1.1\r\nHost: shop\r\nConnection: close\r\n{extra}\r\n")
+        var data = ""
+        while true {
+          match c.read_within(5000) {
+            some(part) -> data = data + part
+            none -> break
+          }
+        }
+        c.close()
+        return data
+      }
+      err(_) -> {
+        let wait: Channel[Int] = channel(1)
+        let _ = wait.receive_within(20)
+      }
+    }
+  }
+  panic("the shop never started")
+}
+
+fn main() -> ! {
+  if not observe.trace_from_env() {
+    panic("set OTEL_EXPORTER_OTLP_ENDPOINT")
+  }
+  observe.describe("orders_total", "Orders taken, by city.")
+  observe.describe("basket_dollars", "Basket sizes, in dollars.")
+  observe.buckets("basket_dollars", [10.0, 50.0, 100.0])
+  observe.count_with("orders_total", ["city", "montreal"], 3)
+  observe.count_with("orders_total", ["city", "quebec"], 1)
+  observe.record("basket_dollars", 42.5)
+  observe.set("kitchen_open", 1.0)
+  observe.describe("kitchen_open", "1 when the kitchen takes orders.")
+
+  spawn http.serve(54361, observe.wrap(shop))
+  observe.serve_metrics(54362)
+
+  let first = call(54361, "/orders/1001", "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n")
+  assert(first.starts_with("HTTP/1.1 200"))
+  let second = call(54361, "/broken", "")
+  assert(second.starts_with("HTTP/1.1 503"))
+  if not observe.flush() {
+    panic("the collector didn't take the spans")
+  }
+
+  let page = call(54362, "/metrics", "")
+  let body = page.slice((page.find("\r\n\r\n") ?? 0) + 4, page.len())
+  fs.write("metrics.txt", body)?
+  print("trace 4bf92f3577b34da6a3ce929d0e0e4736 sent; {process.stats().processes} processes; metrics saved")
+}

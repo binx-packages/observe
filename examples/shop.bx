@@ -1,0 +1,55 @@
+// A small shop with metrics and traces: run it, then
+//
+//   curl localhost:8080/orders/1001       an order (a trace, and metrics)
+//   curl localhost:9464/metrics           what Prometheus would scrape
+//
+// With a collector (docker run -p 4318:4318 otel/opentelemetry-collector):
+//
+//   OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 OTEL_SERVICE_NAME=shop binx run shop.bx
+
+import http
+import observe
+import process
+
+// ---------------------------------------------------------------- the routes
+
+fn app(req: http.Request) -> http.Response {
+  if req.path.starts_with("/orders/") {
+    return order(req.path.slice(8, req.path.len()))
+  }
+  http.text("try /orders/1001").status(404)
+}
+
+fn order(id: String) -> http.Response {
+  // A span of its own inside the request's: the trace shows how long the
+  // database took.
+  let s = observe.span("load order").attr("order.id", id)
+  let city = if id == "1001" { "montreal" } else { "quebec" }
+  s.end()
+
+  // The receipt goes out in another process: its span joins the same
+  // trace by itself, and its log line carries the trace id.
+  spawn send_receipt(id)
+
+  observe.count_with("orders_total", ["city", city], 1)
+  http.text("order {id} for {city}\n")
+}
+
+fn send_receipt(id: String) {
+  let s = observe.client_span("POST mail/receipts").attr("order.id", id)
+  print("[{observe.trace_id() ?? "-"}] receipt for order {id} sent")
+  s.end()
+}
+
+// ---------------------------------------------------------------- starting
+
+fn main() {
+  observe.describe("orders_total", "Orders taken, by city.")
+  if observe.trace_from_env() {
+    print("traces go to the collector")
+  }
+  observe.serve_metrics(9464)
+  print("shop on :8080, metrics on :9464/metrics ({process.stats().workers} worker threads)")
+  http.serve(8080, observe.wrap(app))
+  observe.flush()
+}
