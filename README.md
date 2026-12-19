@@ -123,7 +123,7 @@ observe.record("payment_seconds", 0.042)
 - **Values near 0**, within 2^-128, go to a zero bucket; negative values have buckets of their own; NaN is counted, in no bucket; infinity goes above the largest number.
 - **`native_with(name, factor, zero_threshold, max_buckets, min_reset_ms, max_zero_threshold)`** keeps a histogram's size in check: past `max_buckets`, it starts again if `min_reset_ms` has passed since it last did, otherwise widens its zero bucket up to `max_zero_threshold`, otherwise halves its precision. That's Go's order, step by step: `native_test.bx` replays 16 histograms built by Go's own client and finds the same schema, zero bucket, spans and deltas, number for number.
 - **Classic buckets too:** call `observe.buckets(name, limits)` first and the histogram keeps both, for dashboards that still read the classic ones.
-- Native histograms travel only in Prometheus's protobuf format. Start Prometheus with `--enable-feature=native-histograms` (needed before Prometheus 3.8) and let it ask for protobuf (`scrape_protocols: [PrometheusProto, ...]`, the default when the feature is on). The text formats show the count, the sum and the classic buckets.
+- Native histograms travel only in Prometheus's protobuf format. Turn them on in Prometheus's scrape settings with `scrape_native_histograms: true` (Prometheus 3.8 and later; before, start it with `--enable-feature=native-histograms`), which also makes it ask for protobuf. The text formats show the count, the sum and the classic buckets.
 
 ## Exemplars
 

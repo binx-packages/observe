@@ -6,9 +6,11 @@ global:
   scrape_timeout: 1s
 
 scrape_configs:
-  # Native histograms and exemplars.
+  # Native histograms and exemplars. (Prometheus before 3.8 needs
+  # --enable-feature=native-histograms instead of the setting.)
   - job_name: proto
     scrape_protocols: [PrometheusProto]
+    scrape_native_histograms: true
     static_configs:
       - targets: ["host.docker.internal:54390"]
   # Exemplars, in text.
