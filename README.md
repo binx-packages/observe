@@ -164,9 +164,35 @@ Spans go to an OpenTelemetry Collector, or anything that takes OTLP over HTTP wi
 | `OTEL_EXPORTER_OTLP_HEADERS` (or `..._TRACES_HEADERS`) | Headers for every request: `x-api-key=...` for a hosted backend. |
 | `OTEL_EXPORTER_OTLP_CERTIFICATE` (or `..._TRACES_CERTIFICATE`) | A certificate authority file for an HTTPS collector with its own; the system's otherwise. Certificates are always checked. |
 | `OTEL_TRACES_SAMPLER_ARG` | The share of traces to keep: see [sampling](#sampling). |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` (or `..._TRACES_TIMEOUT`) | The longest one request to the collector may take, in ms (10000). |
+| `OTEL_BSP_SCHEDULE_DELAY` | The longest a span waits before its batch goes, in ms (5000). |
+| `OTEL_BSP_EXPORT_TIMEOUT` | The longest one batch may take, its retries included, in ms (30000). |
+| `OTEL_BSP_MAX_QUEUE_SIZE` | Spans waiting to be sent, at most (2048). Past it, new ones are dropped and counted. |
+| `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | Spans in one request, at most (512). |
 | `OTEL_SDK_DISABLED` | `true`: no tracing. |
 
-It gives `false`, and traces aren't sent, when no endpoint is set. Spans are sent in batches of up to 512, at most a second after the first one ends. **Call `observe.flush()` before the program ends**, or spans from its last second are lost.
+It gives `false`, and traces aren't sent, when no endpoint is set. A value that isn't a number (or is negative) is ignored, and the default used, as in OpenTelemetry's own SDKs.
+
+The same settings in code, with `observe.options`:
+
+```
+var o = observe.options("orders")      // the defaults above
+o.max_queue = 10000
+o.delay_ms = 1000
+observe.trace_with("http://collector:4318", o)
+```
+
+| Field | Default | What it is |
+|---|---|---|
+| `service`, `headers`, `resource`, `ca_file` | | As the variables above. |
+| `timeout_ms` | 10000 | One request. |
+| `delay_ms` | 5000 | The longest a span waits for its batch. |
+| `export_timeout_ms` | 30000 | One batch, retries included. |
+| `max_queue` | 2048 | Spans waiting, at most. |
+| `max_batch` | 512 | Spans per request, at most (never more than `max_queue`). |
+| `retry_first_ms`, `retry_max_ms` | 5000, 30000 | The first wait before a retry, and the longest. |
+
+**Before the program ends**, call `observe.flush()` (sends what's waiting and waits for the answer, up to a minute; `observe.flush_within(ms)` to choose) or `observe.shutdown()` (the same, then stops sending: spans that end afterwards are dropped). Without one, spans from the program's last seconds are lost.
 
 ## Sampling
 
@@ -176,15 +202,18 @@ It gives `false`, and traces aren't sent, when no endpoint is set. Spans are sen
 
 The program never waits for the collector and never stops because of it:
 
-- Each batch gets **3 tries**, 200 ms and then 1 s apart. That covers a collector restarting, or a connection breaking halfway.
-- After that it's dropped and counted: `observe_spans_dropped_total{reason="can't connect"}` (or `HTTP 503`, `no answer`, `can't connect with TLS`). What arrived is counted in `observe_spans_exported_total`. Alert on the first.
+- **Memory stays bounded.** A separate process sends the batches, so spans keep being taken while one is on its way. At most `max_queue` (2048) wait; past that, new spans are dropped and counted as `observe_spans_dropped_total{reason="queue full"}`. A slow or absent collector costs a fixed amount of memory, never a growing one.
+- **Retries follow OTLP's rules.** A connection that fails or breaks, an answer cut short, and HTTP 429, 502, 503 and 504 are tried again. The wait is `Retry-After` when the collector gives one; otherwise 5 s, growing by half each time up to 30 s, each wait 50% shorter or longer at random, so many programs don't retry at the same moment. All tries together take at most 30 s (`OTEL_BSP_EXPORT_TIMEOUT`).
+- **Other errors aren't retried**: 400, 401, 403, 413, 500... would fail the same way again. The batch is dropped at once.
+- **Every drop is counted**, by why: `observe_spans_dropped_total{reason="can't connect"}` (or `can't connect with TLS`, `no answer`, `HTTP 503`, `queue full`, `rejected by the collector`). What arrived is counted in `observe_spans_exported_total`. Alert on the first.
+- **A partial success** (the collector took some spans and refused others, saying how many in its answer) counts the refused ones as `rejected by the collector`, and makes `flush()` give `false`.
 - A batch whose answer was lost is sent again, so a collector may see it twice (**at least once**, as OpenTelemetry's own exporters do).
-- `observe.flush()` returns as soon as the collector answers or refuses. Only a collector that stops answering midway makes it wait, at most a minute (three tries with time limits).
 
 ## How it works
 
 - **Metrics** are kept by one process, the registry, started the first time a metric is used. Every other process sends its counts there through a named channel. BinX processes share no memory, so there's no lock to wait on, and a count costs about the same as sending one message.
-- **Spans** go to another process, the exporter, which sends them in batches over its own connections. Your request never waits for it.
+- **Spans** go to another process, the exporter, which keeps them in a bounded queue and hands batches to a third, the sender, which does the network work. Your request never waits for either.
+- **Ids** come from `math.random`, as OpenTelemetry's SDKs use a fast generator (ids must be unique, not secret). Under `binx test --seed`, they're the same in every run, so a replayed test samples the same traces.
 - **The current trace** is a set of process values (`observe.trace`, `observe.span`, `observe.sampled`, `observe.tracestate`), visible in `process.values()`.
 - No C code: everything is BinX over `net`, `tls` and `json`. The package needs the `network` permission, and `env` for `trace_from_env`.
 

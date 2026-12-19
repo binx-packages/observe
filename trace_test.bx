@@ -250,17 +250,17 @@ fn test_ids_in_paths_become_one_route() {
 // ---------------------------------------------------------------- the collector's address
 
 fn test_an_endpoint_is_read() {
-  match observe.target_of("http://localhost:4318", "orders") {
+  match observe.target_of("http://localhost:4318", observe.options("orders")) {
     some(t) -> {
       assert(not t.https)
       assert_eq(t.host, "localhost")
       assert_eq(t.port, 4318)
       assert_eq(t.path, "/v1/traces")
-      assert_eq(t.service, "orders")
+      assert_eq(t.o.service, "orders")
     }
     none -> panic("should be read")
   }
-  match observe.target_of("https://otlp.example.com/", "orders") {
+  match observe.target_of("https://otlp.example.com/", observe.options("orders")) {
     some(t) -> {
       assert(t.https)
       assert_eq(t.port, 443)
@@ -268,7 +268,7 @@ fn test_an_endpoint_is_read() {
     }
     none -> panic("should be read")
   }
-  match observe.target_of("http://collector/custom/v1/traces", "orders") {
+  match observe.target_of("http://collector/custom/v1/traces", observe.options("orders")) {
     some(t) -> {
       assert_eq(t.port, 80)
       assert_eq(t.path, "/custom/v1/traces")
@@ -279,7 +279,7 @@ fn test_an_endpoint_is_read() {
 
 fn test_bad_endpoints_are_refused() {
   for url in ["localhost:4318", "ftp://x", "http://:4318", "http://host:0", "http://host:99999", "http://host:port"] {
-    match observe.target_of(url, "orders") {
+    match observe.target_of(url, observe.options("orders")) {
       some(_) -> panic("should be refused: {url}")
       none -> {}
     }
@@ -315,7 +315,9 @@ fn test_no_tracing_means_flush_has_nothing_to_wait_for() {
 // ---------------------------------------------------------------- OTLP JSON
 
 fn test_spans_are_written_as_otlp_json() {
-  let t = observe.Target(false, "localhost", 4318, "/v1/traces", "orders", [], ["deployment.environment", "prod", "service.name", "ignored"], "")
+  var o = observe.options("orders")
+  o.resource = ["deployment.environment", "prod", "service.name", "ignored"]
+  let t = observe.Target(false, "localhost", 4318, "/v1/traces", o)
   let root = observe.Span("GET /orders/\{id}", "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", "", 2, 1000, ["http.route", "s", "/orders/\{id}", "http.response.status_code", "i", "200"], true, true)
   let inner = observe.Span("say \"hi\"", "4bf92f3577b34da6a3ce929d0e0e4736", "1111111111111111", "00f067aa0ba902b7", 1, 1500, [], true, false)
   let text = observe.otlp_json(t, [observe.Done(root, 2000, false, ""), observe.Done(inner, 1800, true, "card declined")])

@@ -20,10 +20,10 @@
   pass along.
 */
 
-import crypto
 import env
 import http
 import json
+import math
 import net
 import process
 import time
@@ -267,7 +267,7 @@ fn known_help(name: String) -> String {
     "http_server_requests_total" -> "HTTP requests answered, by method, route and status."
     "http_server_request_duration_seconds" -> "Time to answer an HTTP request, in seconds."
     "observe_spans_exported_total" -> "Spans the collector received."
-    "observe_spans_dropped_total" -> "Spans dropped after three tries, by the last reason."
+    "observe_spans_dropped_total" -> "Spans not sent, by why."
     _ -> ""
   }
 }
@@ -530,22 +530,61 @@ type Done {
 // What the exporter process receives.
 enum Export {
   Add(done: Done)
+  // Answer on `reply` once every span added before this has been sent.
   Flush(reply: Channel[Bool])
+  // From the sender: it's done with the last batch (`ok`: it arrived).
+  Sent(ok: Bool)
+  // Flush, then stop: later spans aren't sent.
+  Shutdown(reply: Channel[Bool])
 }
 
-// Where spans go: an OTLP/HTTP endpoint (JSON), and who sends them.
-type Target {
-  https: Bool
-  host: String
-  port: Int
-  path: String
+/*
+  How spans are sent. observe.options(service) gives the defaults (those of
+  OpenTelemetry's own SDKs); change what you need, then pass it to
+  observe.trace_with:
+
+    var o = observe.options("orders")
+    o.max_queue = 10000
+    observe.trace_with("http://collector:4318", o)
+*/
+type Options {
   service: String
   // name, value, name, value: extra request headers (an API key).
   headers: List[String]
   // name, value: resource attributes beyond service.name.
   resource: List[String]
-  // A CA certificate file for https (""; the system's).
+  // A CA certificate file for https ("": the system's).
   ca_file: String
+  // The longest one request to the collector may take.
+  timeout_ms: Int
+  // The longest a span waits before its batch goes.
+  delay_ms: Int
+  // The longest one batch may take, its retries included.
+  export_timeout_ms: Int
+  // Spans waiting to be sent, at most: past it, new ones are dropped
+  // (and counted), so a collector that's away can't fill the memory.
+  max_queue: Int
+  // Spans in one request, at most.
+  max_batch: Int
+  // A retry waits this long first, then half as long again each time, up
+  // to retry_max_ms (each time 50% more or less, at random, so many
+  // programs don't all retry at once).
+  retry_first_ms: Int
+  retry_max_ms: Int
+}
+
+// The defaults, as OpenTelemetry's SDKs have them.
+fn options(service: String) -> Options {
+  Options(service, [], [], "", 10000, 5000, 30000, 2048, 512, 5000, 30000)
+}
+
+// Where spans go: an OTLP/HTTP endpoint, and how.
+type Target {
+  https: Bool
+  host: String
+  port: Int
+  path: String
+  o: Options
 }
 
 // W3C trace context, as it comes in a `traceparent` header.
@@ -586,7 +625,12 @@ fn key_ratio() -> String {
   false if the address isn't one.
 */
 fn trace_to(endpoint: String, service: String) -> Bool {
-  match target_of(endpoint, service) {
+  trace_with(endpoint, options(service))
+}
+
+// The same, with your own options (see observe.options).
+fn trace_with(endpoint: String, o: Options) -> Bool {
+  match target_of(endpoint, o) {
     some(t) -> {
       start_exporter(t)
       true
@@ -596,38 +640,50 @@ fn trace_to(endpoint: String, service: String) -> Bool {
 }
 
 /*
-  The same, from OpenTelemetry's standard environment variables:
-  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT (or OTEL_EXPORTER_OTLP_ENDPOINT, plus
-  /v1/traces), OTEL_SERVICE_NAME, OTEL_RESOURCE_ATTRIBUTES,
-  OTEL_EXPORTER_OTLP_HEADERS, OTEL_EXPORTER_OTLP_CERTIFICATE and
-  OTEL_TRACES_SAMPLER_ARG. false (and no tracing) when no endpoint is set
-  or OTEL_SDK_DISABLED is true.
+  The same, from OpenTelemetry's standard environment variables (see the
+  README for the list). false (and no tracing) when no endpoint is set or
+  OTEL_SDK_DISABLED is true.
 */
 fn trace_from_env() -> Bool {
   if (env.get("OTEL_SDK_DISABLED") ?? "").lower() == "true" {
     return false
   }
-  let service = env.get("OTEL_SERVICE_NAME") ?? "unknown_service"
   let traces = env.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") ?? ""
   let base = env.get("OTEL_EXPORTER_OTLP_ENDPOINT") ?? ""
   let endpoint = if traces != "" { traces } else if base != "" { with_traces_path(base) } else { "" }
   if endpoint == "" {
     return false
   }
-  match target_of(endpoint, service) {
-    some(found) -> {
-      var t = found
-      t.headers = pairs(env.get("OTEL_EXPORTER_OTLP_TRACES_HEADERS") ?? env.get("OTEL_EXPORTER_OTLP_HEADERS") ?? "")
-      t.resource = pairs(env.get("OTEL_RESOURCE_ATTRIBUTES") ?? "")
-      t.ca_file = env.get("OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE") ?? env.get("OTEL_EXPORTER_OTLP_CERTIFICATE") ?? ""
-      match (env.get("OTEL_TRACES_SAMPLER_ARG") ?? "").to_float() {
-        some(r) -> sample(r)
-        none -> {}
-      }
-      start_exporter(t)
-      true
-    }
-    none -> false
+  var o = options(env.get("OTEL_SERVICE_NAME") ?? "unknown_service")
+  o.headers = pairs(env.get("OTEL_EXPORTER_OTLP_TRACES_HEADERS") ?? env.get("OTEL_EXPORTER_OTLP_HEADERS") ?? "")
+  o.resource = pairs(env.get("OTEL_RESOURCE_ATTRIBUTES") ?? "")
+  o.ca_file = env.get("OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE") ?? env.get("OTEL_EXPORTER_OTLP_CERTIFICATE") ?? ""
+  o.timeout_ms = env_ms("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", env_ms("OTEL_EXPORTER_OTLP_TIMEOUT", o.timeout_ms))
+  o.delay_ms = env_ms("OTEL_BSP_SCHEDULE_DELAY", o.delay_ms)
+  o.export_timeout_ms = env_ms("OTEL_BSP_EXPORT_TIMEOUT", o.export_timeout_ms)
+  o.max_queue = env_count("OTEL_BSP_MAX_QUEUE_SIZE", o.max_queue)
+  o.max_batch = env_count("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", o.max_batch)
+  match (env.get("OTEL_TRACES_SAMPLER_ARG") ?? "").to_float() {
+    some(r) -> sample(r)
+    none -> {}
+  }
+  trace_with(endpoint, o)
+}
+
+// A time in milliseconds from the environment, or `fallback` when it's
+// unset or not a number of 0 or more (as OpenTelemetry's SDKs do).
+fn env_ms(name: String, fallback: Int) -> Int {
+  match (env.get(name) ?? "").trim().to_int() {
+    some(n) -> if n >= 0 { n } else { fallback }
+    none -> fallback
+  }
+}
+
+// A count from the environment, or `fallback` unless it's 1 or more.
+fn env_count(name: String, fallback: Int) -> Int {
+  match (env.get(name) ?? "").trim().to_int() {
+    some(n) -> if n >= 1 { n } else { fallback }
+    none -> fallback
   }
 }
 
@@ -653,7 +709,7 @@ fn with_traces_path(base: String) -> String {
 }
 
 // "http://collector:4318/v1/traces" -> where to connect, and what to ask.
-fn target_of(endpoint: String, service: String) -> Target? {
+fn target_of(endpoint: String, o: Options) -> Target? {
   let url = with_traces_path(endpoint)
   var https = false
   var rest = ""
@@ -680,7 +736,12 @@ fn target_of(endpoint: String, service: String) -> Target? {
   if host == "" or port <= 0 or port > 65535 {
     return none
   }
-  Target(https, host, port, path, service, [], [], "")
+  // A batch can't be larger than the queue.
+  var fixed = o
+  if fixed.max_batch > fixed.max_queue {
+    fixed.max_batch = fixed.max_queue
+  }
+  Target(https, host, port, path, fixed)
 }
 
 // "a=1, b=two" -> ["a", "1", "b", "two"] (OpenTelemetry's lists of pairs).
@@ -709,55 +770,158 @@ fn start_exporter(t: Target) {
 
 /*
   Sends every span ended so far to the collector now, and waits for its
-  answer: call it before a program ends, or spans of its last second are
-  lost. true if they all arrived (or there's no tracing). It returns as
-  soon as the collector answers or refuses; only a collector that stops
-  answering midway makes it wait, at most a minute (three tries).
+  answer: call it before a program ends, or spans of its last seconds are
+  lost. true if they all arrived (or there's no tracing). Waits at most a
+  minute; observe.flush_within(ms) chooses.
 */
 fn flush() -> Bool {
+  flush_within(60000)
+}
+
+fn flush_within(ms: Int) -> Bool {
+  ask_exporter(ms, false)
+}
+
+/*
+  Flushes, then stops sending spans: the ones that end afterwards are
+  dropped. For the end of a program, or before trace_to with another
+  collector.
+*/
+fn shutdown() -> Bool {
+  ask_exporter(60000, true)
+}
+
+fn ask_exporter(ms: Int, stop: Bool) -> Bool {
   if not running("observe.exporter") {
     return true
   }
   let reply: Channel[Bool] = channel(1)
   let inbox: Channel[Export] = channel_named("observe.spans")
-  inbox.send(Flush(reply))
-  reply.receive_within(60000) ?? false
+  inbox.send(if stop { Shutdown(reply) } else { Flush(reply) })
+  reply.receive_within(ms) ?? false
 }
 
-// The exporter: collects spans and sends them in batches of up to 512, at
-// most a second after the first one of a batch ended.
+// Someone waiting for a flush (or a shutdown, `stop`).
+type Waiter {
+  reply: Channel[Bool]
+  stop: Bool
+}
+
+/*
+  The exporter: collects spans into a queue and hands them to the sender
+  in batches, when a batch is full or its oldest span has waited
+  delay_ms. It never waits on the network itself (the sender does), so it
+  keeps taking spans while a batch is being sent, and drops the ones past
+  max_queue: a collector that's slow or away costs a bounded amount of
+  memory, never a growing one.
+*/
 fn exporter(t: Target) {
   let inbox: Channel[Export] = channel_named("observe.spans")
-  var batch: List[Done] = []
-  var since = 0
+  let work: Channel[List[Done]] = channel()
+  spawn sender(t, work)
+  var queue: List[Done] = []
+  var oldest = 0
+  var busy = false
+  var full = 0
+  var waiters: List[Waiter] = []
+  var all_ok = true
+  var stopping = false
   while true {
-    let next = if batch.len() == 0 { inbox.receive() } else { inbox.receive_within(max(1, since + 1000 - time.now_ms())) }
+    // A batch, when one is due and the sender is free.
+    if not busy and queue.len() > 0 {
+      let now = time.now_ms()
+      if waiters.len() > 0 or queue.len() >= t.o.max_batch or now >= oldest + t.o.delay_ms {
+        let n = if queue.len() < t.o.max_batch { queue.len() } else { t.o.max_batch }
+        var batch: List[Done] = []
+        var rest: List[Done] = []
+        var i = 0
+        for d in queue {
+          if i < n {
+            batch.push(d)
+          } else {
+            rest.push(d)
+          }
+          i += 1
+        }
+        work.send(batch)
+        busy = true
+        queue = rest
+        oldest = now
+      }
+    }
+
+    // Spans dropped because the queue was full: counted once per turn,
+    // not once each, so a flood of them costs the registry little.
+    if full > 0 {
+      count_with("observe_spans_dropped_total", ["reason", "queue full"], full)
+      full = 0
+    }
+
+    // Flushes are done once the sender is idle: a flush sends every batch
+    // at once, so the queue is empty by then.
+    if not busy and waiters.len() > 0 {
+      var done_stop = false
+      for w in waiters {
+        done_stop = done_stop or w.stop
+      }
+      // Shutting down: give up the name before answering, so a span that
+      // ends once shutdown() has returned finds no exporter, and isn't sent.
+      if done_stop {
+        process.unregister("observe.exporter")
+        work.close()
+      }
+      for w in waiters {
+        w.reply.send(all_ok)
+      }
+      if done_stop {
+        return
+      }
+      waiters = []
+      all_ok = true
+    }
+
+    // Wait for spans, the sender, or the next batch's time.
+    let next = if busy or queue.len() == 0 { inbox.receive() } else { inbox.receive_within(max(1, oldest + t.o.delay_ms - time.now_ms())) }
     match next {
       some(m) -> {
         match m {
           Add(d) -> {
-            if batch.len() == 0 {
-              since = time.now_ms()
-            }
-            batch.push(d)
-            if batch.len() >= 512 {
-              deliver(t, batch)
-              batch = []
+            if stopping {
+              // Shutting down: dropped.
+            } else if queue.len() >= t.o.max_queue {
+              full += 1
+            } else {
+              if queue.len() == 0 {
+                oldest = time.now_ms()
+              }
+              queue.push(d)
             }
           }
-          Flush(reply) -> {
-            let ok = batch.len() == 0 or deliver(t, batch)
-            batch = []
-            reply.send(ok)
+          Flush(reply) -> waiters.push(Waiter(reply, false))
+          Sent(ok) -> {
+            busy = false
+            if not ok {
+              all_ok = false
+            }
+          }
+          Shutdown(reply) -> {
+            stopping = true
+            waiters.push(Waiter(reply, true))
           }
         }
       }
-      none -> {
-        if batch.len() > 0 {
-          deliver(t, batch)
-          batch = []
-        }
-      }
+      none -> {}
+    }
+  }
+}
+
+// The sender: sends each batch it's given, then tells the exporter.
+fn sender(t: Target, work: Channel[List[Done]]) {
+  let inbox: Channel[Export] = channel_named("observe.spans")
+  while true {
+    match work.receive() {
+      some(batch) -> inbox.send(Sent(deliver(t, batch)))
+      none -> return
     }
   }
 }
@@ -766,82 +930,212 @@ fn max(a: Int, b: Int) -> Int {
   if a > b { a } else { b }
 }
 
-// Sends a batch: up to 3 tries, 200 ms then 1 s apart, so a collector
-// that restarts or a connection that breaks loses nothing. Counted in
-// observe_spans_exported_total, or observe_spans_dropped_total with the
-// last reason: a program never stops or slows down because its collector
-// is away.
-fn deliver(t: Target, batch: List[Done]) -> Bool {
-  let body = otlp_json(t, batch)
-  var why = post(t, body)
-  var tries = 1
-  while why != "" and tries < 3 {
-    time.sleep(if tries == 1 { 200 } else { 1000 })
-    why = post(t, body)
-    tries += 1
-  }
-  if why == "" {
-    count_with("observe_spans_exported_total", [], batch.len())
-    return true
-  }
-  count_with("observe_spans_dropped_total", ["reason", why], batch.len())
-  false
+fn min(a: Int, b: Int) -> Int {
+  if a < b { a } else { b }
 }
 
-// One POST to the collector: "" when it answered 2xx, else why not.
-fn post(t: Target, body: String) -> String {
+// The collector's answer to one request.
+type Answer {
+  // The HTTP status; 0 when there was no HTTP answer.
+  code: Int
+  // Why it failed, for observe_spans_dropped_total ("" when it didn't).
+  why: String
+  // Retry-After, in ms (-1: none given).
+  retry_after_ms: Int
+  body: String
+}
+
+/*
+  Sends a batch, retrying as OTLP says: a connection that fails or breaks,
+  and HTTP 429, 502, 503 and 504, are tried again, after Retry-After if the
+  collector gives one, else after a growing, jittered wait; any other
+  error drops the batch at once (sending it again would fail the same
+  way). All tries together take at most export_timeout_ms. Counted in
+  observe_spans_exported_total, or observe_spans_dropped_total with the
+  last reason: a program never stops or slows down because its collector
+  is away.
+*/
+fn deliver(t: Target, batch: List[Done]) -> Bool {
+  let body = otlp_json(t, batch)
+  let started = time.now_ms()
+  var wait = t.o.retry_first_ms
+  while true {
+    let a = post(t, body)
+    if a.why == "" {
+      let rejected = rejected_spans(a.body)
+      if rejected > 0 {
+        count_with("observe_spans_dropped_total", ["reason", "rejected by the collector"], rejected)
+      }
+      count_with("observe_spans_exported_total", [], batch.len() - rejected)
+      return rejected == 0
+    }
+    let pause = if a.retry_after_ms >= 0 { a.retry_after_ms } else { jitter(wait) }
+    if not retryable(a) or time.now_ms() + pause - started > t.o.export_timeout_ms {
+      count_with("observe_spans_dropped_total", ["reason", a.why], batch.len())
+      return false
+    }
+    time.sleep(pause)
+    wait = min(wait + wait / 2, t.o.retry_max_ms)
+  }
+}
+
+// Worth sending again: no answer, or an HTTP status OTLP calls temporary.
+fn retryable(a: Answer) -> Bool {
+  a.code == 0 or a.code == 429 or a.code == 502 or a.code == 503 or a.code == 504
+}
+
+// `ms`, 50% more or less at random (as OpenTelemetry's exporters wait).
+fn jitter(ms: Int) -> Int {
+  let half = ms / 2
+  ms - half + math.random_int(0, 2 * half)
+}
+
+// The collector's partial success: how many spans it refused (0 when it
+// took them all, or didn't say).
+type Partial {
+  partialSuccess: Rejected?
+}
+
+type Rejected {
+  rejectedSpans: String?
+}
+
+type PartialNumber {
+  partialSuccess: RejectedNumber
+}
+
+type RejectedNumber {
+  rejectedSpans: Int?
+}
+
+fn rejected_spans(body: String) -> Int {
+  // OTLP's JSON writes 64-bit counts as text ("3"), some servers as numbers.
+  let as_text: Partial? = json.decode(body)
+  match as_text {
+    some(p) -> {
+      match p.partialSuccess {
+        some(r) -> return (r.rejectedSpans ?? "0").to_int() ?? 0
+        none -> return 0
+      }
+    }
+    none -> {}
+  }
+  let as_number: PartialNumber? = json.decode(body)
+  match as_number {
+    some(p) -> p.partialSuccess.rejectedSpans ?? 0
+    none -> 0
+  }
+}
+
+// One POST to the collector, within timeout_ms.
+fn post(t: Target, body: String) -> Answer {
   var head = "POST {t.path} HTTP/1.1\r\nHost: {t.host}:{t.port}\r\nContent-Type: application/json\r\nContent-Length: {body.len()}\r\nConnection: close\r\nUser-Agent: binx-observe/0.1.0\r\n"
   var i = 0
-  while i + 1 < t.headers.len() {
-    head = head + "{t.headers[i]}: {t.headers[i + 1]}\r\n"
+  while i + 1 < t.o.headers.len() {
+    head = head + "{t.o.headers[i]}: {t.o.headers[i + 1]}\r\n"
     i += 2
   }
   let request = head + "\r\n" + body
-  let answer = if t.https { exchange_tls(t, request) } else { exchange(t, request) }
-  if answer.starts_with("!") {
-    return answer.slice(1, answer.len())
-  }
-  let code = status_code(answer)
-  if code >= 200 and code < 300 {
-    return ""
-  }
-  if code == 0 { "no answer" } else { "HTTP {code}" }
-}
-
-// Writes the request and reads the answer until its status line is
-// complete (it may come in pieces). "!why" when it can't connect.
-fn exchange(t: Target, request: String) -> String {
-  let c = net.connect_within(t.host, t.port, 5000) catch e {
-    return "!can't connect"
-  }
-  // A write that fails shows up as no answer below.
-  let _ = c.write(request)
-  var answer = ""
-  while not answer.contains("\r\n") {
-    match c.read_within(10000) {
-      some(part) -> answer = answer + part
-      none -> break
+  let deadline = time.now_ms() + t.o.timeout_ms
+  if t.https {
+    let attempt = if t.o.ca_file == "" { tls.connect(t.host, t.port) } else { tls.connect_with(t.host, t.port, t.o.ca_file) }
+    let c = attempt catch e {
+      return Answer(0, "can't connect with TLS", -1, "")
     }
+    // A write that fails shows up as no answer.
+    let _ = c.write(request)
+    let a = answer_of(fn(ms: Int) => c.read_within(ms), deadline)
+    c.close()
+    return a
   }
-  c.close()
-  answer
-}
-
-fn exchange_tls(t: Target, request: String) -> String {
-  let attempt = if t.ca_file == "" { tls.connect(t.host, t.port) } else { tls.connect_with(t.host, t.port, t.ca_file) }
-  let c = attempt catch e {
-    return "!can't connect with TLS"
+  let c = net.connect_within(t.host, t.port, t.o.timeout_ms) catch e {
+    return Answer(0, "can't connect", -1, "")
   }
   let _ = c.write(request)
-  var answer = ""
-  while not answer.contains("\r\n") {
-    match c.read_within(10000) {
-      some(part) -> answer = answer + part
-      none -> break
+  let a = answer_of(fn(ms: Int) => c.read_within(ms), deadline)
+  c.close()
+  a
+}
+
+/*
+  Reads an HTTP answer with `read` (which waits at most the ms it's given),
+  until its body is complete or the connection closes. An answer still
+  incomplete at `deadline` is no answer (as in Go's exporter): the batch
+  is tried again.
+*/
+fn answer_of(read: fn(Int) -> String?, deadline: Int) -> Answer {
+  var data = ""
+  var whole = false
+  var late = false
+  while not whole and not late {
+    let left = deadline - time.now_ms()
+    if left <= 0 {
+      // Data kept coming, but not all of it in time.
+      late = true
+    } else {
+      match read(left) {
+        some(part) -> {
+          data = data + part
+          whole = answer_complete(data)
+        }
+        none -> {
+          // Closed (the end of an answer without Content-Length), or no
+          // more data in time.
+          late = time.now_ms() >= deadline
+          break
+        }
+      }
     }
   }
-  c.close()
-  answer
+  let code = status_code(data)
+  let split = data.find("\r\n\r\n") ?? -1
+  let head = if split >= 0 { data.slice(0, split) } else { "" }
+  // Whole: every byte Content-Length announced came, or, without one, the
+  // collector closed the connection after its head (the end of such an
+  // answer). Anything less was cut short.
+  let ended = whole or not late and split >= 0 and header_of(head, "content-length") == ""
+  if code == 0 or not ended {
+    return Answer(0, "no answer", -1, "")
+  }
+  let body = if split + 4 <= data.len() { data.slice(split + 4, data.len()) } else { "" }
+  let why = if code >= 200 and code < 300 { "" } else { "HTTP {code}" }
+  Answer(code, why, retry_after(head), body)
+}
+
+// The head and the whole body (by Content-Length) have arrived.
+fn answer_complete(data: String) -> Bool {
+  match data.find("\r\n\r\n") {
+    some(split) -> {
+      let size = header_of(data.slice(0, split), "content-length").to_int() ?? -1
+      size >= 0 and data.len() - split - 4 >= size
+    }
+    none -> false
+  }
+}
+
+// A header's value in an HTTP head ("" when it's not there), by its name
+// in lower case.
+fn header_of(head: String, name: String) -> String {
+  for line in head.split("\r\n") {
+    match line.find(":") {
+      some(i) -> {
+        if line.slice(0, i).trim().lower() == name {
+          return line.slice(i + 1, line.len()).trim()
+        }
+      }
+      none -> {}
+    }
+  }
+  ""
+}
+
+// Retry-After in ms: its number of seconds (-1 when there's none, or it's
+// a date, which collectors don't send).
+fn retry_after(head: String) -> Int {
+  match header_of(head, "retry-after").to_int() {
+    some(s) -> if s >= 0 { s * 1000 } else { -1 }
+    none -> -1
+  }
 }
 
 // "HTTP/1.1 200 OK..." -> 200; 0 if it isn't an HTTP answer.
@@ -860,11 +1154,11 @@ fn status_code(answer: String) -> Int {
 // A batch as OTLP/HTTP's JSON: one resource (the service), one scope (this
 // package), its spans.
 fn otlp_json(t: Target, batch: List[Done]) -> String {
-  var resource = attribute("service.name", "s", t.service) + "," + attribute("telemetry.sdk.name", "s", "observe") + "," + attribute("telemetry.sdk.language", "s", "binx") + "," + attribute("telemetry.sdk.version", "s", "0.1.0")
+  var resource = attribute("service.name", "s", t.o.service) + "," + attribute("telemetry.sdk.name", "s", "observe") + "," + attribute("telemetry.sdk.language", "s", "binx") + "," + attribute("telemetry.sdk.version", "s", "0.1.0")
   var i = 0
-  while i + 1 < t.resource.len() {
-    if t.resource[i] != "service.name" {
-      resource = resource + "," + attribute(t.resource[i], "s", t.resource[i + 1])
+  while i + 1 < t.o.resource.len() {
+    if t.o.resource[i] != "service.name" {
+      resource = resource + "," + attribute(t.o.resource[i], "s", t.o.resource[i + 1])
     }
     i += 2
   }
@@ -1024,10 +1318,29 @@ fn from_hex(h: String) -> Int {
   n
 }
 
-// A random id of `bytes` bytes, in lower-case hex, never all zeros.
+// A random id of 8 or 16 bytes, in lower-case hex, never all zeros. From
+// math.random, as OpenTelemetry's SDKs use a fast generator: ids must be
+// unique, not secret. Under a seed they're the same in every run, so a
+// replayed test samples the same traces.
 fn new_id(bytes: Int) -> String {
-  let id = crypto.random_bytes(bytes).hex()
+  var id = hex64(math.random_int(-9223372036854775807 - 1, 9223372036854775807))
+  if bytes == 16 {
+    id = id + hex64(math.random_int(-9223372036854775807 - 1, 9223372036854775807))
+  }
   if all_zeros(id) { new_id(bytes) } else { id }
+}
+
+// The 64 bits of `x` as 16 lower-case hex digits.
+fn hex64(x: Int) -> String {
+  let digits = "0123456789abcdef"
+  var out = ""
+  var shift = 60
+  while shift >= 0 {
+    let d = (x >> shift) & 15
+    out = out + digits.slice(d, d + 1)
+    shift -= 4
+  }
+  out
 }
 
 // ---------------------------------------------------------------- trace context
