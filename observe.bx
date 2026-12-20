@@ -778,7 +778,7 @@ fn unregister(name: String) {
   The exemplar for a value counted now: the current trace and span, if the
   trace is sampled (one that isn't sent would lead nowhere).
 */
-fn exemplar_now(value: Float) -> Exemplar {
+private fn exemplar_now(value: Float) -> Exemplar {
   let none_yet = no_exemplar()
   let trace = process.get(key_trace()) ?? ""
   let span = process.get(key_span()) ?? ""
@@ -810,7 +810,7 @@ fn metrics_proto() -> Bytes {
   reply.receive() ?? pb_empty()
 }
 
-fn scrape(open: Bool) -> String {
+private fn scrape(open: Bool) -> String {
   let reply: Channel[String] = channel(1)
   Scrape(reply, open).send()
   reply.receive() ?? ""
@@ -838,7 +838,7 @@ fn metrics(req: http.Request) -> http.Response {
 }
 
 // "gzip", "deflate, gzip;q=1.0" accept it; "gzip;q=0" refuses it.
-fn accepts_gzip(header: String) -> Bool {
+private fn accepts_gzip(header: String) -> Bool {
   for part in header.split(",") {
     let fields = part.split(";")
     if fields[0].trim().lower() != "gzip" {
@@ -879,7 +879,7 @@ fn serve_metrics_on(port: Int) {
 // ---------------------------------------------------------------- the registry
 
 // Is a process registered under this name running?
-fn running(name: String) -> Bool {
+private fn running(name: String) -> Bool {
   match process.named(name) {
     some(_) -> true
     none -> false
@@ -892,13 +892,13 @@ fn running(name: String) -> Bool {
   new one leaves before doing anything. The name is given by the caller,
   right after `spawn`, so no second one can start meanwhile.
 */
-fn start_once(name: String, body: fn()) {
+private fn start_once(name: String, body: fn()) {
   let go: Channel[Bool] = channel(1)
   let p = spawn run_if(go, body)
   go.send(process.register(p, name))
 }
 
-fn run_if(go: Channel[Bool], body: fn()) {
+private fn run_if(go: Channel[Bool], body: fn()) {
   if go.receive() ?? false {
     body()
   }
@@ -1251,7 +1251,7 @@ type Watcher {
 }
 
 // The registry: the one process that holds every metric.
-fn registry() {
+private fn registry() {
   let inbox: Channel[Metric] = channel_named("observe.metrics")
   var r = Registry({}, [], {}, {}, time.now_ms())
   for m in inbox {
@@ -1267,7 +1267,7 @@ fn registry() {
 
 // Increasing limits, without a last +Inf (the +Inf bucket is always
 // there); none if they don't increase.
-fn valid_bounds(bounds: List[Float]) -> List[Float]? {
+private fn valid_bounds(bounds: List[Float]) -> List[Float]? {
   var out: List[Float] = []
   var i = 0
   while i < bounds.len() {
@@ -1284,13 +1284,13 @@ fn valid_bounds(bounds: List[Float]) -> List[Float]? {
   out
 }
 
-fn new_family(kind: String) -> Family {
+private fn new_family(kind: String) -> Family {
   Family(kind, "", default_buckets(), false, Goals([], [], 600_000, 5), no_native(), [], {})
 }
 
 // A new family; the package's own metrics come with their HELP text, and
 // body sizes with buckets from 100 bytes to 100 MB.
-fn fresh(name: String, kind: String) -> Family {
+private fn fresh(name: String, kind: String) -> Family {
   var f = new_family(kind)
   f.help = known_help(name)
   if name.ends_with("_body_size_bytes") and name.starts_with("http_server_") {
@@ -1304,7 +1304,7 @@ fn fresh(name: String, kind: String) -> Family {
 }
 
 // The HELP text of the metrics this package makes itself.
-fn known_help(name: String) -> String {
+private fn known_help(name: String) -> String {
   match name {
     "http_server_requests_total" -> "HTTP requests answered, by method, route and status."
     "http_server_request_duration_seconds" -> "Time to answer an HTTP request, in seconds."
@@ -1323,12 +1323,12 @@ fn known_help(name: String) -> String {
   }
 }
 
-fn no_exemplar() -> Exemplar {
+private fn no_exemplar() -> Exemplar {
   Exemplar("", "", 0.0, 0)
 }
 
 // The label name that would clash with the kind's own (`le`, `quantile`).
-fn reserved(kind: String) -> String {
+private fn reserved(kind: String) -> String {
   match kind {
     "histogram" -> "le"
     "summary" -> "quantile"
@@ -1375,16 +1375,16 @@ type Sample {
   delta: Float
 }
 
-fn new_stream() -> Stream {
+private fn new_stream() -> Stream {
   Stream(0.0, [], [], true)
 }
 
-fn buffer_size() -> Int {
+private fn buffer_size() -> Int {
   500
 }
 
 // Sorted, smallest first (merge sort).
-fn sort_floats(xs: List[Float]) -> List[Float] {
+private fn sort_floats(xs: List[Float]) -> List[Float] {
   if xs.len() < 2 {
     return xs
   }
@@ -1424,7 +1424,7 @@ fn sort_floats(xs: List[Float]) -> List[Float] {
   carries exemplars and ends with `# EOF`.
 */
 
-fn render_family(name: String, f: Family, open: Bool, now: Int) -> String {
+private fn render_family(name: String, f: Family, open: Bool, now: Int) -> String {
   // OpenMetrics names a counter without `_total`, and its sample with it.
   let family = if open and f.kind == "counter" and name.ends_with("_total") { name.slice(0, name.len() - 6) } else { name }
   var out = head_lines(family, f.help, f.kind, open)
@@ -1443,13 +1443,13 @@ fn render_family(name: String, f: Family, open: Bool, now: Int) -> String {
   out
 }
 
-fn render_watcher(name: String, w: Watcher, open: Bool) -> String {
+private fn render_watcher(name: String, w: Watcher, open: Bool) -> String {
   let read = w.read
   Plain(name, w.help, w.kind, [], read()).plain_text(open)
 }
 
 // `# HELP` (when there's a text) and `# TYPE`.
-fn head_lines(name: String, help: String, kind: String, open: Bool) -> String {
+private fn head_lines(name: String, help: String, kind: String, open: Bool) -> String {
   var out = ""
   if help != "" {
     let text = if open { escape_help(help).replace("\"", "\\\"") } else { escape_help(help) }
@@ -1462,7 +1462,7 @@ fn head_lines(name: String, help: String, kind: String, open: Bool) -> String {
 // A histogram's buckets are cumulative: each counts the values up to its
 // limit, and +Inf counts them all. A bucket's exemplar is the latest
 // value that fell in it.
-fn render_histogram(name: String, key: String, bounds: List[Float], s: Series, open: Bool) -> String {
+private fn render_histogram(name: String, key: String, bounds: List[Float], s: Series, open: Bool) -> String {
   var out = ""
   var total = 0
   var i = 0
@@ -1476,7 +1476,7 @@ fn render_histogram(name: String, key: String, bounds: List[Float], s: Series, o
   out + "{name}_count{key} {s.count}\n"
 }
 
-fn render_summary(name: String, key: String, g: Goals, series: Series, open: Bool, now: Int) -> String {
+private fn render_summary(name: String, key: String, g: Goals, series: Series, open: Bool, now: Int) -> String {
   var out = ""
   var s = series
   if g.quantiles.len() > 0 {
@@ -1492,7 +1492,7 @@ fn render_summary(name: String, key: String, g: Goals, series: Series, open: Boo
 
 // A number in the text format, or in OpenMetrics (where a whole number
 // is written with ".0", as Go does).
-fn value_text(x: Float, open: Bool) -> String {
+private fn value_text(x: Float, open: Bool) -> String {
   let n = number(x)
   if not open or n == "NaN" or n == "+Inf" or n == "-Inf" or n.contains(".") or n.contains("e") or n.contains("E") {
     return n
@@ -1526,7 +1526,7 @@ type Plain {
   operating system's view of it, from os.usage(), named as Go's and
   Rust's clients name them.
 */
-fn runtime_list() -> List[Plain] {
+private fn runtime_list() -> List[Plain] {
   let s = process.stats()
   let u = os.usage()
   var out: List[Plain] = []
@@ -1554,7 +1554,7 @@ fn runtime_list() -> List[Plain] {
   out
 }
 
-fn runtime_metrics(open: Bool) -> String {
+private fn runtime_metrics(open: Bool) -> String {
   var out = ""
   for p in runtime_list() {
     out = out + p.plain_text(open)
@@ -1566,7 +1566,7 @@ fn runtime_metrics(open: Bool) -> String {
 
 // A valid metric name: letters, digits, `_` and `:`, not starting with a
 // digit. Anything else becomes `_` (`http.requests` -> `http_requests`).
-fn metric_name(name: String) -> String {
+private fn metric_name(name: String) -> String {
   clean(name, true)
 }
 
@@ -1575,7 +1575,7 @@ fn metric_name(name: String) -> String {
   Prometheus's own, so one `_` goes; `reserved` (`le` on a histogram,
   `quantile` on a summary) gets a `_` in front, so it can't clash.
 */
-fn label_name(name: String, reserved: String) -> String {
+private fn label_name(name: String, reserved: String) -> String {
   var n = clean(name, false)
   while n.starts_with("__") {
     n = n.slice(1, n.len())
@@ -1586,7 +1586,7 @@ fn label_name(name: String, reserved: String) -> String {
   n
 }
 
-fn clean(name: String, colon: Bool) -> String {
+private fn clean(name: String, colon: Bool) -> String {
   if name == "" {
     return "_"
   }
@@ -1603,7 +1603,7 @@ fn clean(name: String, colon: Bool) -> String {
 }
 
 // `["city", "montreal"]` -> `{city="montreal"}`; no labels -> "".
-fn label_text(labels: List[String], reserved: String) -> String {
+private fn label_text(labels: List[String], reserved: String) -> String {
   let pairs = label_pairs(labels, reserved)
   if pairs.len() == 0 {
     return ""
@@ -1625,7 +1625,7 @@ fn label_text(labels: List[String], reserved: String) -> String {
   left out, and so is a name given a second time (Prometheus refuses a
   series with a label twice).
 */
-fn label_pairs(labels: List[String], reserved: String) -> List[String] {
+private fn label_pairs(labels: List[String], reserved: String) -> List[String] {
   var out: List[String] = []
   var seen: Map[String, Bool] = {}
   var i = 0
@@ -1642,7 +1642,7 @@ fn label_pairs(labels: List[String], reserved: String) -> List[String] {
 }
 
 // Rendered labels back to pairs: `{a="1",b="x\"y"}` -> ["a", "1", "b", "x\"y"].
-fn pairs_of_key(key: String) -> List[String] {
+private fn pairs_of_key(key: String) -> List[String] {
   var out: List[String] = []
   var i = 1
   while i < key.len() - 1 {
@@ -1668,7 +1668,7 @@ fn pairs_of_key(key: String) -> List[String] {
 }
 
 // Adds one label to rendered labels (a histogram bucket's `le`).
-fn with_label(key: String, name: String, value: String) -> String {
+private fn with_label(key: String, name: String, value: String) -> String {
   if key == "" {
     return "\{{name}=\"{value}\"}"
   }
@@ -1676,18 +1676,18 @@ fn with_label(key: String, name: String, value: String) -> String {
 }
 
 // A label value: `\`, `"` and line breaks escaped.
-fn escape_value(v: String) -> String {
+private fn escape_value(v: String) -> String {
   v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
 }
 
 // HELP text: `\` and line breaks escaped.
-fn escape_help(v: String) -> String {
+private fn escape_help(v: String) -> String {
   v.replace("\\", "\\\\").replace("\n", "\\n")
 }
 
 // A number as Prometheus writes it: whole numbers without ".0", +Inf, -Inf
 // and NaN by name.
-fn number(x: Float) -> String {
+private fn number(x: Float) -> String {
   if x.is_nan() {
     return "NaN"
   }
@@ -1786,16 +1786,16 @@ fn native_with(name: String, factor: Float, zero_threshold: Float, max_buckets: 
 
 // Go's default: 2^-128, small enough that only 0 (and what is too small
 // to matter) goes there.
-fn default_zero_threshold() -> Float {
+private fn default_zero_threshold() -> Float {
   2.938735877055719e-39
 }
 
-fn no_native() -> NativeOpts {
+private fn no_native() -> NativeOpts {
   NativeOpts(false, 0, 0.0, 0, 0, 0.0)
 }
 
 // The most precise schema whose buckets grow by at most `factor`.
-fn pick_schema(factor: Float) -> Int {
+private fn pick_schema(factor: Float) -> Int {
   let f = math.log2(math.log2(factor)).floor()
   if f <= -8.0 {
     return 8
@@ -1807,7 +1807,7 @@ fn pick_schema(factor: Float) -> Int {
 }
 
 // 2^(i / 2^schema - 1), for i from 0: the limits within [0.5, 1).
-fn schema_bounds(schema: Int) -> List[Float] {
+private fn schema_bounds(schema: Int) -> List[Float] {
   var out: List[Float] = []
   if schema <= 0 {
     return out
@@ -1822,7 +1822,7 @@ fn schema_bounds(schema: Int) -> List[Float] {
 }
 
 // `x` (above 0, finite) as frac * 2^exp, frac in [0.5, 1): C's frexp.
-fn frexp(x: Float) -> Frexp {
+private fn frexp(x: Float) -> Frexp {
   var v = x
   var shift = 0
   // Below the smallest normal number, scaled up first (by 2^54).
@@ -1836,7 +1836,7 @@ fn frexp(x: Float) -> Frexp {
 
 // The bucket of `a` (above the zero threshold), as Go finds it. Infinity
 // goes one bucket above the largest number's.
-fn bucket_key(a: Float, st: NativeState) -> Int {
+private fn bucket_key(a: Float, st: NativeState) -> Int {
   let largest = 1.7976931348623157e308
   if a > largest {
     return bucket_key(largest, st) + 1
@@ -1865,12 +1865,12 @@ fn bucket_key(a: Float, st: NativeState) -> Int {
 }
 
 // The upper limit of bucket `key`.
-fn upper_bound(key: Int, schema: Int) -> Float {
+private fn upper_bound(key: Int, schema: Int) -> Float {
   math.pow(2.0, key.to_float() * math.pow(2.0, (-schema).to_float()))
 }
 
 // The last `n` exemplars, the newest last.
-fn latest(xs: List[Exemplar], ex: Exemplar, n: Int) -> List[Exemplar] {
+private fn latest(xs: List[Exemplar], ex: Exemplar, n: Int) -> List[Exemplar] {
   var out: List[Exemplar] = []
   var i = if xs.len() >= n { xs.len() - n + 1 } else { 0 }
   while i < xs.len() {
@@ -1889,7 +1889,7 @@ fn latest(xs: List[Exemplar], ex: Exemplar, n: Int) -> List[Exemplar] {
 */
 
 // The smallest key (the bucket closest to 0), or the largest Int if none.
-fn first_key(m: Map[Int, Int]) -> Int {
+private fn first_key(m: Map[Int, Int]) -> Int {
   var least = 9223372036854775807
   for k in m.keys() {
     if k < least {
@@ -1899,7 +1899,7 @@ fn first_key(m: Map[Int, Int]) -> Int {
   least
 }
 
-fn merged(m: Map[Int, Int]) -> Map[Int, Int] {
+private fn merged(m: Map[Int, Int]) -> Map[Int, Int] {
   var out: Map[Int, Int] = {}
   for k in m.keys() {
     let half = if k > 0 { (k + 1) / 2 } else { -((-k) / 2) }
@@ -1909,7 +1909,7 @@ fn merged(m: Map[Int, Int]) -> Map[Int, Int] {
 }
 
 // Sorted, smallest first (merge sort).
-fn sort_ints(xs: List[Int]) -> List[Int] {
+private fn sort_ints(xs: List[Int]) -> List[Int] {
   if xs.len() < 2 {
     return xs
   }
@@ -1949,12 +1949,12 @@ fn sort_ints(xs: List[Int]) -> List[Int] {
   Prometheus asks for it first when native histograms are on.
 */
 
-fn delimited(message: Bytes) -> Bytes {
+private fn delimited(message: Bytes) -> Bytes {
   pb_varint(message.len()) + message
 }
 
 // MetricFamily's type: COUNTER 0, GAUGE 1, SUMMARY 2, UNTYPED 3, HISTOGRAM 4.
-fn type_number(kind: String) -> Int {
+private fn type_number(kind: String) -> Int {
   match kind {
     "counter" -> 0
     "gauge" -> 1
@@ -1964,7 +1964,7 @@ fn type_number(kind: String) -> Int {
   }
 }
 
-fn family_head(name: String, help: String, kind: String) -> Bytes {
+private fn family_head(name: String, help: String, kind: String) -> Bytes {
   var out = pb_string(1, name)
   if help != "" {
     out = out + pb_string(2, help)
@@ -1974,11 +1974,11 @@ fn family_head(name: String, help: String, kind: String) -> Bytes {
 
 // A counter's or gauge's value, in its field (an untyped metric never
 // has one: its first use gives it a kind).
-fn simple_value(kind: String, v: Float) -> Bytes {
+private fn simple_value(kind: String, v: Float) -> Bytes {
   pb_message(if kind == "counter" { 3 } else { 2 }, pb_double(1, v))
 }
 
-fn family_proto(name: String, f: Family, now: Int) -> Bytes {
+private fn family_proto(name: String, f: Family, now: Int) -> Bytes {
   var out = family_head(name, f.help, f.kind)
   for key in f.series.keys() {
     let s = f.series[key] ?? f.new_series()
@@ -1994,7 +1994,7 @@ fn family_proto(name: String, f: Family, now: Int) -> Bytes {
   out
 }
 
-fn label_pairs_proto(pairs: List[String]) -> Bytes {
+private fn label_pairs_proto(pairs: List[String]) -> Bytes {
   var out = pb_empty()
   var i = 0
   while i + 1 < pairs.len() {
@@ -2004,12 +2004,12 @@ fn label_pairs_proto(pairs: List[String]) -> Bytes {
   out
 }
 
-fn timestamp_proto(ms: Int) -> Bytes {
+private fn timestamp_proto(ms: Int) -> Bytes {
   pb_uint(1, ms / 1000) + pb_uint(2, (ms % 1000) * 1_000_000)
 }
 
 // An exemplar in `field` (nothing without one).
-fn exemplar_field(field: Int, ex: Exemplar) -> Bytes {
+private fn exemplar_field(field: Int, ex: Exemplar) -> Bytes {
   if ex.trace_id == "" {
     return pb_empty()
   }
@@ -2021,7 +2021,7 @@ fn exemplar_field(field: Int, ex: Exemplar) -> Bytes {
   each other (a gap of up to 2 is filled with empty buckets), and each
   count as its difference from the previous one.
 */
-fn spans_proto(m: Map[Int, Int], span_field: Int, delta_field: Int) -> Bytes {
+private fn spans_proto(m: Map[Int, Int], span_field: Int, delta_field: Int) -> Bytes {
   let keys = sort_ints(m.keys())
   if keys.len() == 0 {
     return pb_empty()
@@ -2063,12 +2063,12 @@ fn spans_proto(m: Map[Int, Int], span_field: Int, delta_field: Int) -> Bytes {
 }
 
 // A double (wire type 1).
-fn pb_double(field: Int, x: Float) -> Bytes {
+private fn pb_double(field: Int, x: Float) -> Bytes {
   pb_fixed64(field, float_bits(x))
 }
 
 // A signed number, zigzag-encoded (sint32, sint64).
-fn pb_sint(field: Int, n: Int) -> Bytes {
+private fn pb_sint(field: Int, n: Int) -> Bytes {
   pb_key(field, 0) + pb_varint((n << 1) ^ (n >> 63))
 }
 
@@ -2097,7 +2097,7 @@ fn push_delete(gateway: String, job: String, grouping: List[String]) -> ! {
   push_as("DELETE", gateway, job, grouping)
 }
 
-fn push_as(method: String, gateway: String, job: String, grouping: List[String]) -> ! {
+private fn push_as(method: String, gateway: String, job: String, grouping: List[String]) -> ! {
   if job == "" {
     return Invalid("the Pushgateway needs a job name")
   }
@@ -2139,7 +2139,7 @@ fn push_as(method: String, gateway: String, job: String, grouping: List[String])
   One value in a Pushgateway address: `/value`, escaped; a value with a
   `/` (or empty) goes in base64, as `@base64/...`, as Go's client does.
 */
-fn group_part(value: String) -> String {
+private fn group_part(value: String) -> String {
   if value == "" {
     return "@base64/="
   }
@@ -2150,7 +2150,7 @@ fn group_part(value: String) -> String {
 }
 
 // Percent-escapes everything but letters, digits and `-._~`.
-fn path_escape(v: String) -> String {
+private fn path_escape(v: String) -> String {
   let hex = "0123456789ABCDEF"
   var out = ""
   var i = 0
@@ -3143,40 +3143,40 @@ type Context {
 }
 
 // The process values this package uses (see process.put).
-fn key_trace() -> String {
+private fn key_trace() -> String {
   "observe.trace"
 }
 
-fn key_span() -> String {
+private fn key_span() -> String {
   "observe.span"
 }
 
-fn key_sampled() -> String {
+private fn key_sampled() -> String {
   "observe.sampled"
 }
 
-fn key_state() -> String {
+private fn key_state() -> String {
   "observe.tracestate"
 }
 
-fn key_ratio() -> String {
+private fn key_ratio() -> String {
   "observe.ratio"
 }
 
-fn key_sampler() -> String {
+private fn key_sampler() -> String {
   "observe.sampler"
 }
 
 // The current span's id, when it came from another service.
-fn key_remote() -> String {
+private fn key_remote() -> String {
   "observe.remote"
 }
 
-fn key_baggage() -> String {
+private fn key_baggage() -> String {
   "observe.baggage"
 }
 
-fn key_propagators() -> String {
+private fn key_propagators() -> String {
   "observe.propagators"
 }
 
@@ -3276,7 +3276,7 @@ fn options_from_env() -> Options {
 }
 
 // The value after `key` in a name, value, name, value list.
-fn value_of(pairs: List[String], key: String) -> String? {
+private fn value_of(pairs: List[String], key: String) -> String? {
   var i = 0
   while i + 1 < pairs.len() {
     if pairs[i] == key {
@@ -3289,7 +3289,7 @@ fn value_of(pairs: List[String], key: String) -> String? {
 
 // A time in milliseconds from the environment, or `fallback` when it's
 // unset or not a number of 0 or more (as OpenTelemetry's SDKs do).
-fn env_ms(name: String, fallback: Int) -> Int {
+private fn env_ms(name: String, fallback: Int) -> Int {
   match (env.get(name) ?? "").trim().to_int() {
     some(n) -> if n >= 0 { n } else { fallback }
     none -> fallback
@@ -3297,7 +3297,7 @@ fn env_ms(name: String, fallback: Int) -> Int {
 }
 
 // A count from the environment, or `fallback` unless it's 1 or more.
-fn env_count(name: String, fallback: Int) -> Int {
+private fn env_count(name: String, fallback: Int) -> Int {
   match (env.get(name) ?? "").trim().to_int() {
     some(n) -> if n >= 1 { n } else { fallback }
     none -> fallback
@@ -3345,7 +3345,7 @@ fn sampler(name: String, ratio: Float) -> Bool {
   Should a span be kept? `parent` is the parent's choice (none for a new
   trace, or a caller that left it open, as B3 can).
 */
-fn decide(trace_id: String, parent: Bool?) -> Bool {
+private fn decide(trace_id: String, parent: Bool?) -> Bool {
   let name = process.get(key_sampler()) ?? "parentbased_always_on"
   if name.starts_with("parentbased_") {
     match parent {
@@ -3364,13 +3364,13 @@ fn decide(trace_id: String, parent: Bool?) -> Bool {
 }
 
 // The endpoint's /v1/traces, unless it already ends there.
-fn with_traces_path(base: String) -> String {
+private fn with_traces_path(base: String) -> String {
   with_signal_path(base, "traces")
 }
 
 // The endpoint's /v1/<signal> (OTEL_EXPORTER_OTLP_ENDPOINT's rule), unless
 // it already ends there.
-fn with_signal_path(base: String, signal: String) -> String {
+private fn with_signal_path(base: String, signal: String) -> String {
   if base.ends_with("/v1/{signal}") {
     return base
   }
@@ -3381,12 +3381,12 @@ fn with_signal_path(base: String, signal: String) -> String {
 }
 
 // "http://collector:4318/v1/traces" -> where to connect, and what to ask.
-fn target_of(endpoint: String, o: Options) -> Target? {
+private fn target_of(endpoint: String, o: Options) -> Target? {
   signal_target(endpoint, o, "traces")
 }
 
 // The same, for one signal: "traces", "metrics" or "logs".
-fn signal_target(endpoint: String, o: Options, signal: String) -> Target? {
+private fn signal_target(endpoint: String, o: Options, signal: String) -> Target? {
   match url_target(with_signal_path(endpoint, signal), o) {
     some(t) -> {
       // A batch can't be larger than the queue.
@@ -3403,7 +3403,7 @@ fn signal_target(endpoint: String, o: Options, signal: String) -> Target? {
 
 // The names one signal's exporter goes by: its process, its mailbox, and
 // what its counters count.
-fn exporter_name(signal: String) -> String {
+private fn exporter_name(signal: String) -> String {
   match signal {
     "logs" -> "observe.log_exporter"
     "metrics" -> "observe.metric_exporter"
@@ -3411,12 +3411,12 @@ fn exporter_name(signal: String) -> String {
   }
 }
 
-fn inbox_name(signal: String) -> String {
+private fn inbox_name(signal: String) -> String {
   if signal == "logs" { "observe.logs" } else { "observe.spans" }
 }
 
 // observe_spans_exported_total, observe_log_records_dropped_total...
-fn counted(signal: String, what: String) -> String {
+private fn counted(signal: String, what: String) -> String {
   let unit = match signal {
     "logs" -> "log_records"
     "metrics" -> "metric_points"
@@ -3426,7 +3426,7 @@ fn counted(signal: String, what: String) -> String {
 }
 
 // "https://host:port/path" -> where to connect, and the path to ask for.
-fn url_target(url: String, o: Options) -> Target? {
+private fn url_target(url: String, o: Options) -> Target? {
   var https = false
   var rest = ""
   if url.starts_with("https://") {
@@ -3456,7 +3456,7 @@ fn url_target(url: String, o: Options) -> Target? {
 }
 
 // "a=1, b=two" -> ["a", "1", "b", "two"] (OpenTelemetry's lists of pairs).
-fn pairs(text: String) -> List[String] {
+private fn pairs(text: String) -> List[String] {
   var out: List[String] = []
   for part in text.split(",") {
     match part.find("=") {
@@ -3516,11 +3516,11 @@ fn from_env() -> Bool {
   traces or metrics or logs
 }
 
-fn ask_exporter(ms: Int, stop: Bool) -> Bool {
+private fn ask_exporter(ms: Int, stop: Bool) -> Bool {
   ask_signal(ms, stop, "traces")
 }
 
-fn ask_signal(ms: Int, stop: Bool, signal: String) -> Bool {
+private fn ask_signal(ms: Int, stop: Bool, signal: String) -> Bool {
   if not running(exporter_name(signal)) {
     return true
   }
@@ -3545,11 +3545,11 @@ type Waiter {
   memory, never a growing one.
 */
 
-fn max(a: Int, b: Int) -> Int {
+private fn max(a: Int, b: Int) -> Int {
   if a > b { a } else { b }
 }
 
-fn min(a: Int, b: Int) -> Int {
+private fn min(a: Int, b: Int) -> Int {
   if a < b { a } else { b }
 }
 
@@ -3588,7 +3588,7 @@ type Answer {
 */
 
 // `ms`, 50% more or less at random (as OpenTelemetry's exporters wait).
-fn jitter(ms: Int) -> Int {
+private fn jitter(ms: Int) -> Int {
   let half = ms / 2
   ms - half + math.random_int(0, 2 * half)
 }
@@ -3615,7 +3615,7 @@ type RejectedNumber {
   rejectedLogRecords: Int?
 }
 
-fn rejected_of(body: String) -> Int {
+private fn rejected_of(body: String) -> Int {
   // OTLP's JSON writes 64-bit counts as text ("3"), some servers as numbers.
   let as_text: Partial? = json.decode(body)
   match as_text {
@@ -3635,7 +3635,7 @@ fn rejected_of(body: String) -> Int {
   }
 }
 
-fn count_text(n: String?) -> Int {
+private fn count_text(n: String?) -> Int {
   (n ?? "0").to_int() ?? 0
 }
 
@@ -3651,7 +3651,7 @@ fn count_text(n: String?) -> Int {
   incomplete at `deadline` is no answer (as in Go's exporter): the batch
   is tried again.
 */
-fn answer_of(read: fn(Int) -> Bytes?, deadline: Int) -> Answer {
+private fn answer_of(read: fn(Int) -> Bytes?, deadline: Int) -> Answer {
   var data = pb_empty()
   var whole = false
   var late = false
@@ -3691,7 +3691,7 @@ fn answer_of(read: fn(Int) -> Bytes?, deadline: Int) -> Answer {
 }
 
 // The head and the whole body (by Content-Length) have arrived.
-fn answer_complete(data: Bytes) -> Bool {
+private fn answer_complete(data: Bytes) -> Bool {
   match data.find("\r\n\r\n".to_bytes()) {
     some(split) -> {
       let head = data.slice(0, split).to_string() ?? ""
@@ -3704,7 +3704,7 @@ fn answer_complete(data: Bytes) -> Bool {
 
 // A header's value in an HTTP head ("" when it's not there), by its name
 // in lower case.
-fn chunks_of(a: List[String], b: List[String]) -> List[String] {
+private fn chunks_of(a: List[String], b: List[String]) -> List[String] {
   var out = a
   for x in b {
     out.push(x)
@@ -3712,7 +3712,7 @@ fn chunks_of(a: List[String], b: List[String]) -> List[String] {
   out
 }
 
-fn header_of(head: String, name: String) -> String {
+private fn header_of(head: String, name: String) -> String {
   for line in head.split("\r\n") {
     match line.find(":") {
       some(i) -> {
@@ -3728,7 +3728,7 @@ fn header_of(head: String, name: String) -> String {
 
 // Retry-After in ms: its number of seconds (-1 when there's none, or it's
 // a date, which collectors don't send).
-fn retry_after(head: String) -> Int {
+private fn retry_after(head: String) -> Int {
   match header_of(head, "retry-after").to_int() {
     some(s) -> if s >= 0 { s * 1000 } else { -1 }
     none -> -1
@@ -3736,7 +3736,7 @@ fn retry_after(head: String) -> Int {
 }
 
 // "HTTP/1.1 200 OK..." -> 200; 0 if it isn't an HTTP answer.
-fn status_code(answer: String) -> Int {
+private fn status_code(answer: String) -> Int {
   if not answer.starts_with("HTTP/") {
     return 0
   }
@@ -3754,12 +3754,12 @@ fn status_code(answer: String) -> Int {
   detectors name it, then your attributes (which win over detected ones).
 */
 
-fn base_name(path: String) -> String {
+private fn base_name(path: String) -> String {
   let parts = path.split("/")
   parts[parts.len() - 1]
 }
 
-fn dropped_json(name: String, n: Int) -> String {
+private fn dropped_json(name: String, n: Int) -> String {
   if n > 0 { ',"' + name + '":' + "{n}" } else { "" }
 }
 
@@ -3775,7 +3775,7 @@ type Encoded {
   limit) the rest are dropped and counted; text longer than `length`
   characters (-1: no limit) is cut.
 */
-fn attributes_json(attrs: List[Attribute], count: Int, length: Int) -> Encoded {
+private fn attributes_json(attrs: List[Attribute], count: Int, length: Int) -> Encoded {
   let l = limit_attrs(attrs, count)
   var out = ""
   for a in l.kept {
@@ -3795,7 +3795,7 @@ type Limited {
 
 // A name set again keeps its last value, in its first place; past `count`
 // names (-1: no limit) the rest are dropped.
-fn limit_attrs(attrs: List[Attribute], count: Int) -> Limited {
+private fn limit_attrs(attrs: List[Attribute], count: Int) -> Limited {
   var kept: List[Attribute] = []
   var dropped = 0
   for a in attrs {
@@ -3818,7 +3818,7 @@ fn limit_attrs(attrs: List[Attribute], count: Int) -> Limited {
   Limited(kept, dropped)
 }
 
-fn scalar_json(kind: String, v: String, length: Int) -> String {
+private fn scalar_json(kind: String, v: String, length: Int) -> String {
   if kind == "i" {
     return '{"intValue":"' + v + '"}'
   }
@@ -3835,7 +3835,7 @@ fn scalar_json(kind: String, v: String, length: Int) -> String {
 
 // The first `length` characters of `v` (-1: all of it), never cutting one
 // in the middle.
-fn cut(v: String, length: Int) -> String {
+private fn cut(v: String, length: Int) -> String {
   if length < 0 or v.len() <= length {
     return v
   }
@@ -3864,7 +3864,7 @@ fn cut(v: String, length: Int) -> String {
 */
 
 // Repeated KeyValue in field `field`.
-fn pb_attrs(field: Int, attrs: List[Attribute], length: Int) -> Bytes {
+private fn pb_attrs(field: Int, attrs: List[Attribute], length: Int) -> Bytes {
   var out = pb_empty()
   for a in attrs {
     out = out + pb_message(field, pb_string(1, a.key) + pb_message(2, a.any_value(length)))
@@ -3872,7 +3872,7 @@ fn pb_attrs(field: Int, attrs: List[Attribute], length: Int) -> Bytes {
   out
 }
 
-fn scalar_proto(kind: String, v: String, length: Int) -> Bytes {
+private fn scalar_proto(kind: String, v: String, length: Int) -> Bytes {
   if kind == "i" {
     return pb_key(3, 0) + pb_varint(v.to_int() ?? 0)
   }
@@ -3893,7 +3893,7 @@ fn scalar_proto(kind: String, v: String, length: Int) -> Bytes {
   Multiplying or dividing by 2 is exact, so finding the exponent this way
   loses nothing.
 */
-fn float_bits(x: Float) -> Int {
+private fn float_bits(x: Float) -> Int {
   if x.is_nan() {
     return 9221120237041090560
   }
@@ -3922,17 +3922,17 @@ fn float_bits(x: Float) -> Int {
   sign | (e + 1023) << 52 | (((m - 1.0) * 4503599627370496.0).to_int() ?? 0)
 }
 
-fn pb_empty() -> Bytes {
+private fn pb_empty() -> Bytes {
   "".to_bytes()
 }
 
-fn pb_list(bytes: List[Int]) -> Bytes {
+private fn pb_list(bytes: List[Int]) -> Bytes {
   Bytes.from_list(bytes) ?? pb_empty()
 }
 
 // A varint: 7 bits a byte, lowest first; a negative Int takes ten bytes,
 // as protobuf's int64 does.
-fn pb_varint(n: Int) -> Bytes {
+private fn pb_varint(n: Int) -> Bytes {
   var out: List[Int] = []
   var v = n
   while true {
@@ -3950,12 +3950,12 @@ fn pb_varint(n: Int) -> Bytes {
 
 // A field's key: its number and wire type (0 varint, 1 64-bit, 2 length,
 // 5 32-bit).
-fn pb_key(field: Int, wire: Int) -> Bytes {
+private fn pb_key(field: Int, wire: Int) -> Bytes {
   pb_varint(field << 3 | wire)
 }
 
 // `size` bytes of `n`, least significant first.
-fn pb_le(n: Int, size: Int) -> Bytes {
+private fn pb_le(n: Int, size: Int) -> Bytes {
   var out: List[Int] = []
   for i in 0..size {
     out.push((n >> (8 * i)) & 255)
@@ -3964,30 +3964,30 @@ fn pb_le(n: Int, size: Int) -> Bytes {
 }
 
 // An embedded message (or bytes) in field `field`.
-fn pb_message(field: Int, data: Bytes) -> Bytes {
+private fn pb_message(field: Int, data: Bytes) -> Bytes {
   pb_key(field, 2) + pb_varint(data.len()) + data
 }
 
 // A text field; empty text is left out, as proto3 does.
-fn pb_string(field: Int, s: String) -> Bytes {
+private fn pb_string(field: Int, s: String) -> Bytes {
   if s == "" { pb_empty() } else { pb_message(field, s.to_bytes()) }
 }
 
 // A whole-number field; 0 is left out.
-fn pb_uint(field: Int, n: Int) -> Bytes {
+private fn pb_uint(field: Int, n: Int) -> Bytes {
   if n == 0 { pb_empty() } else { pb_key(field, 0) + pb_varint(n) }
 }
 
-fn pb_fixed64(field: Int, n: Int) -> Bytes {
+private fn pb_fixed64(field: Int, n: Int) -> Bytes {
   pb_key(field, 1) + pb_le(n, 8)
 }
 
-fn pb_fixed32(field: Int, n: Int) -> Bytes {
+private fn pb_fixed32(field: Int, n: Int) -> Bytes {
   pb_key(field, 5) + pb_le(n, 4)
 }
 
 // An id, from its hex, as bytes.
-fn pb_id(field: Int, hex: String) -> Bytes {
+private fn pb_id(field: Int, hex: String) -> Bytes {
   var out: List[Int] = []
   var i = 0
   while i + 1 < hex.len() {
@@ -4002,7 +4002,7 @@ fn pb_id(field: Int, hex: String) -> Bytes {
   (partial_success), and in it field 1 (rejected_spans, rejected_data_points
   or rejected_log_records). 0 for anything it can't read.
 */
-fn rejected_of_proto(body: Bytes) -> Int {
+private fn rejected_of_proto(body: Bytes) -> Int {
   match pb_field(body, 1) {
     some(partial) -> {
       match pb_field(partial, 1) {
@@ -4020,7 +4020,7 @@ type PbRead {
   next: Int
 }
 
-fn pb_read_varint(b: Bytes, at: Int) -> PbRead {
+private fn pb_read_varint(b: Bytes, at: Int) -> PbRead {
   var v = 0
   var shift = 0
   var i = at
@@ -4041,7 +4041,7 @@ fn pb_read_varint(b: Bytes, at: Int) -> PbRead {
   length-delimited field's data (the last one, if it's there several
   times). none if it isn't there or the message is broken.
 */
-fn pb_field(msg: Bytes, field: Int) -> Bytes? {
+private fn pb_field(msg: Bytes, field: Int) -> Bytes? {
   let all = pb_fields(msg, field)
   if all.len() == 0 { none } else { all[all.len() - 1] }
 }
@@ -4050,7 +4050,7 @@ fn pb_field(msg: Bytes, field: Int) -> Bytes? {
   Every occurrence of field `field` in a message, in order. None at all if
   the message is broken.
 */
-fn pb_fields(msg: Bytes, field: Int) -> List[Bytes] {
+private fn pb_fields(msg: Bytes, field: Int) -> List[Bytes] {
   var found: List[Bytes] = []
   var at = 0
   while at < msg.len() {
@@ -4095,7 +4095,7 @@ fn pb_fields(msg: Bytes, field: Int) -> List[Bytes] {
   and goaway, and HPACK to read the answer's headers.
 */
 
-fn grpc_path(signal: String) -> String {
+private fn grpc_path(signal: String) -> String {
   match signal {
     "metrics" -> "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export"
     "logs" -> "/opentelemetry.proto.collector.logs.v1.LogsService/Export"
@@ -4104,7 +4104,7 @@ fn grpc_path(signal: String) -> String {
 }
 
 // gRPC's status codes, by number, for observe_spans_dropped_total.
-fn grpc_code_name(n: Int) -> String {
+private fn grpc_code_name(n: Int) -> String {
   let names = ["OK", "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED", "NOT_FOUND", "ALREADY_EXISTS",
     "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION", "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED",
     "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED"]
@@ -4113,24 +4113,24 @@ fn grpc_code_name(n: Int) -> String {
 
 // A gRPC failure becomes an Answer with code 1000 + its status, so the
 // retry rules can tell them from HTTP's.
-fn grpc_retryable(code: Int, retry_after_ms: Int) -> Bool {
+private fn grpc_retryable(code: Int, retry_after_ms: Int) -> Bool {
   // CANCELLED, DEADLINE_EXCEEDED, ABORTED, OUT_OF_RANGE, UNAVAILABLE,
   // DATA_LOSS; RESOURCE_EXHAUSTED only when the server says when to retry.
   code == 1001 or code == 1004 or code == 1010 or code == 1011 or code == 1014 or code == 1015 or code == 1008 and retry_after_ms >= 0
 }
 
 // One HTTP/2 frame: length, type, flags, stream, payload.
-fn h2_frame(kind: Int, flags: Int, stream: Int, payload: Bytes) -> Bytes {
+private fn h2_frame(kind: Int, flags: Int, stream: Int, payload: Bytes) -> Bytes {
   let n = payload.len()
   pb_list([(n >> 16) & 255, (n >> 8) & 255, n & 255, kind, flags, (stream >> 24) & 127, (stream >> 16) & 255, (stream >> 8) & 255, stream & 255]) + payload
 }
 
-fn be32(n: Int) -> Bytes {
+private fn be32(n: Int) -> Bytes {
   pb_list([(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255])
 }
 
 // HPACK's integer with an n-bit prefix, after the `first` bits.
-fn hp_int(value: Int, prefix: Int, first: Int) -> Bytes {
+private fn hp_int(value: Int, prefix: Int, first: Int) -> Bytes {
   let top = (1 << prefix) - 1
   if value < top {
     return pb_list([first | value])
@@ -4146,18 +4146,18 @@ fn hp_int(value: Int, prefix: Int, first: Int) -> Bytes {
 }
 
 // A string as HPACK sends it, without Huffman.
-fn hp_str(s: String) -> Bytes {
+private fn hp_str(s: String) -> Bytes {
   let b = s.to_bytes()
   hp_int(b.len(), 7, 0) + b
 }
 
 // A header by the static table's index for its name, not indexed.
-fn hp_named(index: Int, value: String) -> Bytes {
+private fn hp_named(index: Int, value: String) -> Bytes {
   hp_int(index, 4, 0) + hp_str(value)
 }
 
 // A header with a new name, not indexed.
-fn hp_new(name: String, value: String) -> Bytes {
+private fn hp_new(name: String, value: String) -> Bytes {
   pb_list([0]) + hp_str(name) + hp_str(value)
 }
 
@@ -4204,12 +4204,12 @@ type Hpack {
   }
 }
 
-fn hpack() -> Hpack {
+private fn hpack() -> Hpack {
   Hpack(hp_static(), [], [], 0, 0, 4096)
 }
 
 // HPACK's static table (RFC 7541, appendix A): name, value, name, value...
-fn hp_static() -> List[String] {
+private fn hp_static() -> List[String] {
   [
     ":authority", "",
     ":method", "GET",
@@ -4277,7 +4277,7 @@ fn hp_static() -> List[String] {
 
 // The length of each byte's Huffman code (RFC 7541, appendix B). The code
 // is canonical: the codes themselves follow from the lengths.
-fn huffman_lengths() -> List[Int] {
+private fn huffman_lengths() -> List[Int] {
   [
     13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
     28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
@@ -4428,7 +4428,7 @@ type Huffman {
   }
 }
 
-fn huffman() -> Huffman {
+private fn huffman() -> Huffman {
   var symbols: List[Int] = []
   var first_code: List[Int] = []
   var first_index: List[Int] = []
@@ -4453,7 +4453,7 @@ fn huffman() -> Huffman {
 
 // A number read from a header block, and where the next byte is (-1:
 // broken).
-fn hp_read_int(b: Bytes, at: Int, prefix: Int) -> PbRead {
+private fn hp_read_int(b: Bytes, at: Int, prefix: Int) -> PbRead {
   if at >= b.len() {
     return PbRead(0, -1)
   }
@@ -4500,7 +4500,7 @@ type Decoded {
 
 // Reads until `buf` has `need` bytes; none if the connection ends first or
 // the deadline passes.
-fn fill(buf: Bytes, need: Int, read: fn(Int) -> Bytes?, deadline: Int) -> Bytes? {
+private fn fill(buf: Bytes, need: Int, read: fn(Int) -> Bytes?, deadline: Int) -> Bytes? {
   var out = buf
   while out.len() < need {
     let left = deadline - time.now_ms()
@@ -4516,7 +4516,7 @@ fn fill(buf: Bytes, need: Int, read: fn(Int) -> Bytes?, deadline: Int) -> Bytes?
 }
 
 // What the call's headers, trailers and data come to.
-fn grpc_answer(status: Int, grpc: Int, message: String, details: String, data: Bytes) -> Answer {
+private fn grpc_answer(status: Int, grpc: Int, message: String, details: String, data: Bytes) -> Answer {
   if status != 200 {
     // Not gRPC's answer: a proxy's, or none at all.
     if status < 0 {
@@ -4545,7 +4545,7 @@ fn grpc_answer(status: Int, grpc: Int, message: String, details: String, data: B
   The delay in a google.rpc.RetryInfo inside grpc-status-details-bin (a
   google.rpc.Status, base64 without padding), in ms; -1 if there's none.
 */
-fn retry_info(details: String) -> Int {
+private fn retry_info(details: String) -> Int {
   var padded = details
   while padded.len() % 4 != 0 {
     padded = padded + "="
@@ -4598,7 +4598,7 @@ fn consumer_span(name: String) -> Span {
   start_span(name, 5)
 }
 
-fn start_span(name: String, kind: Int) -> Span {
+private fn start_span(name: String, kind: Int) -> Span {
   var root = false
   var sampled = true
   let trace = match process.get(key_trace()) {
@@ -4689,7 +4689,7 @@ fn bools(key: String, values: List[Bool]) -> Attribute {
 */
 
 // A failure's kind, by its name in BinX.
-fn kind_name(k: Failure) -> String {
+private fn kind_name(k: Failure) -> String {
   match k {
     NotFound -> "NotFound"
     Invalid -> "Invalid"
@@ -4715,7 +4715,7 @@ fn forget() {
 
 // Is a trace in the sampled share (traceidratio)? Decided from its id, so
 // every service that sees the trace decides the same way.
-fn keep(trace_id: String) -> Bool {
+private fn keep(trace_id: String) -> Bool {
   let ratio = (process.get(key_ratio()) ?? "1.0").to_float() ?? 1.0
   if ratio >= 1.0 {
     return true
@@ -4727,7 +4727,7 @@ fn keep(trace_id: String) -> Bool {
   n.to_float() < ratio * 72057594037927936.0
 }
 
-fn from_hex(h: String) -> Int {
+private fn from_hex(h: String) -> Int {
   var n = 0
   var i = 0
   while i < h.len() {
@@ -4743,7 +4743,7 @@ fn from_hex(h: String) -> Int {
 // math.random, as OpenTelemetry's SDKs use a fast generator: ids must be
 // unique, not secret. Under a seed they're the same in every run, so a
 // replayed test samples the same traces.
-fn new_id(bytes: Int) -> String {
+private fn new_id(bytes: Int) -> String {
   var id = hex64(math.random_int(-9223372036854775807 - 1, 9223372036854775807))
   if bytes == 16 {
     id = id + hex64(math.random_int(-9223372036854775807 - 1, 9223372036854775807))
@@ -4752,7 +4752,7 @@ fn new_id(bytes: Int) -> String {
 }
 
 // The 64 bits of `x` as 16 lower-case hex digits.
-fn hex64(x: Int) -> String {
+private fn hex64(x: Int) -> String {
   let digits = "0123456789abcdef"
   var out = ""
   var shift = 60
@@ -4844,7 +4844,7 @@ fn continue_from(headers: List[http.Header]) -> Bool {
 }
 
 // A header's value, the name in any case.
-fn header_in(headers: List[http.Header], name: String) -> String? {
+private fn header_in(headers: List[http.Header], name: String) -> String? {
   let want = name.lower()
   for h in headers {
     if h.name.lower() == want {
@@ -4856,7 +4856,7 @@ fn header_in(headers: List[http.Header], name: String) -> String? {
 
 // Takes the trace (and baggage) from headers read with `get`, in each
 // chosen format; a later one wins, as in OpenTelemetry's SDKs.
-fn extract(get: fn(String) -> String?) -> Bool {
+private fn extract(get: fn(String) -> String?) -> Bool {
   var found = false
   for p in chosen_propagators() {
     if p == "tracecontext" {
@@ -4927,7 +4927,7 @@ fn propagators(names: List[String]) -> Bool {
   ok
 }
 
-fn chosen_propagators() -> List[String] {
+private fn chosen_propagators() -> List[String] {
   let list = process.get(key_propagators()) ?? "tracecontext,baggage"
   if list == "none" {
     return []
@@ -4955,7 +4955,7 @@ type B3 {
   d>" and "-<parent span>". A 16-digit trace id is widened to 32, as the
   other formats have it. A header with only a sampling choice is ignored.
 */
-fn parse_b3(text: String) -> B3? {
+private fn parse_b3(text: String) -> B3? {
   let parts = text.trim().split("-")
   if parts.len() < 2 or parts.len() > 4 {
     return none
@@ -4971,7 +4971,7 @@ fn parse_b3(text: String) -> B3? {
 }
 
 // B3's several headers; X-B3-Flags: 1 (debug) means sampled.
-fn parse_b3_multi(trace: String, span: String, sampled: String, flags: String) -> B3? {
+private fn parse_b3_multi(trace: String, span: String, sampled: String, flags: String) -> B3? {
   let s = sampled.trim().lower()
   var choice = ""
   if flags.trim() == "1" or s == "1" or s == "true" {
@@ -4984,7 +4984,7 @@ fn parse_b3_multi(trace: String, span: String, sampled: String, flags: String) -
   b3_ids(trace.trim(), span.trim(), choice)
 }
 
-fn b3_sampled(s: String) -> String? {
+private fn b3_sampled(s: String) -> String? {
   if s == "1" or s == "d" {
     return "1"
   }
@@ -4994,7 +4994,7 @@ fn b3_sampled(s: String) -> String? {
   none
 }
 
-fn b3_ids(trace: String, span: String, sampled: String) -> B3? {
+private fn b3_ids(trace: String, span: String, sampled: String) -> B3? {
   let t = if trace.len() == 16 { "0000000000000000" + trace } else { trace }
   if not valid_id(t, 32) or not valid_id(span, 16) {
     return none
@@ -5003,7 +5003,7 @@ fn b3_ids(trace: String, span: String, sampled: String) -> B3? {
 }
 
 // Lower-case hex of this length, not all zeros.
-fn valid_id(s: String, len: Int) -> Bool {
+private fn valid_id(s: String, len: Int) -> Bool {
   s.len() == len and is_hex(s) and not all_zeros(s)
 }
 
@@ -5075,7 +5075,7 @@ fn remove_baggage(key: String) {
   }
 }
 
-fn current_baggage() -> List[String] {
+private fn current_baggage() -> List[String] {
   let b = process.get(key_baggage()) ?? ""
   if b == "" { [] } else { b.split(",") }
 }
@@ -5085,7 +5085,7 @@ fn current_baggage() -> List[String] {
   it's invalid, or past the limits (as Go's SDK: 180 entries, 8192 bytes,
   4096 per entry): then it's dropped whole. Entries keep their properties.
 */
-fn parse_baggage(header: String) -> List[String]? {
+private fn parse_baggage(header: String) -> List[String]? {
   var out: List[String] = []
   if header.trim() == "" {
     return out
@@ -5122,7 +5122,7 @@ fn parse_baggage(header: String) -> List[String]? {
   out
 }
 
-fn within_limits(members: List[String]) -> Bool {
+private fn within_limits(members: List[String]) -> Bool {
   if members.len() > 180 {
     return false
   }
@@ -5134,19 +5134,19 @@ fn within_limits(members: List[String]) -> Bool {
   members.join(",").len() <= 8192
 }
 
-fn member_key(m: String) -> String {
+private fn member_key(m: String) -> String {
   let kv = m.split(";")[0]
   kv.slice(0, kv.find("=") ?? kv.len())
 }
 
-fn member_value(m: String) -> String {
+private fn member_value(m: String) -> String {
   let kv = m.split(";")[0]
   let i = kv.find("=") ?? kv.len()
   percent_decode(kv.slice(i + 1, kv.len()))
 }
 
 // An HTTP token (RFC 9110): what baggage keys may be.
-fn is_token(s: String) -> Bool {
+private fn is_token(s: String) -> Bool {
   if s == "" {
     return false
   }
@@ -5163,7 +5163,7 @@ fn is_token(s: String) -> Bool {
 }
 
 // W3C baggage-octets: printable ASCII but space, ", comma, ; and \.
-fn baggage_value(s: String) -> Bool {
+private fn baggage_value(s: String) -> Bool {
   var i = 0
   while i < s.len() {
     let b = s.byte(i)
@@ -5177,7 +5177,7 @@ fn baggage_value(s: String) -> Bool {
 
 // Text as baggage (and OTLP header) values carry it: each byte that isn't
 // a plain baggage-octet, and %, as %XX.
-fn percent_encode(s: String) -> String {
+private fn percent_encode(s: String) -> String {
   let hex = "0123456789ABCDEF"
   var out = ""
   var i = 0
@@ -5195,7 +5195,7 @@ fn percent_encode(s: String) -> String {
 
 // %XX back to bytes. Text that would not be valid UTF-8 after it, or a
 // broken %, is kept as it came.
-fn percent_decode(s: String) -> String {
+private fn percent_decode(s: String) -> String {
   if not s.contains("%") {
     return s
   }
@@ -5215,7 +5215,7 @@ fn percent_decode(s: String) -> String {
 }
 
 // A hex digit's value (either case), or -1.
-fn hex_digit(b: Int) -> Int {
+private fn hex_digit(b: Int) -> Int {
   if b >= 48 and b <= 57 {
     return b - 48
   }
@@ -5233,7 +5233,7 @@ fn hex_digit(b: Int) -> Int {
   version's longer header is read by its first four fields, as the
   standard asks; version ff, upper-case hex and all-zero ids are refused.
 */
-fn parse_traceparent(text: String) -> Context? {
+private fn parse_traceparent(text: String) -> Context? {
   let h = text.trim()
   if h.len() < 55 {
     return none
@@ -5264,12 +5264,12 @@ fn parse_traceparent(text: String) -> Context? {
 }
 
 // Only "0"s (an invalid trace or span id).
-fn all_zeros(s: String) -> Bool {
+private fn all_zeros(s: String) -> Bool {
   s.replace("0", "") == ""
 }
 
 // Lower-case hex digits only (W3C trace context's rule).
-fn is_hex(s: String) -> Bool {
+private fn is_hex(s: String) -> Bool {
   var i = 0
   while i < s.len() {
     let b = s.byte(i)
@@ -5297,7 +5297,7 @@ fn wrap(app: fn(http.Request) -> http.Response) -> fn(http.Request) -> http.Resp
   }
 }
 
-fn handle(app: fn(http.Request) -> http.Response, req: http.Request) -> http.Response {
+private fn handle(app: fn(http.Request) -> http.Response, req: http.Request) -> http.Response {
   let started = time.now().ns
   let route = route_of(req.path)
   change_with("http_server_active_requests", ["method", req.method], 1.0)
@@ -5331,7 +5331,7 @@ fn handle(app: fn(http.Request) -> http.Response, req: http.Request) -> http.Res
   are counted together as /orders/{id} (a metric per order would make
   Prometheus run out of memory).
 */
-fn route_of(path: String) -> String {
+private fn route_of(path: String) -> String {
   var out = ""
   for part in path.split("/") {
     if part == "" {
@@ -5342,7 +5342,7 @@ fn route_of(path: String) -> String {
   if out == "" { "/" } else { out }
 }
 
-fn looks_like_id(part: String) -> Bool {
+private fn looks_like_id(part: String) -> Bool {
   match part.to_int() {
     some(_) -> return true
     none -> {}
@@ -5465,7 +5465,7 @@ type DbToken {
 }
 
 // The attribute, with the type the conventions give it.
-fn db_attribute(key: String, value: String) -> Attribute {
+private fn db_attribute(key: String, value: String) -> Attribute {
   if key == "server.port" or key == "db.response.returned_rows" {
     match value.to_int() {
       some(n) -> return int(key, n)
@@ -5518,7 +5518,7 @@ type LogRecord {
   as spans do. Without, each is printed as a line, as Go's slog prints:
   time=2026-12-19T14:07:05.123Z level=INFO msg="order shipped" city=montreal
 */
-fn log(level: String, message: String) {
+private fn log(level: String, message: String) {
   log_with(level, message, [])
 }
 
@@ -5567,11 +5567,11 @@ fn log_level(level: String) {
   process.put(key_log_level(), level.lower())
 }
 
-fn key_log_level() -> String {
+private fn key_log_level() -> String {
   "observe.log_level"
 }
 
-fn severity_of(level: String) -> Int {
+private fn severity_of(level: String) -> Int {
   match level.lower() {
     "trace" -> 1
     "debug" -> 5
@@ -5584,7 +5584,7 @@ fn severity_of(level: String) -> Int {
   }
 }
 
-fn severity_text(severity: Int, level: String) -> String {
+private fn severity_text(severity: Int, level: String) -> String {
   match severity {
     1 -> "TRACE"
     5 -> "DEBUG"
@@ -5598,7 +5598,7 @@ fn severity_text(severity: Int, level: String) -> String {
 
 // A value as logfmt writes it: quoted (as JSON quotes) when it's empty or
 // holds a space, a quote, = or a control character.
-fn logfmt(v: String) -> String {
+private fn logfmt(v: String) -> String {
   if v == "" {
     return '""'
   }
@@ -5613,7 +5613,7 @@ fn logfmt(v: String) -> String {
   v
 }
 
-fn logfmt_key(k: String) -> String {
+private fn logfmt_key(k: String) -> String {
   logfmt(k)
 }
 
@@ -5629,7 +5629,7 @@ fn logs_to(endpoint: String, service: String) -> Bool {
   logs_with(endpoint, o)
 }
 
-fn logs_with(endpoint: String, o: Options) -> Bool {
+private fn logs_with(endpoint: String, o: Options) -> Bool {
   match signal_target(endpoint, o, "logs") {
     some(t) -> {
       t.start_exporter()
@@ -5654,7 +5654,7 @@ fn logs_from_env() -> Bool {
   }
 }
 
-fn logs_options_from_env() -> Options {
+private fn logs_options_from_env() -> Options {
   var o = signal_options_from_env("LOGS")
   o.delay_ms = env_ms("OTEL_BLRP_SCHEDULE_DELAY", 1000)
   o.export_timeout_ms = env_ms("OTEL_BLRP_EXPORT_TIMEOUT", 30000)
@@ -5677,7 +5677,7 @@ fn flush_logs() -> Bool {
   the general one with /v1/<signal>. none when neither is set, the
   signal's exporter is "none", or the SDK is disabled.
 */
-fn signal_endpoint(signal: String) -> String? {
+private fn signal_endpoint(signal: String) -> String? {
   if (env.get("OTEL_SDK_DISABLED") ?? "").lower() == "true" {
     return none
   }
@@ -5701,7 +5701,7 @@ fn signal_endpoint(signal: String) -> String? {
   its own headers, certificate, timeout, protocol and compression, or
   the general ones.
 */
-fn signal_options_from_env(upper: String) -> Options {
+private fn signal_options_from_env(upper: String) -> Options {
   var o = options_from_env()
   o.headers = pairs(env.get("OTEL_EXPORTER_OTLP_{upper}_HEADERS") ?? env.get("OTEL_EXPORTER_OTLP_HEADERS") ?? "")
   o.ca_file = env.get("OTEL_EXPORTER_OTLP_{upper}_CERTIFICATE") ?? env.get("OTEL_EXPORTER_OTLP_CERTIFICATE") ?? ""
@@ -5782,7 +5782,7 @@ fn flush_metrics() -> Bool {
   ask_metrics(false)
 }
 
-fn ask_metrics(stop: Bool) -> Bool {
+private fn ask_metrics(stop: Bool) -> Bool {
   if not running(exporter_name("metrics")) {
     return true
   }
@@ -5838,11 +5838,11 @@ type OtlpPoint {
   exemplars: List[Exemplar]
 }
 
-fn point(labels: List[String], start_ms: Int, now: Int, value: Float) -> OtlpPoint {
+private fn point(labels: List[String], start_ms: Int, now: Int, value: Float) -> OtlpPoint {
   OtlpPoint(labels, start_ms * 1000000, now * 1000000, value, 0, 0.0, [], [], 0, 0, 0.0, 0, [], 0, [], [], [], [])
 }
 
-fn points_in(metrics: List[OtlpMetric]) -> Int {
+private fn points_in(metrics: List[OtlpMetric]) -> Int {
   var n = 0
   for m in metrics {
     n += m.points.len()
@@ -5859,15 +5859,15 @@ fn points_in(metrics: List[OtlpMetric]) -> Int {
 // Counters and histograms you update are sent as deltas under "delta" and
 // "lowmemory"; the ones read when sent (watched, the program's own) only
 // under "delta".
-fn delta_for(temporality: String, read_when_sent: Bool) -> Bool {
+private fn delta_for(temporality: String, read_when_sent: Bool) -> Bool {
   temporality == "delta" or (temporality == "lowmemory" and not read_when_sent)
 }
 
-fn otlp_name(name: String, kind: String) -> String {
+private fn otlp_name(name: String, kind: String) -> String {
   if kind == "counter" and name.ends_with("_total") { name.slice(0, name.len() - 6) } else { name }
 }
 
-fn unit_of(name: String) -> String {
+private fn unit_of(name: String) -> String {
   let base = name.replace("_total", "")
   if base.ends_with("_seconds") {
     return "s"
@@ -5893,7 +5893,7 @@ type Dense {
   counts: List[Int]
 }
 
-fn dense(m: Map[Int, Int], before: Map[Int, Int]) -> Dense {
+private fn dense(m: Map[Int, Int], before: Map[Int, Int]) -> Dense {
   let keys = sort_ints(m.keys())
   if keys.len() == 0 {
     return Dense(0, [])
@@ -5909,7 +5909,7 @@ fn dense(m: Map[Int, Int], before: Map[Int, Int]) -> Dense {
 
 // A series holding only a value: a watched or the program's own counter,
 // as last sent.
-fn value_series(v: Float) -> Series {
+private fn value_series(v: Float) -> Series {
   var out = new_family("gauge").new_series()
   out.value = v
   out
@@ -5927,7 +5927,7 @@ fn value_series(v: Float) -> Series {
   oneof's value and a histogram's sum, which is optional: those are always
   written.
 */
-fn point_proto(data: String, p: OtlpPoint) -> Bytes {
+private fn point_proto(data: String, p: OtlpPoint) -> Bytes {
   let attrs = labels_as_attrs(p.labels)
   let times = pb_fixed64_set(2, p.start_ns) + pb_fixed64_set(3, p.time_ns)
   var exemplars = pb_empty()
@@ -5962,7 +5962,7 @@ fn point_proto(data: String, p: OtlpPoint) -> Bytes {
   }
 }
 
-fn buckets_proto(offset: Int, counts: List[Int]) -> Bytes {
+private fn buckets_proto(offset: Int, counts: List[Int]) -> Bytes {
   var packed = pb_empty()
   for c in counts {
     packed = packed + pb_varint(c)
@@ -5971,25 +5971,25 @@ fn buckets_proto(offset: Int, counts: List[Int]) -> Bytes {
 }
 
 // proto3's rule for a plain field: written only when it isn't 0.
-fn pb_fixed64_set(field: Int, n: Int) -> Bytes {
+private fn pb_fixed64_set(field: Int, n: Int) -> Bytes {
   if n == 0 { pb_empty() } else { pb_fixed64(field, n) }
 }
 
-fn pb_double_set(field: Int, x: Float) -> Bytes {
+private fn pb_double_set(field: Int, x: Float) -> Bytes {
   // Only +0.0 is left out: -0.0 has other bits, and proto3 writes it.
   if float_bits(x) == 0 { pb_empty() } else { pb_double(field, x) }
 }
 
-fn pb_sint_set(field: Int, n: Int) -> Bytes {
+private fn pb_sint_set(field: Int, n: Int) -> Bytes {
   if n == 0 { pb_empty() } else { pb_sint(field, n) }
 }
 
 // A packed repeated field: left out when the list is empty.
-fn pb_packed(field: Int, data: Bytes) -> Bytes {
+private fn pb_packed(field: Int, data: Bytes) -> Bytes {
   if data.len() == 0 { pb_empty() } else { pb_message(field, data) }
 }
 
-fn labels_as_attrs(labels: List[String]) -> List[Attribute] {
+private fn labels_as_attrs(labels: List[String]) -> List[Attribute] {
   var out: List[Attribute] = []
   var i = 0
   while i + 1 < labels.len() {
@@ -5999,7 +5999,7 @@ fn labels_as_attrs(labels: List[String]) -> List[Attribute] {
   out
 }
 
-fn point_json(data: String, p: OtlpPoint) -> String {
+private fn point_json(data: String, p: OtlpPoint) -> String {
   var out = '{"attributes":[' + attributes_json(labels_as_attrs(p.labels), -1, -1).json + '],"startTimeUnixNano":"' + "{p.start_ns}" + '","timeUnixNano":"' + "{p.time_ns}" + '"'
   match data {
     "histogram" -> {
@@ -6031,7 +6031,7 @@ fn point_json(data: String, p: OtlpPoint) -> String {
 }
 
 // A double in OTLP's JSON: infinity and NaN as text.
-fn double_json(x: Float) -> String {
+private fn double_json(x: Float) -> String {
   if x.is_nan() {
     return '"NaN"'
   }
@@ -6044,7 +6044,7 @@ fn double_json(x: Float) -> String {
   "{x}"
 }
 
-fn doubles_json(xs: List[Float]) -> String {
+private fn doubles_json(xs: List[Float]) -> String {
   var out: List[String] = []
   for x in xs {
     out.push(double_json(x))
@@ -6053,7 +6053,7 @@ fn doubles_json(xs: List[Float]) -> String {
 }
 
 // 64-bit counts, as OTLP's JSON writes them: as text.
-fn ints_json(xs: List[Int]) -> String {
+private fn ints_json(xs: List[Int]) -> String {
   var out: List[String] = []
   for x in xs {
     out.push('"' + "{x}" + '"')
