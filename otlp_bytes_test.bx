@@ -67,7 +67,7 @@ fn test_spans_are_written_as_go_writes_them() {
   let ok = observe.Span("charge card", trace_id(), "3333333333333333", span_id(), false, 3, 1797689225003000000,
     [observe.int("cents", 4599), observe.int("a", 1), observe.int("b", 2), observe.int("c", 3), observe.int("d", 0), observe.int("e", 5)], [], [], "", true, false)
   let batch = [observe.Done(server, 1797689225042000000, 2, "card declined"), observe.Done(plain, 1797689225002000000, 0, ""), observe.Done(ok, 1797689225004000000, 1, "")]
-  same("traces", observe.otlp_proto(t, batch).hex())
+  same("traces", t.otlp_proto(batch).hex())
 }
 
 // ---------------------------------------------------------------- log records
@@ -77,10 +77,10 @@ fn test_log_records_are_written_as_go_writes_them() {
   let records = [
     observe.LogRecord(1797689225123000000, 13, "WARN", "card retried", [observe.text("city", "montreal"), observe.int("tries", 2)], trace_id(), span_id(), true),
     observe.LogRecord(1797689225124000000, 9, "INFO", "order shipped", [], "", "", true),
-    // A level by another name, and an empty message.
+  // A level by another name, and an empty message.
     observe.LogRecord(1797689225125000000, 0, "NOTICE", "", [], "", "", true)
   ]
-  same("logs", observe.logs_proto(t, records).hex())
+  same("logs", t.logs_proto(records).hex())
 }
 
 // ---------------------------------------------------------------- metrics
@@ -116,7 +116,7 @@ fn test_metrics_are_written_as_go_writes_them() {
     observe.OtlpMetric("upload_bytes", "", "By", "exponential_histogram", false, 2, [expo]),
     observe.OtlpMetric("lookup_seconds", "", "s", "summary", false, 0, [summary])
   ]
-  same("metrics", observe.metrics_proto_otlp(options(), metrics).hex())
+  same("metrics", options().metrics_proto_otlp(metrics).hex())
 }
 
 fn test_zeros_are_left_out_as_go_leaves_them_out() {
@@ -137,5 +137,5 @@ fn test_zeros_are_left_out_as_go_leaves_them_out() {
     observe.OtlpMetric("sizes", "", "", "exponential_histogram", false, 2, [expo]),
     observe.OtlpMetric("lookups", "", "", "summary", false, 0, [summary])
   ]
-  same("metrics_zeros", observe.metrics_proto_otlp(options(), metrics).hex())
+  same("metrics_zeros", options().metrics_proto_otlp(metrics).hex())
 }

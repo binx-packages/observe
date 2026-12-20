@@ -186,13 +186,13 @@ fn test_without_an_exporter_records_are_printed() {
   // Printed to the test's output: nothing to send them to.
   observe.info("order shipped")
   let r = observe.LogRecord(1797689225123000000, 9, "INFO", "order shipped", [observe.text("city", "montreal"), observe.text("note", "two words"), observe.text("q", 'say "hi"'), observe.text("empty", ""), observe.text("a=b", "c")], "", "", true)
-  assert_eq(observe.log_line(r), 'time=2026-12-19T14:07:05.123Z level=INFO msg="order shipped" city=montreal note="two words" q="say \\"hi\\"" empty="" "a=b"=c')
+  assert_eq(r.log_line(), 'time=2026-12-19T14:07:05.123Z level=INFO msg="order shipped" city=montreal note="two words" q="say \\"hi\\"" empty="" "a=b"=c')
   var traced = r
   traced.attrs = []
   traced.body = "ok"
   traced.trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
   traced.span_id = "00f067aa0ba902b7"
-  assert_eq(observe.log_line(traced), "time=2026-12-19T14:07:05.123Z level=INFO msg=ok trace_id=4bf92f3577b34da6a3ce929d0e0e4736 span_id=00f067aa0ba902b7")
+  assert_eq(traced.log_line(), "time=2026-12-19T14:07:05.123Z level=INFO msg=ok trace_id=4bf92f3577b34da6a3ce929d0e0e4736 span_id=00f067aa0ba902b7")
   // A control character is quoted, as JSON writes it.
   assert_eq(observe.logfmt("a\tb"), '"a\\tb"')
 }
@@ -218,7 +218,7 @@ fn test_log_records_as_protobuf_read_back() {
   let t = observe.Target(false, "localhost", 4318, "/v1/logs", o, "logs")
   let traced = observe.LogRecord(7, 13, "WARN", "card retried", [observe.text("city", "montreal"), observe.int("tries", 2)], "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", false)
   let plain = observe.LogRecord(8, 0, "", "x", [], "", "", true)
-  let batch = observe.logs_proto(t, [traced, plain])
+  let batch = t.logs_proto([traced, plain])
   let resource_logs = field(batch, 1)
   let resource = field(resource_logs, 1)
   assert((field(field(field(resource, 1), 2), 1).to_string() ?? "").len() > 0)
@@ -243,7 +243,7 @@ fn test_log_records_as_protobuf_read_back() {
   let p = records[1]
   assert(absent(p, 2) and absent(p, 3) and absent(p, 8) and absent(p, 9) and absent(p, 10))
   // The same in JSON: cut, limited, the sampled flag 0.
-  let j = observe.logs_json(t, [traced])
+  let j = t.logs_json([traced])
   assert(j.contains('"body":{"stringValue":"card"},"attributes":[{"key":"city","value":{"stringValue":"mont"}}],"droppedAttributesCount":1,"flags":0,"traceId"'))
 }
 
@@ -488,14 +488,14 @@ fn test_a_counter_that_started_again_sends_its_new_value() {
   var sent = r
   sent.sent = {"hits_total\n": observe.value_series(10.0)}
   sent.sent_ms = 500
-  let m = observe.plain_otlp(sent, observe.Plain("hits_total", "", "counter", [], 4.0), "delta", 0, 1000)
+  let m = sent.plain_otlp(observe.Plain("hits_total", "", "counter", [], 4.0), "delta", 0, 1000)
   assert_eq(m.points[0].value, 4.0)
   assert_eq(m.points[0].start_ns, 500000000)
   assert_eq(m.temporality, 1)
-  let up = observe.plain_otlp(sent, observe.Plain("hits_total", "", "counter", [], 12.0), "delta", 0, 1000)
+  let up = sent.plain_otlp(observe.Plain("hits_total", "", "counter", [], 12.0), "delta", 0, 1000)
   assert_eq(up.points[0].value, 2.0)
   // Not sent before: all of it, from the start.
-  let fresh = observe.plain_otlp(r, observe.Plain("hits_total", "", "counter", [], 4.0), "delta", 100, 1000)
+  let fresh = r.plain_otlp(observe.Plain("hits_total", "", "counter", [], 4.0), "delta", 100, 1000)
   assert_eq(fresh.points[0].value, 4.0)
   assert_eq(fresh.points[0].start_ns, 100000000)
 }
@@ -529,7 +529,7 @@ fn test_rejected_metric_points_are_counted() {
 fn test_metrics_as_protobuf_read_back() {
   var r = observe.Registry({}, [], {}, {}, 0)
   var f = observe.new_family("counter")
-  var s = observe.new_series(f)
+  var s = f.new_series()
   s.value = 3.0
   s.labels = ["city", "montreal"]
   s.created_ms = 1000
@@ -539,7 +539,7 @@ fn test_metrics_as_protobuf_read_back() {
   r.order = ["orders_total"]
   var h = observe.new_family("histogram")
   h.bounds = [1.0]
-  var hs = observe.new_series(h)
+  var hs = h.new_series()
   hs.counts = [1]
   hs.count = 3
   hs.sum = 4.5
@@ -547,9 +547,9 @@ fn test_metrics_as_protobuf_read_back() {
   h.series["b"] = hs
   r.families["pay_seconds"] = h
   r.order.push("pay_seconds")
-  let metrics = observe.otlp_metrics(r, "cumulative", 2000)
+  let metrics = r.otlp_metrics("cumulative", 2000)
   let o = observe.options("orders")
-  let batch = observe.metrics_proto_otlp(o, metrics)
+  let batch = o.metrics_proto_otlp(metrics)
   let scope_metrics = field(field(batch, 1), 2)
   assert_eq(field(field(scope_metrics, 1), 1).to_string() ?? "", "observe")
   let all = all_fields(scope_metrics, 2)
@@ -628,12 +628,12 @@ fn test_exponential_and_summary_points_as_protobuf() {
     observe.OtlpMetric("upload_bytes", "", "By", "exponential_histogram", false, 1, [p]),
     observe.OtlpMetric("lookup_seconds", "", "s", "summary", false, 0, [q])
   ]
-  let batch = observe.metrics_proto_otlp(observe.options("orders"), ms)
+  let batch = observe.options("orders").metrics_proto_otlp(ms)
   let all = all_fields(field(field(batch, 1), 2), 2)
   assert_eq(observe.pb_read_varint(field(field(all[0], 10), 2), 0).value, 1)
   assert(absent(field(all[1], 11), 2))
   // And in JSON.
-  let j = observe.metrics_json(observe.options("orders"), ms)
+  let j = observe.options("orders").metrics_json(ms)
   assert(j.contains('"exponentialHistogram":{"dataPoints":[{"attributes":[{"key":"city","value":{"stringValue":"montreal"}}],"startTimeUnixNano":"1000000","timeUnixNano":"2000000","count":"3","sum":7.0,"scale":-1,"zeroCount":"1","positive":{"offset":-2,"bucketCounts":["1","0","1"]},"negative":{"offset":0,"bucketCounts":[]},"zeroThreshold":0.001,"exemplars":[{"timeUnixNano":"1000000","asDouble":2.0,"spanId":"00f067aa0ba902b7","traceId":"4bf92f3577b34da6a3ce929d0e0e4736"}]}],"aggregationTemporality":1}'))
   assert(j.contains('"summary":{"dataPoints":[{"attributes":[],"startTimeUnixNano":"1000000","timeUnixNano":"2000000","count":"2","sum":1.5,"quantileValues":[{"quantile":0.5,"value":0.7},{"quantile":0.9,"value":0.8}]}]}'))
 }
@@ -641,16 +641,16 @@ fn test_exponential_and_summary_points_as_protobuf() {
 fn test_a_native_histogram_that_changed_its_schema_starts_again() {
   var f = observe.new_family("histogram")
   f.native.on = true
-  var before = observe.new_series(f)
+  var before = f.new_series()
   before.count = 5
   before.nh.schema = 3
-  var now = observe.new_series(f)
+  var now = f.new_series()
   now.count = 7
   now.sum = 1.0
   now.created_ms = 9
   now.nh.schema = 2
   now.nh.positive = {2: 4, 5: 3}
-  let p = observe.histogram_point(f, now, before, observe.point([], 1, 2, 0.0))
+  let p = f.histogram_point(now, before, observe.point([], 1, 2, 0.0))
   // Everything, from when it was made: the old one can't be subtracted.
   assert_eq(p.count, 7)
   assert_eq(p.start_ns, 9000000)

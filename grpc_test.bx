@@ -37,7 +37,7 @@ fn vector(name: String) -> Bytes {
 }
 
 fn decode(t: observe.Hpack, block: Bytes) -> observe.Decoded {
-  observe.hpack_decode(observe.huffman(), t, block)
+  observe.huffman().hpack_decode(t, block)
 }
 
 fn joined(headers: List[String]) -> String {
@@ -79,7 +79,7 @@ fn test_300_random_headers_decode_exactly() {
 }
 
 fn test_huffman_decodes_every_byte() {
-  let out = observe.huffman_decode(observe.huffman(), vector("allbytes")) ?? panic("not decoded")
+  let out = observe.huffman().huffman_decode(vector("allbytes")) ?? panic("not decoded")
   assert_eq(out.len(), 256)
   for b in 0..256 {
     assert_eq(out.byte(b), b)
@@ -89,11 +89,11 @@ fn test_huffman_decodes_every_byte() {
 fn test_bad_huffman_is_refused() {
   let h = observe.huffman()
   // "0" is 00000: the 3 bits left must be ones.
-  assert(gone(observe.huffman_decode(h, bytes("00"))))
-  assert_eq((observe.huffman_decode(h, bytes("07")) ?? panic("x")).to_string() ?? "", "0")
+  assert(gone(h.huffman_decode(bytes("00"))))
+  assert_eq((h.huffman_decode(bytes("07")) ?? panic("x")).to_string() ?? "", "0")
   // More than 7 bits of padding, and a code longer than any.
-  assert(gone(observe.huffman_decode(h, bytes("07ff"))))
-  assert(gone(observe.huffman_decode(h, bytes("ffffffff"))))
+  assert(gone(h.huffman_decode(bytes("07ff"))))
+  assert(gone(h.huffman_decode(bytes("ffffffff"))))
 }
 
 // `part` is somewhere in `out`.
@@ -122,12 +122,12 @@ fn test_integers_and_strings_read_as_hpack_writes_them() {
   assert_eq(observe.hp_read_int(bytes("1f9a"), 0, 5).next, -1)
   assert_eq(observe.hp_read_int(bytes("1fffffffffffffffffff"), 0, 5).next, -1)
   let h = observe.huffman()
-  assert_eq(observe.hp_read_str(h, observe.hp_str("Montréal"), 0).text, "Montréal")
-  assert_eq(observe.hp_read_str(h, bytes(""), 0).next, -1)
-  assert_eq(observe.hp_read_str(h, bytes("05616263"), 0).next, -1)
+  assert_eq(h.hp_read_str(observe.hp_str("Montréal"), 0).text, "Montréal")
+  assert_eq(h.hp_read_str(bytes(""), 0).next, -1)
+  assert_eq(h.hp_read_str(bytes("05616263"), 0).next, -1)
   // Bytes that aren't UTF-8, and Huffman that isn't valid.
-  assert_eq(observe.hp_read_str(h, bytes("01ff"), 0).next, -1)
-  assert_eq(observe.hp_read_str(h, bytes("8100"), 0).next, -1)
+  assert_eq(h.hp_read_str(bytes("01ff"), 0).next, -1)
+  assert_eq(h.hp_read_str(bytes("8100"), 0).next, -1)
 }
 
 fn test_broken_blocks_are_refused() {
@@ -156,7 +156,7 @@ fn test_our_headers_read_back() {
   o.compression = "gzip"
   o.headers = ["X-API-Key", "secret"]
   let t = observe.target_of("https://collector.example.com:4317", o) ?? panic("target")
-  let d = decode(observe.hpack(), observe.grpc_headers(t))
+  let d = decode(observe.hpack(), t.grpc_headers())
   assert(d.ok)
   let h = joined(d.headers)
   assert(h.starts_with(":method|POST|:scheme|https|:path|/opentelemetry.proto.collector.trace.v1.TraceService/Export|:authority|collector.example.com:4317|content-type|application/grpc|te|trailers|"))
@@ -165,13 +165,13 @@ fn test_our_headers_read_back() {
   assert(h.ends_with("|x-api-key|secret"))
   o.compression = "none"
   let plain = observe.target_of("http://collector:4317", o) ?? panic("target")
-  let p = joined(decode(observe.hpack(), observe.grpc_headers(plain)).headers)
+  let p = joined(decode(observe.hpack(), plain.grpc_headers()).headers)
   assert(p.contains(":scheme|http|"))
   assert(not p.contains("grpc-encoding"))
   // A huge timeout is capped at gRPC's 8 digits.
   o.timeout_ms = 1000000000
   let long = observe.target_of("http://collector:4317", o) ?? panic("target")
-  assert(joined(decode(observe.hpack(), observe.grpc_headers(long)).headers).contains("|grpc-timeout|99999999m|"))
+  assert(joined(decode(observe.hpack(), long.grpc_headers()).headers).contains("|grpc-timeout|99999999m|"))
 }
 
 // ---------------------------------------------------------------- scripted conversations
@@ -222,7 +222,7 @@ fn call(body: Bytes, script: List[Bytes], writes: Int, sent: Channel[Bytes]) -> 
   for _ in 0..n {
     tokens.send(true)
   }
-  observe.grpc_call(target("none"), body,
+  target("none").grpc_call(body,
     fn(b: Bytes) -> Bool {
     match tokens.receive_within(1) {
       some(_) -> {
@@ -331,10 +331,10 @@ fn test_grpc_errors_are_named_and_sorted_for_retries() {
   let busy = call("x".to_bytes(), [headers([":status", "200", "grpc-status", "14", "grpc-message", "busy%2C%20try%20later"], true)], -1, sent)
   assert_eq(busy.code, 1014)
   assert_eq(busy.why, "gRPC UNAVAILABLE: busy, try later")
-  assert(observe.retryable(busy))
+  assert(busy.retryable())
   let bad = call("x".to_bytes(), [headers([":status", "200", "grpc-status", "3"], true)], -1, sent)
   assert_eq(bad.why, "gRPC INVALID_ARGUMENT")
-  assert(not observe.retryable(bad))
+  assert(not bad.retryable())
   for code in [1, 4, 10, 11, 14, 15] {
     assert(observe.grpc_retryable(1000 + code, -1))
   }
@@ -366,10 +366,10 @@ fn test_resource_exhausted_is_retried_only_when_the_server_says_when() {
   let told = call("x".to_bytes(), [headers([":status", "200", "grpc-status", "8", "grpc-status-details-bin", retry_details(2, 500000000)], true)], -1, sent)
   assert_eq(told.code, 1008)
   assert_eq(told.retry_after_ms, 2500)
-  assert(observe.retryable(told))
+  assert(told.retryable())
   let untold = call("x".to_bytes(), [headers([":status", "200", "grpc-status", "8"], true)], -1, sent)
   assert_eq(untold.retry_after_ms, -1)
-  assert(not observe.retryable(untold))
+  assert(not untold.retryable())
   assert_eq(observe.retry_info("not base64!"), -1)
   assert_eq(observe.retry_info(""), -1)
   // A RetryInfo with no delay: retry at once.
@@ -382,7 +382,7 @@ fn test_answers_that_arent_grpcs() {
   // A proxy's 503; an answer without grpc-status; nothing at all.
   let proxy = call("x".to_bytes(), [headers([":status", "503"], true)], -1, sent)
   assert_eq(proxy.code, 503)
-  assert(observe.retryable(proxy))
+  assert(proxy.retryable())
   let quiet = call("x".to_bytes(), [headers([":status", "200"], false), frame(0, 1, 1, "".to_bytes())], -1, sent)
   assert_eq(quiet.why, "no answer")
   let silent = call("x".to_bytes(), [], -1, sent)
@@ -447,7 +447,7 @@ fn test_a_write_that_fails_at_any_step_means_no_answer() {
 }
 
 fn test_the_deadline_ends_a_call() {
-  let a = observe.grpc_call(target("none"), "x".to_bytes(), fn(b: Bytes) => true, fn(ms: Int) -> Bytes? {
+  let a = target("none").grpc_call("x".to_bytes(), fn(b: Bytes) => true, fn(ms: Int) -> Bytes? {
     "".to_bytes()
   }, time.now_ms() + 20)
   assert_eq(a.why, "no answer")
@@ -461,7 +461,7 @@ fn test_no_collector_means_no_connection() {
   o.protocol = "grpc"
   o.timeout_ms = 500
   let t = observe.target_of("http://127.0.0.1:54399", o) ?? panic("target")
-  assert_eq(observe.grpc_post(t, "x".to_bytes()).why, "can't connect")
+  assert_eq(t.grpc_post("x".to_bytes()).why, "can't connect")
 }
 
 fn test_the_environment_can_choose_grpc() -> ! {
@@ -572,7 +572,7 @@ fn test_grpc_goes_over_tls_with_alpn() {
   let ready: Channel[Bool] = channel(1)
   spawn h2_tls_collector(54354, true, got, ready)
   let _ = ready.receive_within(5000) ?? panic("the collector didn't start")
-  let a = observe.grpc_post(tls_target(54354), "over tls".to_bytes())
+  let a = tls_target(54354).grpc_post("over tls".to_bytes())
   if a.code != 200 {
     assert((env.get("BINX_FAULTS") ?? "") != "")
     return
@@ -585,11 +585,11 @@ fn test_a_tls_collector_without_http2_is_named() {
   let ready: Channel[Bool] = channel(1)
   spawn h2_tls_collector(54355, false, got, ready)
   let _ = ready.receive_within(5000) ?? panic("the collector didn't start")
-  let a = observe.grpc_post(tls_target(54355), "x".to_bytes())
+  let a = tls_target(54355).grpc_post("x".to_bytes())
   if (env.get("BINX_FAULTS") ?? "") != "" and a.why == "can't connect with TLS" {
     return
   }
   assert_eq(a.why, "the collector doesn't offer HTTP/2 over TLS")
   // And no TLS server at all.
-  assert_eq(observe.grpc_post(tls_target(54398), "x".to_bytes()).why, "can't connect with TLS")
+  assert_eq(tls_target(54398).grpc_post("x".to_bytes()).why, "can't connect with TLS")
 }

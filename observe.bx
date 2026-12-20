@@ -53,6 +53,15 @@ enum Metric {
   ScrapeProto(reply: Channel[Bytes])
   // Every metric as one OTLP request, for the metric exporter.
   ScrapeOtlp(reply: Channel[OtlpPage], o: Options, as_json: Bool, temporality: String)
+
+  // Sends to the registry, starting it if no process runs it yet.
+  fn send(self) {
+    let inbox: Channel[Metric] = channel_named("observe.metrics")
+    if not running("observe.registry") {
+      start_once("observe.registry", registry)
+    }
+    inbox.send(self)
+  }
 }
 
 // One metric with its HELP text and every set of labels it was seen with.
@@ -68,6 +77,232 @@ type Family {
   // The labels, rendered (`{city="montreal"}`), in the order first seen.
   keys: List[String]
   series: Map[String, Series]
+
+  fn new_series(self) -> Series {
+    let n = if self.kind == "histogram" { self.bounds.len() } else { 0 }
+    let ex = if self.kind == "histogram" { List.filled(n + 1, no_exemplar()) } else { [] }
+    var streams: List[Stream] = []
+    if self.kind == "summary" and self.goals.quantiles.len() > 0 {
+      var i = 0
+      while i < self.goals.age_buckets {
+        streams.push(new_stream())
+        i += 1
+      }
+    }
+    let now = time.now_ms()
+    let step = self.goals.step_ms()
+    Series(0.0, List.filled(n, 0), 0.0, 0, no_exemplar(), ex, Summary([], now + step, streams, 0, now + step), [], self.native.new_native(now), [], time.now().ns / 1_000_000)
+  }
+
+  // The series for these labels (new and empty the first time), and the
+  // family with it in its order.
+  fn series_of(self, key: String) -> Series {
+    match self.series[key] {
+      some(s) -> s
+      none -> self.new_series()
+    }
+  }
+
+  fn store(self, key: String, series: Series) -> Family {
+    var s = series
+    if s.labels.len() == 0 and key != "" {
+      s.labels = pairs_of_key(key)
+    }
+    var family = self
+    if not family.series.has(key) {
+      family.keys.push(key)
+    }
+    family.series[key] = s
+    family
+  }
+
+  // A counter: adds (a counter only goes up: negative amounts are ignored).
+  fn count_in(self, labels: List[String], by: Float, ex: Exemplar) -> Family {
+    if by < 0.0 or by.is_nan() {
+      return self
+    }
+    let key = label_text(labels, "")
+    var s = self.series_of(key)
+    s.value = s.value + by
+    if ex.trace_id != "" {
+      s.ex = ex
+    }
+    self.store(key, s)
+  }
+
+  // A gauge: replaces, or (`relative`) adds.
+  fn put(self, labels: List[String], value: Float, relative: Bool) -> Family {
+    let key = label_text(labels, "")
+    var s = self.series_of(key)
+    s.value = if relative { s.value + value } else { value }
+    self.store(key, s)
+  }
+
+  // A histogram: counts the value in the first bucket whose limit it doesn't
+  // pass (or in none: the +Inf bucket is the total).
+  fn observe_value(self, labels: List[String], value: Float, ex: Exemplar) -> Family {
+    let key = label_text(labels, "le")
+    self.store(key, self.observe_series(self.series_of(key), value, ex, time.now_ms()))
+  }
+
+  fn observe_series(self, series: Series, value: Float, ex: Exemplar, now: Int) -> Series {
+    var s = series
+    var i = 0
+    while i < self.bounds.len() and value > self.bounds[i] {
+      i += 1
+    }
+    if i < self.bounds.len() {
+      s.counts[i] = s.counts[i] + 1
+    }
+    if ex.trace_id != "" {
+      s.bucket_ex[i] = ex
+    }
+    s.sum = s.sum + value
+    s.count = s.count + 1
+    if self.native.on {
+      s = self.native_observe(s, value, ex, now)
+    }
+    s
+  }
+
+  // A summary: the value goes to its buffer, then to its streams.
+  fn summary_value(self, labels: List[String], value: Float) -> Family {
+    let key = label_text(labels, "quantile")
+    var s = self.series_of(key)
+    if self.goals.quantiles.len() == 0 {
+      s.sum = s.sum + value
+      s.count = s.count + 1
+      return self.store(key, s)
+    }
+    s = self.goals.summary_observe(s, value, time.now_ms())
+    self.store(key, s)
+  }
+
+  fn native_observe(self, series: Series, v: Float, ex: Exemplar, now: Int) -> Series {
+    var s = series
+    if v.is_nan() {
+      // In the count and sum (which become NaN), in no bucket: as Go.
+      return s
+    }
+    let a = v.abs()
+    if a <= s.nh.zero_threshold {
+      s.nh.zero_count = s.nh.zero_count + 1
+    } else if v > 0.0 {
+      let key = bucket_key(a, s.nh)
+      s.nh.positive[key] = (s.nh.positive[key] ?? 0) + 1
+    } else {
+      let key = bucket_key(a, s.nh)
+      s.nh.negative[key] = (s.nh.negative[key] ?? 0) + 1
+    }
+    if ex.trace_id != "" {
+      s.nh_ex = latest(s.nh_ex, ex, 10)
+    }
+    if self.native.max_buckets > 0 and s.nh.positive.len() + s.nh.negative.len() > self.native.max_buckets {
+      return self.limit_buckets(s, v, ex, now)
+    }
+    s
+  }
+
+  fn limit_buckets(self, series: Series, v: Float, ex: Exemplar, now: Int) -> Series {
+    var s = series
+    if self.native.min_reset_ms > 0 and now - s.nh.reset_ms >= self.native.min_reset_ms {
+      var fresh_series = self.new_series()
+      fresh_series.labels = s.labels
+      return self.observe_series(fresh_series, v, ex, now)
+    }
+    // From now, min_reset_ms must pass before starting again (as Go).
+    s.nh.reset_ms = now
+    if self.native.max_zero_threshold > s.nh.zero_threshold {
+      let smallest = min(first_key(s.nh.positive), first_key(s.nh.negative))
+      let wider = upper_bound(smallest, s.nh.schema)
+      if wider <= self.native.max_zero_threshold {
+        let moved = (s.nh.positive[smallest] ?? 0) + (s.nh.negative[smallest] ?? 0)
+        let _ = s.nh.positive.remove(smallest)
+        let _ = s.nh.negative.remove(smallest)
+        s.nh.zero_count = s.nh.zero_count + moved
+        s.nh.zero_threshold = wider
+        return s
+      }
+    }
+    if s.nh.schema > -4 {
+      s.nh = s.nh.halve()
+    }
+    s
+  }
+
+  fn histogram_proto(self, s: Series) -> Bytes {
+    var out = pb_uint(1, s.count) + pb_double(2, s.sum)
+    // Classic buckets, cumulative; the +Inf one is the count.
+    var total = 0
+    var i = 0
+    while i < self.bounds.len() {
+      total += s.counts[i]
+      out = out + pb_message(3, pb_uint(1, total) + pb_double(2, self.bounds[i]) + exemplar_field(3, s.bucket_ex[i]))
+      i += 1
+    }
+    if self.native.on {
+      let st = s.nh
+      out = out + pb_sint(5, st.schema) + pb_double(6, st.zero_threshold) + pb_uint(7, st.zero_count)
+      let negative = spans_proto(st.negative, 9, 10)
+      var positive = spans_proto(st.positive, 12, 13)
+      // Nothing yet, and no zero bucket: one empty span says "native".
+      if st.zero_threshold == 0.0 and st.zero_count == 0 and positive.len() == 0 and negative.len() == 0 {
+        positive = pb_message(12, pb_sint(1, 0) + pb_uint(2, 0))
+      }
+      out = out + negative + positive
+      for ex in s.nh_ex {
+        out = out + pb_message(16, ex.exemplar_proto())
+      }
+    }
+    out + pb_message(15, timestamp_proto(s.created_ms))
+  }
+
+  fn histogram_point(self, s: Series, before: Series?, p: OtlpPoint) -> OtlpPoint {
+    var out = p
+    var b = self.new_series()
+    var has_before = false
+    match before {
+      some(x) -> {
+        b = x
+        has_before = not self.native.on or (x.nh.schema == s.nh.schema and x.nh.zero_threshold == s.nh.zero_threshold)
+      }
+      none -> {}
+    }
+    if not has_before {
+      out.start_ns = s.created_ms * 1000000
+    }
+    out.count = s.count - if has_before { b.count } else { 0 }
+    out.sum = s.sum - if has_before { b.sum } else { 0.0 }
+    if self.native.on {
+      out.scale = s.nh.schema
+      out.zero_threshold = s.nh.zero_threshold
+      out.zero_count = s.nh.zero_count - if has_before { b.nh.zero_count } else { 0 }
+      let pos = dense(s.nh.positive, if has_before { b.nh.positive } else { {} })
+      let neg = dense(s.nh.negative, if has_before { b.nh.negative } else { {} })
+      out.positive_offset = pos.offset
+      out.positive = pos.counts
+      out.negative_offset = neg.offset
+      out.negative = neg.counts
+      out.exemplars = s.nh_ex
+      return out
+    }
+    out.bounds = self.bounds
+    // The registry keeps one count per limit; the +Inf bucket is the rest.
+    var i = 0
+    var below = 0
+    while i < s.counts.len() {
+      below += s.counts[i] - if has_before and i < b.counts.len() { b.counts[i] } else { 0 }
+      out.counts.push(s.counts[i] - if has_before and i < b.counts.len() { b.counts[i] } else { 0 })
+      i += 1
+    }
+    out.counts.push(out.count - below)
+    for ex in s.bucket_ex {
+      if ex.trace_id != "" {
+        out.exemplars.push(ex)
+      }
+    }
+    out
+  }
 }
 
 // One set of labels: its value (a counter or a gauge), its histogram, or
@@ -104,6 +339,26 @@ type Exemplar {
   span_id: String
   value: Float
   at_ms: Int
+
+  // ` # {trace_id="...",span_id="..."} 0.042 1767225600.123` in OpenMetrics;
+  // nothing in the text format, or without an exemplar.
+  fn exemplar_text(self, open: Bool) -> String {
+    if not open or self.trace_id == "" {
+      return ""
+    }
+    let ms = self.at_ms % 1000
+    let pad = if ms < 10 { "00" } else if ms < 100 { "0" } else { "" }
+    " # \{trace_id=\"{self.trace_id}\",span_id=\"{self.span_id}\"} {value_text(self.value, true)} {self.at_ms / 1000}.{pad}{ms}"
+  }
+
+  fn exemplar_proto(self) -> Bytes {
+    label_pairs_proto(["trace_id", self.trace_id, "span_id", self.span_id]) + pb_double(2, self.value) + pb_message(3, timestamp_proto(self.at_ms))
+  }
+
+  fn otlp_exemplar_proto(self) -> Bytes {
+    // The value is a oneof: last.
+    pb_fixed64_set(2, self.at_ms * 1000000) + pb_id(4, self.span_id) + pb_id(5, self.trace_id) + pb_double(3, self.value)
+  }
 }
 
 /*
@@ -116,6 +371,196 @@ type Goals {
   errors: List[Float]
   max_age_ms: Int
   age_buckets: Int
+
+  fn step_ms(self) -> Int {
+    max(self.max_age_ms / max(self.age_buckets, 1), 1)
+  }
+
+  fn summary_observe(self, series: Series, value: Float, now: Int) -> Series {
+    var s = series
+    if now > s.summary.hot_expires {
+      s = self.flush_hot(s, now)
+    }
+    s.summary.hot.push(value)
+    if s.summary.hot.len() >= buffer_size() {
+      s = self.flush_hot(s, now)
+    }
+    s
+  }
+
+  // The waiting values go into every stream, counted in the sum and count;
+  // the streams move on if their time is up.
+  fn flush_hot(self, series: Series, now: Int) -> Series {
+    var s = series
+    let step = self.step_ms()
+    while now > s.summary.hot_expires {
+      s.summary.hot_expires = s.summary.hot_expires + step
+    }
+    for v in s.summary.hot {
+      var i = 0
+      while i < s.summary.streams.len() {
+        s.summary.streams[i] = self.stream_insert(s.summary.streams[i], v)
+        i += 1
+      }
+      s.sum = s.sum + v
+      s.count = s.count + 1
+    }
+    s.summary.hot = []
+    // The head stream has covered its time: emptied, it starts again as
+    // the newest, and the next one answers.
+    while now >= s.summary.head_expires {
+      s.summary.streams[s.summary.head] = new_stream()
+      s.summary.head = (s.summary.head + 1) % s.summary.streams.len()
+      s.summary.head_expires = s.summary.head_expires + step
+    }
+    s
+  }
+
+  fn stream_insert(self, st: Stream, v: Float) -> Stream {
+    var s = st
+    s.buffer.push(v)
+    s.sorted = false
+    if s.buffer.len() >= buffer_size() {
+      s = self.stream_flush(s)
+    }
+    s
+  }
+
+  fn stream_flush(self, st: Stream) -> Stream {
+    var s = st
+    s.samples = self.merge(s.n, s.samples, sort_floats(s.buffer))
+    s.n = s.n + s.buffer.len().to_float()
+    s.buffer = []
+    s.sorted = true
+    s.samples = self.compress(s.n, s.samples)
+    s
+  }
+
+  // How far a sample at rank `r` may be off, out of `n` values: the least
+  // any target allows.
+  fn allowed(self, n: Float, r: Float) -> Float {
+    var least = 1.7976931348623157e308
+    var i = 0
+    while i < self.quantiles.len() {
+      let q = self.quantiles[i]
+      let e = self.errors[i]
+      let f = if q * n <= r { 2.0 * e * r / q } else { 2.0 * e * (n - r) / (1.0 - q) }
+      if f < least {
+        least = f
+      }
+      i += 1
+    }
+    least
+  }
+
+  // Adds sorted new values to the samples (which stand for `n` values).
+  fn merge(self, n: Float, samples: List[Sample], values: List[Float]) -> List[Sample] {
+    var out: List[Sample] = []
+    var count = n
+    var r = 0.0
+    var i = 0
+    for v in values {
+      while i < samples.len() and samples[i].value <= v {
+        out.push(samples[i])
+        r += samples[i].width
+        i += 1
+      }
+      if i < samples.len() {
+        let d = (self.allowed(count, r)).floor() - 1.0
+        out.push(Sample(v, 1.0, if d > 0.0 { d } else { 0.0 }))
+      } else {
+        out.push(Sample(v, 1.0, 0.0))
+      }
+      count += 1.0
+      r += 1.0
+    }
+    while i < samples.len() {
+      out.push(samples[i])
+      i += 1
+    }
+    out
+  }
+
+  // Joins neighbouring samples while the error allows it, from the largest.
+  fn compress(self, n: Float, samples: List[Sample]) -> List[Sample] {
+    if samples.len() < 2 {
+      return samples
+    }
+    var x = samples[samples.len() - 1]
+    var r = n - 1.0 - x.width
+    var kept: List[Sample] = []
+    var i = samples.len() - 2
+    while i >= 0 {
+      let c = samples[i]
+      if c.width + x.width + x.delta <= self.allowed(n, r) {
+        x.width = x.width + c.width
+      } else {
+        kept.push(x)
+        x = c
+      }
+      r -= c.width
+      i -= 1
+    }
+    kept.push(x)
+    var out: List[Sample] = []
+    var j = kept.len() - 1
+    while j >= 0 {
+      out.push(kept[j])
+      j -= 1
+    }
+    out
+  }
+
+  // The value at quantile `q` of a stream; NaN when it holds nothing.
+  fn stream_query(self, st: Stream, q: Float) -> Float {
+    if st.samples.len() == 0 {
+      // Too few values yet for a merge: exact, from the buffer.
+      let l = st.buffer.len()
+      if l == 0 {
+        return 0.0 / 0.0
+      }
+      let sorted = sort_floats(st.buffer)
+      var i = (l.to_float() * q).ceil().to_int() ?? 0
+      if i > 0 {
+        i -= 1
+      }
+      return sorted[i]
+    }
+    let s = self.stream_flush(st)
+    var t = (q * s.n).ceil()
+    t += (self.allowed(s.n, t) / 2.0).ceil()
+    var p = s.samples[0]
+    var r = 0.0
+    var i = 1
+    while i < s.samples.len() {
+      let c = s.samples[i]
+      r += p.width
+      if r + c.width + c.delta > t {
+        return p.value
+      }
+      p = c
+      i += 1
+    }
+    p.value
+  }
+
+  // The summary's quantiles now, in order: waiting values first go in.
+  fn quantiles_now(self, series: Series, now: Int) -> Series {
+    self.flush_hot(series, now)
+  }
+
+  fn summary_proto(self, series: Series, now: Int) -> Bytes {
+    var s = series
+    var quantiles = pb_empty()
+    if self.quantiles.len() > 0 {
+      s = self.quantiles_now(series, now)
+      let head = s.summary.streams[s.summary.head]
+      for q in self.quantiles {
+        quantiles = quantiles + pb_message(3, pb_double(1, q) + pb_double(2, self.stream_query(head, q)))
+      }
+    }
+    pb_uint(1, s.count) + pb_double(2, s.sum) + quantiles + pb_message(4, timestamp_proto(s.created_ms))
+  }
 }
 
 // ---------------------------------------------------------------- counting
@@ -124,7 +569,7 @@ type Goals {
 //
 //   observe.count("orders_total")
 fn count(name: String) {
-  send(Count(name, [], 1.0, exemplar_now(1.0)))
+  Count(name, [], 1.0, exemplar_now(1.0)).send()
 }
 
 /*
@@ -133,7 +578,7 @@ fn count(name: String) {
     observe.count_with("orders_total", ["city", "montreal", "plan", "pro"], 1)
 */
 fn count_with(name: String, labels: List[String], by: Int) {
-  send(Count(name, labels, by.to_float(), exemplar_now(by.to_float())))
+  Count(name, labels, by.to_float(), exemplar_now(by.to_float())).send()
 }
 
 // Adds an amount with a fraction to the counter `name`: seconds of work
@@ -141,23 +586,23 @@ fn count_with(name: String, labels: List[String], by: Int) {
 //
 //   observe.add("sales_dollars_total", 49.95)
 fn add(name: String, by: Float) {
-  send(Count(name, [], by, exemplar_now(by)))
+  Count(name, [], by, exemplar_now(by)).send()
 }
 
 // Adds an amount with a fraction to the counter `name`, for these labels.
 fn add_with(name: String, labels: List[String], by: Float) {
-  send(Count(name, labels, by, exemplar_now(by)))
+  Count(name, labels, by, exemplar_now(by)).send()
 }
 
 // Sets the gauge `name` to `value`: a number that goes up and down (a queue
 // length, connections open, the temperature in the server room).
 fn set(name: String, value: Float) {
-  send(Set(name, [], value))
+  Set(name, [], value).send()
 }
 
 // Sets the gauge `name`, for these labels.
 fn set_with(name: String, labels: List[String], value: Float) {
-  send(Set(name, labels, value))
+  Set(name, labels, value).send()
 }
 
 /*
@@ -167,12 +612,12 @@ fn set_with(name: String, labels: List[String], value: Float) {
     observe.change("jobs_running", 1.0)
 */
 fn change(name: String, by: Float) {
-  send(Change(name, [], by))
+  Change(name, [], by).send()
 }
 
 // Moves the gauge `name` up or down, for these labels.
 fn change_with(name: String, labels: List[String], by: Float) {
-  send(Change(name, labels, by))
+  Change(name, labels, by).send()
 }
 
 // Sets the gauge `name` to the time now, in seconds since 1970: when a
@@ -182,7 +627,7 @@ fn set_to_now(name: String) {
 }
 
 fn set_to_now_with(name: String, labels: List[String]) {
-  send(Set(name, labels, time.now().ns.to_float() / 1_000_000_000.0))
+  Set(name, labels, time.now().ns.to_float() / 1_000_000_000.0).send()
 }
 
 /*
@@ -193,12 +638,12 @@ fn set_to_now_with(name: String, labels: List[String]) {
     observe.record("payment_seconds", 0.042)
 */
 fn record(name: String, value: Float) {
-  send(Record(name, [], value, exemplar_now(value)))
+  Record(name, [], value, exemplar_now(value)).send()
 }
 
 // Records one value in the histogram `name`, for these labels.
 fn record_with(name: String, labels: List[String], value: Float) {
-  send(Record(name, labels, value, exemplar_now(value)))
+  Record(name, labels, value, exemplar_now(value)).send()
 }
 
 /*
@@ -210,12 +655,12 @@ fn record_with(name: String, labels: List[String], value: Float) {
     observe.summarize("payment_seconds", 0.042)
 */
 fn summarize(name: String, value: Float) {
-  send(Summarize(name, [], value))
+  Summarize(name, [], value).send()
 }
 
 // Records one value in the summary `name`, for these labels.
 fn summarize_with(name: String, labels: List[String], value: Float) {
-  send(Summarize(name, labels, value))
+  Summarize(name, labels, value).send()
 }
 
 /*
@@ -243,12 +688,12 @@ fn objectives_with(name: String, quantiles: List[Float], errors: List[Float], ma
     }
     i += 1
   }
-  send(Objectives(name, Goals(qs, es, max(max_age_ms, 1), max(age_buckets, 1))))
+  Objectives(name, Goals(qs, es, max(max_age_ms, 1), max(age_buckets, 1))).send()
 }
 
 // The HELP text Prometheus shows for `name`.
 fn describe(name: String, help: String) {
-  send(Describe(name, help))
+  Describe(name, help).send()
 }
 
 /*
@@ -260,7 +705,7 @@ fn describe(name: String, help: String) {
     observe.buckets("order_total_dollars", [10.0, 50.0, 100.0, 500.0, 1000.0])
 */
 fn buckets(name: String, bounds: List[Float]) {
-  send(Buckets(name, bounds))
+  Buckets(name, bounds).send()
 }
 
 // Prometheus's default histogram buckets, in seconds.
@@ -303,30 +748,30 @@ fn exponential_buckets(start: Float, factor: Float, count: Int) -> List[Float] {
     observe.watch_gauge("cache_entries", "Entries in the cache.", fn() => cache_size())
 */
 fn watch_gauge(name: String, help: String, read: fn() -> Float) {
-  send(Watch(name, "gauge", help, read))
+  Watch(name, "gauge", help, read).send()
 }
 
 // A counter whose value `read` gives at each scrape: a total another
 // library keeps.
 fn watch_counter(name: String, help: String, read: fn() -> Float) {
-  send(Watch(name, "counter", help, read))
+  Watch(name, "counter", help, read).send()
 }
 
 // Removes one set of labels from `name`: a city no longer served, a
 // worker gone. Its series stops being shown.
 fn forget_series(name: String, labels: List[String]) {
-  send(Forget(name, labels))
+  Forget(name, labels).send()
 }
 
 // Removes every set of labels from `name`, keeping the metric itself.
 fn reset(name: String) {
-  send(Reset(name))
+  Reset(name).send()
 }
 
 // Removes the metric `name` entirely: it can then be made again, of
 // another kind.
 fn unregister(name: String) {
-  send(Unregister(name))
+  Unregister(name).send()
 }
 
 /*
@@ -361,13 +806,13 @@ fn openmetrics_text() -> String {
 // native histograms.
 fn metrics_proto() -> Bytes {
   let reply: Channel[Bytes] = channel(1)
-  send(ScrapeProto(reply))
+  ScrapeProto(reply).send()
   reply.receive() ?? pb_empty()
 }
 
 fn scrape(open: Bool) -> String {
   let reply: Channel[String] = channel(1)
-  send(Scrape(reply, open))
+  Scrape(reply, open).send()
   reply.receive() ?? ""
 }
 
@@ -433,15 +878,6 @@ fn serve_metrics_on(port: Int) {
 
 // ---------------------------------------------------------------- the registry
 
-// Sends to the registry, starting it if no process runs it yet.
-fn send(m: Metric) {
-  let inbox: Channel[Metric] = channel_named("observe.metrics")
-  if not running("observe.registry") {
-    start_once("observe.registry", registry)
-  }
-  inbox.send(m)
-}
-
 // Is a process registered under this name running?
 fn running(name: String) -> Bool {
   match process.named(name) {
@@ -478,6 +914,333 @@ type Registry {
   // labels, and when.
   sent: Map[String, Series]
   sent_ms: Int
+
+  fn apply(self, m: Metric) -> Registry {
+    var r = self
+    match m {
+      Count(name, labels, by, ex) -> r = r.update(metric_name(name), "counter", fn(f: Family) => f.count_in(labels, by, ex))
+      Set(name, labels, value) -> r = r.update(metric_name(name), "gauge", fn(f: Family) => f.put(labels, value, false))
+      Change(name, labels, by) -> r = r.update(metric_name(name), "gauge", fn(f: Family) => f.put(labels, by, true))
+      Record(name, labels, value, ex) -> r = r.update(metric_name(name), "histogram", fn(f: Family) => f.observe_value(labels, value, ex))
+      Summarize(name, labels, value) -> r = r.update(metric_name(name), "summary", fn(f: Family) => f.summary_value(labels, value))
+      Describe(name, help) -> {
+        let n = metric_name(name)
+        match r.watchers[n] {
+          some(w) -> {
+            var watched = w
+            watched.help = help
+            r.watchers[n] = watched
+          }
+          none -> {
+            r = r.known(n, "untyped")
+            var f = r.families[n] ?? new_family("untyped")
+            f.help = help
+            r.families[n] = f
+          }
+        }
+      }
+      Buckets(name, bounds) -> {
+        let n = metric_name(name)
+        match valid_bounds(bounds) {
+          some(b) -> r = r.update(n, "histogram", fn(f: Family) -> Family {
+            var g = f
+            g.bounds = b
+            g.explicit = true
+            g.series = {}
+            g.keys = []
+            g
+          })
+          none -> r = r.misuse(n, "its bucket limits aren't in increasing order")
+        }
+      }
+      Objectives(name, goals) -> r = r.update(metric_name(name), "summary", fn(f: Family) -> Family {
+        var g = f
+        g.goals = goals
+        g.series = {}
+        g.keys = []
+        g
+      })
+      Native(name, opts) -> {
+        let n = metric_name(name)
+        if opts.on {
+          r = r.update(n, "histogram", fn(f: Family) -> Family {
+            var g = f
+            g.native = opts
+            // Only native buckets, unless limits were chosen (as in Go).
+            if not g.explicit {
+              g.bounds = []
+            }
+            g.series = {}
+            g.keys = []
+            g
+          })
+        } else {
+          r = r.misuse(n, "its bucket factor must be above 1")
+        }
+      }
+      Watch(name, kind, help, read) -> {
+        let n = metric_name(name)
+        if r.families.has(n) {
+          r = r.misuse(n, "it is already a {(r.families[n] ?? new_family("")).kind}")
+        } else {
+          if not r.watchers.has(n) {
+            r.order.push(n)
+          }
+          r.watchers[n] = Watcher(kind, help, read)
+        }
+      }
+      Forget(name, labels) -> {
+        let n = metric_name(name)
+        match r.families[n] {
+          some(f) -> {
+            var g = f
+            let key = label_text(labels, reserved(f.kind))
+            g.series.remove(key)
+            var keys: List[String] = []
+            for k in g.keys {
+              if k != key {
+                keys.push(k)
+              }
+            }
+            g.keys = keys
+            r.families[n] = g
+          }
+          none -> {}
+        }
+      }
+      Reset(name) -> {
+        let n = metric_name(name)
+        match r.families[n] {
+          some(f) -> {
+            var g = f
+            g.series = {}
+            g.keys = []
+            r.families[n] = g
+          }
+          none -> {}
+        }
+      }
+      Unregister(name) -> {
+        let n = metric_name(name)
+        r.families.remove(n)
+        r.watchers.remove(n)
+        var order: List[String] = []
+        for o in r.order {
+          if o != n {
+            order.push(o)
+          }
+        }
+        r.order = order
+      }
+      Scrape(reply, open) -> reply.send(r.render(open))
+      ScrapeProto(reply) -> reply.send(r.render_proto())
+      ScrapeOtlp(reply, o, as_json, temporality) -> {
+        let now = time.now_ms()
+        let metrics = r.otlp_metrics(temporality, now)
+        reply.send(OtlpPage(if as_json { o.metrics_json(metrics).to_bytes() } else { o.metrics_proto_otlp(metrics) }, points_in(metrics)))
+        if temporality != "cumulative" {
+          r = r.remember_sent(now)
+        }
+      }
+    }
+    r
+  }
+
+  // Puts `name` in the order the first time it's seen, of `kind`.
+  fn known(self, name: String, kind: String) -> Registry {
+    var r = self
+    if not r.families.has(name) {
+      r.order.push(name)
+      r.families[name] = fresh(name, kind)
+    }
+    r
+  }
+
+  fn update(self, name: String, kind: String, change: fn(Family) -> Family) -> Registry {
+    if self.watchers.has(name) {
+      return self.misuse(name, "it is watched")
+    }
+    var r = self.known(name, kind)
+    var f = r.families[name] ?? fresh(name, kind)
+    if f.kind == "untyped" {
+      f.kind = kind
+    }
+    if f.kind != kind {
+      return r.misuse(name, "it is a {f.kind}, used as a {kind}")
+    }
+    r.families[name] = change(f)
+    r
+  }
+
+  fn misuse(self, name: String, why: String) -> Registry {
+    let errors = "observe_metric_errors_total"
+    if name == errors {
+      return self
+    }
+    self.update(errors, "counter", fn(f: Family) => f.count_in(["metric", name, "reason", why], 1.0, no_exemplar()))
+  }
+
+  fn render(self, open: Bool) -> String {
+    var out = runtime_metrics(open)
+    let now = time.now_ms()
+    for name in self.order {
+      match self.families[name] {
+        some(f) -> out = out + render_family(name, f, open, now)
+        none -> {}
+      }
+      match self.watchers[name] {
+        some(w) -> out = out + render_watcher(name, w, open)
+        none -> {}
+      }
+    }
+    if open {
+      out = out + "# EOF\n"
+    }
+    out
+  }
+
+  fn render_proto(self) -> Bytes {
+    var out = pb_empty()
+    for p in runtime_list() {
+      out = out + delimited(p.plain_proto())
+    }
+    for name in self.order {
+      match self.families[name] {
+        some(f) -> out = out + delimited(family_proto(name, f, time.now_ms()))
+        none -> {}
+      }
+      match self.watchers[name] {
+        some(w) -> {
+          let read = w.read
+          out = out + delimited(Plain(name, w.help, w.kind, [], read()).plain_proto())
+        }
+        none -> {}
+      }
+    }
+    out
+  }
+
+  fn otlp_metrics(self, temporality: String, now: Int) -> List[OtlpMetric] {
+    var out: List[OtlpMetric] = []
+    let started = os.usage().started_ms
+    for p in runtime_list() {
+      out.push(self.plain_otlp(p, temporality, started, now))
+    }
+    for name in self.order {
+      match self.families[name] {
+        some(f) -> out.push(self.family_otlp(name, f, temporality, now))
+        none -> {}
+      }
+      match self.watchers[name] {
+        some(w) -> {
+          let read = w.read
+          out.push(self.plain_otlp(Plain(name, w.help, w.kind, [], read()), temporality, started, now))
+        }
+        none -> {}
+      }
+    }
+    out
+  }
+
+  fn plain_otlp(self, p: Plain, temporality: String, started: Int, now: Int) -> OtlpMetric {
+    if p.kind != "counter" {
+      return OtlpMetric(p.name, p.help, unit_of(p.name), "gauge", false, 0, [point(p.labels, started, now, p.value)])
+    }
+    let delta = delta_for(temporality, true)
+    var value = p.value
+    var start = started
+    if delta {
+      match self.sent["{p.name}\n"] {
+        some(before) -> {
+          value = if p.value >= before.value { p.value - before.value } else { p.value }
+          start = self.sent_ms
+        }
+        none -> {}
+      }
+    }
+    OtlpMetric(otlp_name(p.name, "counter"), p.help, unit_of(p.name), "sum", true, if delta { 1 } else { 2 }, [point(p.labels, start, now, value)])
+  }
+
+  fn family_otlp(self, name: String, f: Family, temporality: String, now: Int) -> OtlpMetric {
+    let delta = delta_for(temporality, false) and (f.kind == "counter" or f.kind == "histogram")
+    var points: List[OtlpPoint] = []
+    for key in f.series.keys() {
+      let s = f.series[key] ?? f.new_series()
+      let before: Series? = if delta { self.sent["{name}\n{key}"] } else { none }
+      var start = s.created_ms
+      match before {
+        some(_) -> start = self.sent_ms
+        none -> {}
+      }
+      var p = point(s.labels, start, now, s.value)
+      match f.kind {
+        "counter" -> {
+          match before {
+            some(b) -> p.value = if s.value >= b.value { s.value - b.value } else { s.value }
+            none -> {}
+          }
+          if s.ex.trace_id != "" {
+            p.exemplars = [s.ex]
+          }
+        }
+        "histogram" -> p = f.histogram_point(s, before, p)
+        "summary" -> {
+          let fresh = if f.goals.quantiles.len() > 0 { f.goals.quantiles_now(s, now) } else { s }
+          p.count = fresh.count
+          p.sum = fresh.sum
+          if f.goals.quantiles.len() > 0 {
+            let head = fresh.summary.streams[fresh.summary.head]
+            for q in f.goals.quantiles {
+              p.quantiles.push(q)
+              p.values.push(f.goals.stream_query(head, q))
+            }
+          }
+        }
+        _ -> {}
+      }
+      points.push(p)
+    }
+    let data = match f.kind {
+      "counter" -> "sum"
+      "histogram" -> if f.native.on { "exponential_histogram" } else { "histogram" }
+      "summary" -> "summary"
+      _ -> "gauge"
+    }
+    let t = if data == "gauge" or data == "summary" { 0 } else if delta { 1 } else { 2 }
+    OtlpMetric(otlp_name(name, f.kind), f.help, unit_of(name), data, f.kind == "counter", t, points)
+  }
+
+  // After a delta send: every series as it was sent, for the next one.
+  fn remember_sent(self, now: Int) -> Registry {
+    var r = self
+    var sent: Map[String, Series] = {}
+    for name in r.order {
+      match r.families[name] {
+        some(f) -> {
+          for key in f.series.keys() {
+            match f.series[key] {
+              some(s) -> sent["{name}\n{key}"] = s
+              none -> {}
+            }
+          }
+        }
+        none -> {}
+      }
+      match r.watchers[name] {
+        some(w) -> {
+          let read = w.read
+          sent["{name}\n"] = value_series(read())
+        }
+        none -> {}
+      }
+    }
+    for p in runtime_list() {
+      sent["{p.name}\n"] = value_series(p.value)
+    }
+    r.sent = sent
+    r.sent_ms = now
+    r
+  }
 }
 
 // A metric read at each scrape.
@@ -492,149 +1255,8 @@ fn registry() {
   let inbox: Channel[Metric] = channel_named("observe.metrics")
   var r = Registry({}, [], {}, {}, time.now_ms())
   for m in inbox {
-    r = apply(r, m)
+    r = r.apply(m)
   }
-}
-
-fn apply(reg: Registry, m: Metric) -> Registry {
-  var r = reg
-  match m {
-    Count(name, labels, by, ex) -> r = update(r, metric_name(name), "counter", fn(f: Family) => count_in(f, labels, by, ex))
-    Set(name, labels, value) -> r = update(r, metric_name(name), "gauge", fn(f: Family) => put(f, labels, value, false))
-    Change(name, labels, by) -> r = update(r, metric_name(name), "gauge", fn(f: Family) => put(f, labels, by, true))
-    Record(name, labels, value, ex) -> r = update(r, metric_name(name), "histogram", fn(f: Family) => observe_value(f, labels, value, ex))
-    Summarize(name, labels, value) -> r = update(r, metric_name(name), "summary", fn(f: Family) => summary_value(f, labels, value))
-    Describe(name, help) -> {
-      let n = metric_name(name)
-      match r.watchers[n] {
-        some(w) -> {
-          var watched = w
-          watched.help = help
-          r.watchers[n] = watched
-        }
-        none -> {
-          r = known(r, n, "untyped")
-          var f = r.families[n] ?? new_family("untyped")
-          f.help = help
-          r.families[n] = f
-        }
-      }
-    }
-    Buckets(name, bounds) -> {
-      let n = metric_name(name)
-      match valid_bounds(bounds) {
-        some(b) -> r = update(r, n, "histogram", fn(f: Family) -> Family {
-          var g = f
-          g.bounds = b
-          g.explicit = true
-          g.series = {}
-          g.keys = []
-          g
-        })
-        none -> r = misuse(r, n, "its bucket limits aren't in increasing order")
-      }
-    }
-    Objectives(name, goals) -> r = update(r, metric_name(name), "summary", fn(f: Family) -> Family {
-      var g = f
-      g.goals = goals
-      g.series = {}
-      g.keys = []
-      g
-    })
-    Native(name, opts) -> {
-      let n = metric_name(name)
-      if opts.on {
-        r = update(r, n, "histogram", fn(f: Family) -> Family {
-          var g = f
-          g.native = opts
-          // Only native buckets, unless limits were chosen (as in Go).
-          if not g.explicit {
-            g.bounds = []
-          }
-          g.series = {}
-          g.keys = []
-          g
-        })
-      } else {
-        r = misuse(r, n, "its bucket factor must be above 1")
-      }
-    }
-    Watch(name, kind, help, read) -> {
-      let n = metric_name(name)
-      if r.families.has(n) {
-        r = misuse(r, n, "it is already a {(r.families[n] ?? new_family("")).kind}")
-      } else {
-        if not r.watchers.has(n) {
-          r.order.push(n)
-        }
-        r.watchers[n] = Watcher(kind, help, read)
-      }
-    }
-    Forget(name, labels) -> {
-      let n = metric_name(name)
-      match r.families[n] {
-        some(f) -> {
-          var g = f
-          let key = label_text(labels, reserved(f.kind))
-          g.series.remove(key)
-          var keys: List[String] = []
-          for k in g.keys {
-            if k != key {
-              keys.push(k)
-            }
-          }
-          g.keys = keys
-          r.families[n] = g
-        }
-        none -> {}
-      }
-    }
-    Reset(name) -> {
-      let n = metric_name(name)
-      match r.families[n] {
-        some(f) -> {
-          var g = f
-          g.series = {}
-          g.keys = []
-          r.families[n] = g
-        }
-        none -> {}
-      }
-    }
-    Unregister(name) -> {
-      let n = metric_name(name)
-      r.families.remove(n)
-      r.watchers.remove(n)
-      var order: List[String] = []
-      for o in r.order {
-        if o != n {
-          order.push(o)
-        }
-      }
-      r.order = order
-    }
-    Scrape(reply, open) -> reply.send(render(r, open))
-    ScrapeProto(reply) -> reply.send(render_proto(r))
-    ScrapeOtlp(reply, o, as_json, temporality) -> {
-      let now = time.now_ms()
-      let metrics = otlp_metrics(r, temporality, now)
-      reply.send(OtlpPage(if as_json { metrics_json(o, metrics).to_bytes() } else { metrics_proto_otlp(o, metrics) }, points_in(metrics)))
-      if temporality != "cumulative" {
-        r = remember_sent(r, now)
-      }
-    }
-  }
-  r
-}
-
-// Puts `name` in the order the first time it's seen, of `kind`.
-fn known(reg: Registry, name: String, kind: String) -> Registry {
-  var r = reg
-  if not r.families.has(name) {
-    r.order.push(name)
-    r.families[name] = fresh(name, kind)
-  }
-  r
 }
 
 /*
@@ -642,29 +1264,6 @@ fn known(reg: Registry, name: String, kind: String) -> Registry {
   family is of one kind: using a counter as a gauge changes nothing, and
   observe_metric_errors_total{metric, reason} counts it (Go would panic).
 */
-fn update(reg: Registry, name: String, kind: String, change: fn(Family) -> Family) -> Registry {
-  if reg.watchers.has(name) {
-    return misuse(reg, name, "it is watched")
-  }
-  var r = known(reg, name, kind)
-  var f = r.families[name] ?? fresh(name, kind)
-  if f.kind == "untyped" {
-    f.kind = kind
-  }
-  if f.kind != kind {
-    return misuse(r, name, "it is a {f.kind}, used as a {kind}")
-  }
-  r.families[name] = change(f)
-  r
-}
-
-fn misuse(reg: Registry, name: String, why: String) -> Registry {
-  let errors = "observe_metric_errors_total"
-  if name == errors {
-    return reg
-  }
-  update(reg, errors, "counter", fn(f: Family) => count_in(f, ["metric", name, "reason", why], 1.0, no_exemplar()))
-}
 
 // Increasing limits, without a last +Inf (the +Inf bucket is always
 // there); none if they don't increase.
@@ -728,106 +1327,6 @@ fn no_exemplar() -> Exemplar {
   Exemplar("", "", 0.0, 0)
 }
 
-fn new_series(f: Family) -> Series {
-  let n = if f.kind == "histogram" { f.bounds.len() } else { 0 }
-  let ex = if f.kind == "histogram" { List.filled(n + 1, no_exemplar()) } else { [] }
-  var streams: List[Stream] = []
-  if f.kind == "summary" and f.goals.quantiles.len() > 0 {
-    var i = 0
-    while i < f.goals.age_buckets {
-      streams.push(new_stream())
-      i += 1
-    }
-  }
-  let now = time.now_ms()
-  let step = step_ms(f.goals)
-  Series(0.0, List.filled(n, 0), 0.0, 0, no_exemplar(), ex, Summary([], now + step, streams, 0, now + step), [], new_native(f.native, now), [], time.now().ns / 1_000_000)
-}
-
-// The series for these labels (new and empty the first time), and the
-// family with it in its order.
-fn series_of(family: Family, key: String) -> Series {
-  match family.series[key] {
-    some(s) -> s
-    none -> new_series(family)
-  }
-}
-
-fn store(f: Family, key: String, series: Series) -> Family {
-  var s = series
-  if s.labels.len() == 0 and key != "" {
-    s.labels = pairs_of_key(key)
-  }
-  var family = f
-  if not family.series.has(key) {
-    family.keys.push(key)
-  }
-  family.series[key] = s
-  family
-}
-
-// A counter: adds (a counter only goes up: negative amounts are ignored).
-fn count_in(f: Family, labels: List[String], by: Float, ex: Exemplar) -> Family {
-  if by < 0.0 or by.is_nan() {
-    return f
-  }
-  let key = label_text(labels, "")
-  var s = series_of(f, key)
-  s.value = s.value + by
-  if ex.trace_id != "" {
-    s.ex = ex
-  }
-  store(f, key, s)
-}
-
-// A gauge: replaces, or (`relative`) adds.
-fn put(f: Family, labels: List[String], value: Float, relative: Bool) -> Family {
-  let key = label_text(labels, "")
-  var s = series_of(f, key)
-  s.value = if relative { s.value + value } else { value }
-  store(f, key, s)
-}
-
-// A histogram: counts the value in the first bucket whose limit it doesn't
-// pass (or in none: the +Inf bucket is the total).
-fn observe_value(f: Family, labels: List[String], value: Float, ex: Exemplar) -> Family {
-  let key = label_text(labels, "le")
-  store(f, key, observe_series(f, series_of(f, key), value, ex, time.now_ms()))
-}
-
-fn observe_series(f: Family, series: Series, value: Float, ex: Exemplar, now: Int) -> Series {
-  var s = series
-  var i = 0
-  while i < f.bounds.len() and value > f.bounds[i] {
-    i += 1
-  }
-  if i < f.bounds.len() {
-    s.counts[i] = s.counts[i] + 1
-  }
-  if ex.trace_id != "" {
-    s.bucket_ex[i] = ex
-  }
-  s.sum = s.sum + value
-  s.count = s.count + 1
-  if f.native.on {
-    s = native_observe(f, s, value, ex, now)
-  }
-  s
-}
-
-// A summary: the value goes to its buffer, then to its streams.
-fn summary_value(f: Family, labels: List[String], value: Float) -> Family {
-  let key = label_text(labels, "quantile")
-  var s = series_of(f, key)
-  if f.goals.quantiles.len() == 0 {
-    s.sum = s.sum + value
-    s.count = s.count + 1
-    return store(f, key, s)
-  }
-  s = summary_observe(f.goals, s, value, time.now_ms())
-  store(f, key, s)
-}
-
 // The label name that would clash with the kind's own (`le`, `quantile`).
 fn reserved(kind: String) -> String {
   match kind {
@@ -884,183 +1383,6 @@ fn buffer_size() -> Int {
   500
 }
 
-fn step_ms(g: Goals) -> Int {
-  max(g.max_age_ms / max(g.age_buckets, 1), 1)
-}
-
-fn summary_observe(g: Goals, series: Series, value: Float, now: Int) -> Series {
-  var s = series
-  if now > s.summary.hot_expires {
-    s = flush_hot(g, s, now)
-  }
-  s.summary.hot.push(value)
-  if s.summary.hot.len() >= buffer_size() {
-    s = flush_hot(g, s, now)
-  }
-  s
-}
-
-// The waiting values go into every stream, counted in the sum and count;
-// the streams move on if their time is up.
-fn flush_hot(g: Goals, series: Series, now: Int) -> Series {
-  var s = series
-  let step = step_ms(g)
-  while now > s.summary.hot_expires {
-    s.summary.hot_expires = s.summary.hot_expires + step
-  }
-  for v in s.summary.hot {
-    var i = 0
-    while i < s.summary.streams.len() {
-      s.summary.streams[i] = stream_insert(g, s.summary.streams[i], v)
-      i += 1
-    }
-    s.sum = s.sum + v
-    s.count = s.count + 1
-  }
-  s.summary.hot = []
-  // The head stream has covered its time: emptied, it starts again as
-  // the newest, and the next one answers.
-  while now >= s.summary.head_expires {
-    s.summary.streams[s.summary.head] = new_stream()
-    s.summary.head = (s.summary.head + 1) % s.summary.streams.len()
-    s.summary.head_expires = s.summary.head_expires + step
-  }
-  s
-}
-
-fn stream_insert(g: Goals, st: Stream, v: Float) -> Stream {
-  var s = st
-  s.buffer.push(v)
-  s.sorted = false
-  if s.buffer.len() >= buffer_size() {
-    s = stream_flush(g, s)
-  }
-  s
-}
-
-fn stream_flush(g: Goals, st: Stream) -> Stream {
-  var s = st
-  s.samples = merge(g, s.n, s.samples, sort_floats(s.buffer))
-  s.n = s.n + s.buffer.len().to_float()
-  s.buffer = []
-  s.sorted = true
-  s.samples = compress(g, s.n, s.samples)
-  s
-}
-
-// How far a sample at rank `r` may be off, out of `n` values: the least
-// any target allows.
-fn allowed(g: Goals, n: Float, r: Float) -> Float {
-  var least = 1.7976931348623157e308
-  var i = 0
-  while i < g.quantiles.len() {
-    let q = g.quantiles[i]
-    let e = g.errors[i]
-    let f = if q * n <= r { 2.0 * e * r / q } else { 2.0 * e * (n - r) / (1.0 - q) }
-    if f < least {
-      least = f
-    }
-    i += 1
-  }
-  least
-}
-
-// Adds sorted new values to the samples (which stand for `n` values).
-fn merge(g: Goals, n: Float, samples: List[Sample], values: List[Float]) -> List[Sample] {
-  var out: List[Sample] = []
-  var count = n
-  var r = 0.0
-  var i = 0
-  for v in values {
-    while i < samples.len() and samples[i].value <= v {
-      out.push(samples[i])
-      r += samples[i].width
-      i += 1
-    }
-    if i < samples.len() {
-      let d = (allowed(g, count, r)).floor() - 1.0
-      out.push(Sample(v, 1.0, if d > 0.0 { d } else { 0.0 }))
-    } else {
-      out.push(Sample(v, 1.0, 0.0))
-    }
-    count += 1.0
-    r += 1.0
-  }
-  while i < samples.len() {
-    out.push(samples[i])
-    i += 1
-  }
-  out
-}
-
-// Joins neighbouring samples while the error allows it, from the largest.
-fn compress(g: Goals, n: Float, samples: List[Sample]) -> List[Sample] {
-  if samples.len() < 2 {
-    return samples
-  }
-  var x = samples[samples.len() - 1]
-  var r = n - 1.0 - x.width
-  var kept: List[Sample] = []
-  var i = samples.len() - 2
-  while i >= 0 {
-    let c = samples[i]
-    if c.width + x.width + x.delta <= allowed(g, n, r) {
-      x.width = x.width + c.width
-    } else {
-      kept.push(x)
-      x = c
-    }
-    r -= c.width
-    i -= 1
-  }
-  kept.push(x)
-  var out: List[Sample] = []
-  var j = kept.len() - 1
-  while j >= 0 {
-    out.push(kept[j])
-    j -= 1
-  }
-  out
-}
-
-// The value at quantile `q` of a stream; NaN when it holds nothing.
-fn stream_query(g: Goals, st: Stream, q: Float) -> Float {
-  if st.samples.len() == 0 {
-    // Too few values yet for a merge: exact, from the buffer.
-    let l = st.buffer.len()
-    if l == 0 {
-      return 0.0 / 0.0
-    }
-    let sorted = sort_floats(st.buffer)
-    var i = (l.to_float() * q).ceil().to_int() ?? 0
-    if i > 0 {
-      i -= 1
-    }
-    return sorted[i]
-  }
-  let s = stream_flush(g, st)
-  var t = (q * s.n).ceil()
-  t += (allowed(g, s.n, t) / 2.0).ceil()
-  var p = s.samples[0]
-  var r = 0.0
-  var i = 1
-  while i < s.samples.len() {
-    let c = s.samples[i]
-    r += p.width
-    if r + c.width + c.delta > t {
-      return p.value
-    }
-    p = c
-    i += 1
-  }
-  p.value
-}
-
-// The summary's quantiles now, in order: waiting values first go in.
-fn quantiles_now(g: Goals, series: Series, now: Int) -> Series {
-  flush_hot(g, series, now)
-}
-
 // Sorted, smallest first (merge sort).
 fn sort_floats(xs: List[Float]) -> List[Float] {
   if xs.len() < 2 {
@@ -1101,37 +1423,19 @@ fn sort_floats(xs: List[Float]) -> List[Float] {
   in Prometheus's text format, or (`open`) in OpenMetrics, which also
   carries exemplars and ends with `# EOF`.
 */
-fn render(r: Registry, open: Bool) -> String {
-  var out = runtime_metrics(open)
-  let now = time.now_ms()
-  for name in r.order {
-    match r.families[name] {
-      some(f) -> out = out + render_family(name, f, open, now)
-      none -> {}
-    }
-    match r.watchers[name] {
-      some(w) -> out = out + render_watcher(name, w, open)
-      none -> {}
-    }
-  }
-  if open {
-    out = out + "# EOF\n"
-  }
-  out
-}
 
 fn render_family(name: String, f: Family, open: Bool, now: Int) -> String {
   // OpenMetrics names a counter without `_total`, and its sample with it.
   let family = if open and f.kind == "counter" and name.ends_with("_total") { name.slice(0, name.len() - 6) } else { name }
   var out = head_lines(family, f.help, f.kind, open)
   for key in f.series.keys() {
-    let s = f.series[key] ?? new_series(f)
+    let s = f.series[key] ?? f.new_series()
     match f.kind {
       "histogram" -> out = out + render_histogram(name, key, f.bounds, s, open)
       "summary" -> out = out + render_summary(name, key, f.goals, s, open, now)
       "counter" -> {
         let sample = if open { "{family}_total" } else { name }
-        out = out + "{sample}{key} {value_text(s.value, open)}{exemplar_text(s.ex, open)}\n"
+        out = out + "{sample}{key} {value_text(s.value, open)}{s.ex.exemplar_text(open)}\n"
       }
       _ -> out = out + "{name}{key} {value_text(s.value, open)}\n"
     }
@@ -1141,7 +1445,7 @@ fn render_family(name: String, f: Family, open: Bool, now: Int) -> String {
 
 fn render_watcher(name: String, w: Watcher, open: Bool) -> String {
   let read = w.read
-  plain_text(Plain(name, w.help, w.kind, [], read()), open)
+  Plain(name, w.help, w.kind, [], read()).plain_text(open)
 }
 
 // `# HELP` (when there's a text) and `# TYPE`.
@@ -1164,10 +1468,10 @@ fn render_histogram(name: String, key: String, bounds: List[Float], s: Series, o
   var i = 0
   while i < bounds.len() {
     total += s.counts[i]
-    out = out + "{name}_bucket{with_label(key, "le", value_text(bounds[i], open))} {total}{exemplar_text(s.bucket_ex[i], open)}\n"
+    out = out + "{name}_bucket{with_label(key, "le", value_text(bounds[i], open))} {total}{s.bucket_ex[i].exemplar_text(open)}\n"
     i += 1
   }
-  out = out + "{name}_bucket{with_label(key, "le", "+Inf")} {s.count}{exemplar_text(s.bucket_ex[bounds.len()], open)}\n"
+  out = out + "{name}_bucket{with_label(key, "le", "+Inf")} {s.count}{s.bucket_ex[bounds.len()].exemplar_text(open)}\n"
   out = out + "{name}_sum{key} {value_text(s.sum, open)}\n"
   out + "{name}_count{key} {s.count}\n"
 }
@@ -1176,25 +1480,14 @@ fn render_summary(name: String, key: String, g: Goals, series: Series, open: Boo
   var out = ""
   var s = series
   if g.quantiles.len() > 0 {
-    s = quantiles_now(g, series, now)
+    s = g.quantiles_now(series, now)
     let head = s.summary.streams[s.summary.head]
     for q in g.quantiles {
-      out = out + "{name}{with_label(key, "quantile", value_text(q, open))} {value_text(stream_query(g, head, q), open)}\n"
+      out = out + "{name}{with_label(key, "quantile", value_text(q, open))} {value_text(g.stream_query(head, q), open)}\n"
     }
   }
   out = out + "{name}_sum{key} {value_text(s.sum, open)}\n"
   out + "{name}_count{key} {s.count}\n"
-}
-
-// ` # {trace_id="...",span_id="..."} 0.042 1767225600.123` in OpenMetrics;
-// nothing in the text format, or without an exemplar.
-fn exemplar_text(ex: Exemplar, open: Bool) -> String {
-  if not open or ex.trace_id == "" {
-    return ""
-  }
-  let ms = ex.at_ms % 1000
-  let pad = if ms < 10 { "00" } else if ms < 100 { "0" } else { "" }
-  " # \{trace_id=\"{ex.trace_id}\",span_id=\"{ex.span_id}\"} {value_text(ex.value, true)} {ex.at_ms / 1000}.{pad}{ms}"
 }
 
 // A number in the text format, or in OpenMetrics (where a whole number
@@ -1214,6 +1507,18 @@ type Plain {
   kind: String
   labels: List[String]
   value: Float
+
+  // One metric with one value, in a text format.
+  fn plain_text(self, open: Bool) -> String {
+    let counter = open and self.kind == "counter"
+    let family = if counter and self.name.ends_with("_total") { self.name.slice(0, self.name.len() - 6) } else { self.name }
+    let sample = if counter { "{family}_total" } else { self.name }
+    head_lines(family, self.help, self.kind, open) + "{sample}{label_text(self.labels, "")} {value_text(self.value, open)}\n"
+  }
+
+  fn plain_proto(self) -> Bytes {
+    family_head(self.name, self.help, self.kind) + pb_message(4, label_pairs_proto(self.labels) + simple_value(self.kind, self.value))
+  }
 }
 
 /*
@@ -1252,17 +1557,9 @@ fn runtime_list() -> List[Plain] {
 fn runtime_metrics(open: Bool) -> String {
   var out = ""
   for p in runtime_list() {
-    out = out + plain_text(p, open)
+    out = out + p.plain_text(open)
   }
   out
-}
-
-// One metric with one value, in a text format.
-fn plain_text(p: Plain, open: Bool) -> String {
-  let counter = open and p.kind == "counter"
-  let family = if counter and p.name.ends_with("_total") { p.name.slice(0, p.name.len() - 6) } else { p.name }
-  let sample = if counter { "{family}_total" } else { p.name }
-  head_lines(family, p.help, p.kind, open) + "{sample}{label_text(p.labels, "")} {value_text(p.value, open)}\n"
 }
 
 // ---------------------------------------------------------------- names, labels, numbers
@@ -1427,6 +1724,10 @@ type NativeOpts {
   max_buckets: Int
   min_reset_ms: Int
   max_zero_threshold: Float
+
+  fn new_native(self, now: Int) -> NativeState {
+    NativeState(self.schema, self.zero_threshold, 0, {}, {}, if self.on { schema_bounds(self.schema) } else { [] }, now)
+  }
 }
 
 type NativeState {
@@ -1439,6 +1740,16 @@ type NativeState {
   bounds: List[Float]
   // When the histogram last started again.
   reset_ms: Int
+
+  // Half the precision: buckets 2k-1 and 2k become bucket k.
+  fn halve(self) -> NativeState {
+    var out = self
+    out.schema = self.schema - 1
+    out.bounds = schema_bounds(out.schema)
+    out.positive = merged(self.positive)
+    out.negative = merged(self.negative)
+    out
+  }
 }
 
 type Frexp {
@@ -1470,7 +1781,7 @@ fn native_with(name: String, factor: Float, zero_threshold: Float, max_buckets: 
   let on = factor > 1.0 and factor < 1.0e300
   let zero = if zero_threshold > 0.0 { zero_threshold } else { 0.0 }
   let widest = if max_zero_threshold > zero { max_zero_threshold } else { zero }
-  send(Native(name, NativeOpts(on, if on { pick_schema(factor) } else { 0 }, zero, max(max_buckets, 0), max(min_reset_ms, 0), widest)))
+  Native(name, NativeOpts(on, if on { pick_schema(factor) } else { 0 }, zero, max(max_buckets, 0), max(min_reset_ms, 0), widest)).send()
 }
 
 // Go's default: 2^-128, small enough that only 0 (and what is too small
@@ -1481,10 +1792,6 @@ fn default_zero_threshold() -> Float {
 
 fn no_native() -> NativeOpts {
   NativeOpts(false, 0, 0.0, 0, 0, 0.0)
-}
-
-fn new_native(o: NativeOpts, now: Int) -> NativeState {
-  NativeState(o.schema, o.zero_threshold, 0, {}, {}, if o.on { schema_bounds(o.schema) } else { [] }, now)
 }
 
 // The most precise schema whose buckets grow by at most `factor`.
@@ -1562,31 +1869,6 @@ fn upper_bound(key: Int, schema: Int) -> Float {
   math.pow(2.0, key.to_float() * math.pow(2.0, (-schema).to_float()))
 }
 
-fn native_observe(f: Family, series: Series, v: Float, ex: Exemplar, now: Int) -> Series {
-  var s = series
-  if v.is_nan() {
-    // In the count and sum (which become NaN), in no bucket: as Go.
-    return s
-  }
-  let a = v.abs()
-  if a <= s.nh.zero_threshold {
-    s.nh.zero_count = s.nh.zero_count + 1
-  } else if v > 0.0 {
-    let key = bucket_key(a, s.nh)
-    s.nh.positive[key] = (s.nh.positive[key] ?? 0) + 1
-  } else {
-    let key = bucket_key(a, s.nh)
-    s.nh.negative[key] = (s.nh.negative[key] ?? 0) + 1
-  }
-  if ex.trace_id != "" {
-    s.nh_ex = latest(s.nh_ex, ex, 10)
-  }
-  if f.native.max_buckets > 0 and s.nh.positive.len() + s.nh.negative.len() > f.native.max_buckets {
-    return limit_buckets(f, s, v, ex, now)
-  }
-  s
-}
-
 // The last `n` exemplars, the newest last.
 fn latest(xs: List[Exemplar], ex: Exemplar, n: Int) -> List[Exemplar] {
   var out: List[Exemplar] = []
@@ -1605,32 +1887,6 @@ fn latest(xs: List[Exemplar], ex: Exemplar, n: Int) -> List[Exemplar] {
   closest to 0 (if that stays within `max_zero_threshold`), or else every
   two buckets become one (the schema goes down by one).
 */
-fn limit_buckets(f: Family, series: Series, v: Float, ex: Exemplar, now: Int) -> Series {
-  var s = series
-  if f.native.min_reset_ms > 0 and now - s.nh.reset_ms >= f.native.min_reset_ms {
-    var fresh_series = new_series(f)
-    fresh_series.labels = s.labels
-    return observe_series(f, fresh_series, v, ex, now)
-  }
-  // From now, min_reset_ms must pass before starting again (as Go).
-  s.nh.reset_ms = now
-  if f.native.max_zero_threshold > s.nh.zero_threshold {
-    let smallest = min(first_key(s.nh.positive), first_key(s.nh.negative))
-    let wider = upper_bound(smallest, s.nh.schema)
-    if wider <= f.native.max_zero_threshold {
-      let moved = (s.nh.positive[smallest] ?? 0) + (s.nh.negative[smallest] ?? 0)
-      let _ = s.nh.positive.remove(smallest)
-      let _ = s.nh.negative.remove(smallest)
-      s.nh.zero_count = s.nh.zero_count + moved
-      s.nh.zero_threshold = wider
-      return s
-    }
-  }
-  if s.nh.schema > -4 {
-    s.nh = halve(s.nh)
-  }
-  s
-}
 
 // The smallest key (the bucket closest to 0), or the largest Int if none.
 fn first_key(m: Map[Int, Int]) -> Int {
@@ -1641,16 +1897,6 @@ fn first_key(m: Map[Int, Int]) -> Int {
     }
   }
   least
-}
-
-// Half the precision: buckets 2k-1 and 2k become bucket k.
-fn halve(st: NativeState) -> NativeState {
-  var out = st
-  out.schema = st.schema - 1
-  out.bounds = schema_bounds(out.schema)
-  out.positive = merged(st.positive)
-  out.negative = merged(st.negative)
-  out
 }
 
 fn merged(m: Map[Int, Int]) -> Map[Int, Int] {
@@ -1702,26 +1948,6 @@ fn sort_ints(xs: List[Int]) -> List[Int] {
   message after its length): the only one that carries native histograms.
   Prometheus asks for it first when native histograms are on.
 */
-fn render_proto(r: Registry) -> Bytes {
-  var out = pb_empty()
-  for p in runtime_list() {
-    out = out + delimited(plain_proto(p))
-  }
-  for name in r.order {
-    match r.families[name] {
-      some(f) -> out = out + delimited(family_proto(name, f, time.now_ms()))
-      none -> {}
-    }
-    match r.watchers[name] {
-      some(w) -> {
-        let read = w.read
-        out = out + delimited(plain_proto(Plain(name, w.help, w.kind, [], read())))
-      }
-      none -> {}
-    }
-  }
-  out
-}
 
 fn delimited(message: Bytes) -> Bytes {
   pb_varint(message.len()) + message
@@ -1746,10 +1972,6 @@ fn family_head(name: String, help: String, kind: String) -> Bytes {
   out + pb_uint(3, type_number(kind))
 }
 
-fn plain_proto(p: Plain) -> Bytes {
-  family_head(p.name, p.help, p.kind) + pb_message(4, label_pairs_proto(p.labels) + simple_value(p.kind, p.value))
-}
-
 // A counter's or gauge's value, in its field (an untyped metric never
 // has one: its first use gives it a kind).
 fn simple_value(kind: String, v: Float) -> Bytes {
@@ -1759,12 +1981,12 @@ fn simple_value(kind: String, v: Float) -> Bytes {
 fn family_proto(name: String, f: Family, now: Int) -> Bytes {
   var out = family_head(name, f.help, f.kind)
   for key in f.series.keys() {
-    let s = f.series[key] ?? new_series(f)
+    let s = f.series[key] ?? f.new_series()
     let labels = label_pairs_proto(s.labels)
     let metric = match f.kind {
       "counter" -> labels + pb_message(3, pb_double(1, s.value) + exemplar_field(2, s.ex) + pb_message(3, timestamp_proto(s.created_ms)))
-      "histogram" -> labels + pb_message(7, histogram_proto(f, s))
-      "summary" -> labels + pb_message(4, summary_proto(f.goals, s, now))
+      "histogram" -> labels + pb_message(7, f.histogram_proto(s))
+      "summary" -> labels + pb_message(4, f.goals.summary_proto(s, now))
       _ -> labels + simple_value(f.kind, s.value)
     }
     out = out + pb_message(4, metric)
@@ -1791,38 +2013,7 @@ fn exemplar_field(field: Int, ex: Exemplar) -> Bytes {
   if ex.trace_id == "" {
     return pb_empty()
   }
-  pb_message(field, exemplar_proto(ex))
-}
-
-fn exemplar_proto(ex: Exemplar) -> Bytes {
-  label_pairs_proto(["trace_id", ex.trace_id, "span_id", ex.span_id]) + pb_double(2, ex.value) + pb_message(3, timestamp_proto(ex.at_ms))
-}
-
-fn histogram_proto(f: Family, s: Series) -> Bytes {
-  var out = pb_uint(1, s.count) + pb_double(2, s.sum)
-  // Classic buckets, cumulative; the +Inf one is the count.
-  var total = 0
-  var i = 0
-  while i < f.bounds.len() {
-    total += s.counts[i]
-    out = out + pb_message(3, pb_uint(1, total) + pb_double(2, f.bounds[i]) + exemplar_field(3, s.bucket_ex[i]))
-    i += 1
-  }
-  if f.native.on {
-    let st = s.nh
-    out = out + pb_sint(5, st.schema) + pb_double(6, st.zero_threshold) + pb_uint(7, st.zero_count)
-    let negative = spans_proto(st.negative, 9, 10)
-    var positive = spans_proto(st.positive, 12, 13)
-    // Nothing yet, and no zero bucket: one empty span says "native".
-    if st.zero_threshold == 0.0 and st.zero_count == 0 and positive.len() == 0 and negative.len() == 0 {
-      positive = pb_message(12, pb_sint(1, 0) + pb_uint(2, 0))
-    }
-    out = out + negative + positive
-    for ex in s.nh_ex {
-      out = out + pb_message(16, exemplar_proto(ex))
-    }
-  }
-  out + pb_message(15, timestamp_proto(s.created_ms))
+  pb_message(field, ex.exemplar_proto())
 }
 
 /*
@@ -1869,19 +2060,6 @@ fn spans_proto(m: Map[Int, Int], span_field: Int, delta_field: Int) -> Bytes {
     i += 1
   }
   spans + deltas
-}
-
-fn summary_proto(g: Goals, series: Series, now: Int) -> Bytes {
-  var s = series
-  var quantiles = pb_empty()
-  if g.quantiles.len() > 0 {
-    s = quantiles_now(g, series, now)
-    let head = s.summary.streams[s.summary.head]
-    for q in g.quantiles {
-      quantiles = quantiles + pb_message(3, pb_double(1, q) + pb_double(2, stream_query(g, head, q)))
-    }
-  }
-  pb_uint(1, s.count) + pb_double(2, s.sum) + quantiles + pb_message(4, timestamp_proto(s.created_ms))
 }
 
 // A double (wire type 1).
@@ -1943,7 +2121,7 @@ fn push_as(method: String, gateway: String, job: String, grouping: List[String])
     some(target) -> {
       let body = if method == "DELETE" { pb_empty() } else { metrics_text().to_bytes() }
       let kind = if method == "DELETE" { "" } else { "text/plain; version=0.0.4; charset=utf-8" }
-      let a = exchange(target, method, kind, [], body)
+      let a = target.exchange(method, kind, [], body)
       if a.code == 0 {
         return Unavailable("no answer from the Pushgateway at {gateway}")
       }
@@ -2000,6 +2178,31 @@ type Attribute {
   // case for a list of them.
   kind: String
   values: List[String]
+
+  fn value_json(self, length: Int) -> String {
+    let one = self.kind.lower()
+    if self.kind == one {
+      return scalar_json(one, self.values[0], length)
+    }
+    var items = ""
+    for v in self.values {
+      items = items + (if items == "" { "" } else { "," }) + scalar_json(one, v, length)
+    }
+    '{"arrayValue":{"values":[' + items + "]}}"
+  }
+
+  // An AnyValue: its one field is always written, even when it's 0 or "".
+  fn any_value(self, length: Int) -> Bytes {
+    let one = self.kind.lower()
+    if self.kind == one {
+      return scalar_proto(one, self.values[0], length)
+    }
+    var items = pb_empty()
+    for v in self.values {
+      items = items + pb_message(1, scalar_proto(one, v, length))
+    }
+    pb_message(5, items)
+  }
 }
 
 // Something that happened at a moment during a span: a retry, a cache miss.
@@ -2052,6 +2255,128 @@ type Span {
   sampled: Bool
   // It started its trace in this process: ending it ends the trace here.
   root: Bool
+
+  // Adds a text attribute (OpenTelemetry's names, like "http.route", or your
+  // own, like "order.id"). Setting a name again replaces its value.
+  fn attr(self, key: String, value: String) -> Span {
+    self.with_attr(text(key, value))
+  }
+
+  // Adds a whole-number attribute.
+  fn attr_int(self, key: String, value: Int) -> Span {
+    self.with_attr(int(key, value))
+  }
+
+  // Adds a decimal attribute.
+  fn attr_float(self, key: String, value: Float) -> Span {
+    self.with_attr(float(key, value))
+  }
+
+  // Adds a true-or-false attribute.
+  fn attr_bool(self, key: String, value: Bool) -> Span {
+    self.with_attr(bool(key, value))
+  }
+
+  // Adds an attribute of any type (observe.int, observe.texts...).
+  fn with_attr(self, a: Attribute) -> Span {
+    var out = self
+    out.attrs.push(a)
+    out
+  }
+
+  // Adds several attributes.
+  fn with_attrs(self, attrs: List[Attribute]) -> Span {
+    var out = self
+    for a in attrs {
+      out.attrs.push(a)
+    }
+    out
+  }
+
+  // Gives the span another name (once the route is known, say).
+  fn rename(self, name: String) -> Span {
+    var out = self
+    out.name = name
+    out
+  }
+
+  // Notes something that happened now, during the span.
+  fn event(self, name: String) -> Span {
+    self.event_with(name, [])
+  }
+
+  // Notes something that happened now, with attributes.
+  fn event_with(self, name: String, attrs: List[Attribute]) -> Span {
+    var out = self
+    out.events.push(Event(name, time.now().ns, attrs))
+    out
+  }
+
+  fn record_error(self, e: Error) -> Span {
+    self.event_with("exception", [text("exception.type", kind_name(e.kind)), text("exception.message", e.message)])
+  }
+
+  // Notes the failure (record_error), then ends the span as failed with its
+  // message.
+  fn fail_with(self, e: Error) {
+    self.record_error(e).fail(e.message)
+  }
+
+  // Links the span to another trace's span, given by its traceparent (from
+  // a message, say). An invalid traceparent is ignored.
+  fn link(self, traceparent: String) -> Span {
+    self.link_with(traceparent, [])
+  }
+
+  // The same, with attributes for the link.
+  fn link_with(self, traceparent: String, attrs: List[Attribute]) -> Span {
+    match parse_traceparent(traceparent) {
+      some(c) -> {
+        var out = self
+        out.links.push(Link(c.trace_id, c.span_id, c.sampled, true, attrs))
+        out
+      }
+      none -> self
+    }
+  }
+
+  // Links the span to another span of this program.
+  fn link_span(self, other: Span) -> Span {
+    var out = self
+    out.links.push(Link(other.trace_id, other.span_id, other.sampled, false, []))
+    out
+  }
+
+  // Ends the span: its parent becomes the current span again.
+  fn end(self) {
+    self.finish(0, "")
+  }
+
+  // Ends the span, marked as a success (OpenTelemetry's status ok): for work
+  // whose success you want to be explicit about.
+  fn ok(self) {
+    self.finish(1, "")
+  }
+
+  // Ends the span as failed, with why: the trace shows it in red.
+  fn fail(self, message: String) {
+    self.finish(2, message)
+  }
+
+  fn finish(self, status: Int, message: String) {
+    if self.parent_id == "" {
+      process.remove(key_span())
+    } else {
+      process.put(key_span(), self.parent_id)
+    }
+    if self.root {
+      forget()
+    }
+    if self.sampled and running("observe.exporter") {
+      let inbox: Channel[Export] = channel_named("observe.spans")
+      inbox.send(Add(SpanItem(Done(self, time.now().ns, status, message))))
+    }
+  }
 }
 
 // A span once it has ended, as the exporter sends it.
@@ -2061,6 +2386,88 @@ type Done {
   // OpenTelemetry's status: 0 unset, 1 ok, 2 error.
   status: Int
   message: String
+
+  fn span_json(self, o: Options) -> String {
+    let s = self.span
+    var out = '{"traceId":"' + s.trace_id + '","spanId":"' + s.span_id + '"'
+    if s.state != "" {
+      out = out + ',"traceState":' + json.encode(s.state)
+    }
+    if s.parent_id != "" {
+      out = out + ',"parentSpanId":"' + s.parent_id + '"'
+    }
+    // Sampled, and whether the parent was remote (OTLP's span flags).
+    out = out + ',"flags":' + "{257 + if s.remote_parent { 512 } else { 0 }}"
+    out = out + ',"name":' + json.encode(s.name) + ',"kind":' + "{s.kind}"
+    out = out + ',"startTimeUnixNano":"' + "{s.start_ns}" + '","endTimeUnixNano":"' + "{self.end_ns}" + '"'
+    let attrs = attributes_json(s.attrs, o.attr_count, o.attr_length)
+    out = out + ',"attributes":[' + attrs.json + "]" + dropped_json("droppedAttributesCount", attrs.dropped)
+    if s.events.len() > 0 {
+      let first = max(0, s.events.len() - o.event_count)
+      var events = ""
+      var i = first
+      while i < s.events.len() {
+        let e = s.events[i]
+        let a = attributes_json(e.attrs, o.event_attr_count, o.attr_length)
+        events = events + (if events == "" { "" } else { "," }) + '{"timeUnixNano":"' + "{e.time_ns}" + '","name":' + json.encode(e.name) + ',"attributes":[' + a.json + "]" + dropped_json("droppedAttributesCount", a.dropped) + "}"
+        i += 1
+      }
+      out = out + ',"events":[' + events + "]" + dropped_json("droppedEventsCount", first)
+    }
+    if s.links.len() > 0 {
+      let first = max(0, s.links.len() - o.link_count)
+      var links = ""
+      var i = first
+      while i < s.links.len() {
+        let l = s.links[i]
+        let a = attributes_json(l.attrs, o.link_attr_count, o.attr_length)
+        let flags = (if l.sampled { 1 } else { 0 }) + 256 + if l.remote { 512 } else { 0 }
+        links = links + (if links == "" { "" } else { "," }) + '{"traceId":"' + l.trace_id + '","spanId":"' + l.span_id + '","flags":' + "{flags}" + ',"attributes":[' + a.json + "]" + dropped_json("droppedAttributesCount", a.dropped) + "}"
+        i += 1
+      }
+      out = out + ',"links":[' + links + "]" + dropped_json("droppedLinksCount", first)
+    }
+    if self.status == 1 {
+      out = out + ',"status":{"code":1}'
+    } else if self.status == 2 {
+      out = out + ',"status":{"code":2,"message":' + json.encode(self.message) + "}"
+    }
+    out + "}"
+  }
+
+  fn span_proto(self, o: Options) -> Bytes {
+    let s = self.span
+    var out = pb_id(1, s.trace_id) + pb_id(2, s.span_id) + pb_string(3, s.state)
+    if s.parent_id != "" {
+      out = out + pb_id(4, s.parent_id)
+    }
+    out = out + pb_string(5, s.name) + pb_uint(6, s.kind) + pb_fixed64(7, s.start_ns) + pb_fixed64(8, self.end_ns)
+    let attrs = limit_attrs(s.attrs, o.attr_count)
+    out = out + pb_attrs(9, attrs.kept, o.attr_length) + pb_uint(10, attrs.dropped)
+    let first_event = max(0, s.events.len() - o.event_count)
+    var i = first_event
+    while i < s.events.len() {
+      let e = s.events[i]
+      let a = limit_attrs(e.attrs, o.event_attr_count)
+      out = out + pb_message(11, pb_fixed64(1, e.time_ns) + pb_string(2, e.name) + pb_attrs(3, a.kept, o.attr_length) + pb_uint(4, a.dropped))
+      i += 1
+    }
+    out = out + pb_uint(12, first_event)
+    let first_link = max(0, s.links.len() - o.link_count)
+    i = first_link
+    while i < s.links.len() {
+      let l = s.links[i]
+      let a = limit_attrs(l.attrs, o.link_attr_count)
+      let flags = (if l.sampled { 1 } else { 0 }) + 256 + if l.remote { 512 } else { 0 }
+      out = out + pb_message(13, pb_id(1, l.trace_id) + pb_id(2, l.span_id) + pb_attrs(4, a.kept, o.attr_length) + pb_uint(5, a.dropped) + pb_fixed32(6, flags))
+      i += 1
+    }
+    out = out + pb_uint(14, first_link)
+    if self.status != 0 {
+      out = out + pb_message(15, pb_string(2, if self.status == 2 { self.message } else { "" }) + pb_uint(3, self.status))
+    }
+    out + pb_fixed32(16, 257 + if s.remote_parent { 512 } else { 0 })
+  }
 }
 
 // What an exporter queues: a span, or a log record.
@@ -2132,6 +2539,85 @@ type Options {
   protocol: String
   // "gzip" or "none" (the default).
   compression: String
+
+  fn resource_of(self) -> List[Attribute] {
+    var out = [text("service.name", self.service_name()), text("telemetry.sdk.name", "observe"), text("telemetry.sdk.language", "binx"), text("telemetry.sdk.version", "0.1.0")]
+    if self.detect {
+      let exe = os.executable()
+      out.push(text("host.name", os.hostname()))
+      out.push(text("host.arch", if os.arch() == "aarch64" { "arm64" } else { "amd64" }))
+      out.push(text("os.type", if os.system() == "macos" { "darwin" } else { "linux" }))
+      out.push(int("process.pid", os.pid()))
+      out.push(text("process.executable.name", base_name(exe)))
+      out.push(text("process.executable.path", exe))
+      out.push(text("process.runtime.name", "binx"))
+      out.push(text("process.runtime.version", os.binx_version()))
+    }
+    var i = 0
+    while i + 1 < self.resource.len() {
+      if self.resource[i] != "service.name" {
+        out.push(text(self.resource[i], self.resource[i + 1]))
+      }
+      i += 2
+    }
+    out
+  }
+
+  // The service's name; unnamed, "unknown_service:<program>", as the SDKs say.
+  fn service_name(self) -> String {
+    if self.service != "" {
+      return self.service
+    }
+    if self.detect { "unknown_service:" + base_name(os.executable()) } else { "unknown_service" }
+  }
+
+  fn metrics_proto_otlp(self, metrics: List[OtlpMetric]) -> Bytes {
+    let resource = pb_message(1, pb_attrs(1, limit_attrs(self.resource_of(), -1).kept, -1))
+    let scope = pb_message(1, pb_string(1, "observe") + pb_string(2, "0.1.0"))
+    var all = pb_empty()
+    for m in metrics {
+      var points = pb_empty()
+      for p in m.points {
+        points = points + pb_message(1, point_proto(m.data, p))
+      }
+      let temporality = if m.temporality > 0 { pb_uint(2, m.temporality) } else { pb_empty() }
+      let data = match m.data {
+        "sum" -> pb_message(7, points + temporality + pb_uint(3, if m.monotonic { 1 } else { 0 }))
+        "histogram" -> pb_message(9, points + temporality)
+        "exponential_histogram" -> pb_message(10, points + temporality)
+        "summary" -> pb_message(11, points)
+        _ -> pb_message(5, points)
+      }
+      all = all + pb_message(2, pb_string(1, m.name) + pb_string(2, m.description) + pb_string(3, m.unit) + data)
+    }
+    pb_message(1, resource + pb_message(2, scope + all))
+  }
+
+  // The same, as OTLP's JSON.
+  fn metrics_json(self, metrics: List[OtlpMetric]) -> String {
+    let resource = attributes_json(self.resource_of(), -1, -1)
+    var all = ""
+    for m in metrics {
+      var points = ""
+      for p in m.points {
+        points = points + (if points == "" { "" } else { "," }) + point_json(m.data, p)
+      }
+      let key = match m.data {
+        "exponential_histogram" -> "exponentialHistogram"
+        _ -> m.data
+      }
+      var data = '{"dataPoints":[' + points + "]"
+      if m.temporality > 0 {
+        data = data + ',"aggregationTemporality":' + "{m.temporality}"
+      }
+      if m.data == "sum" {
+        data = data + ',"isMonotonic":' + (if m.monotonic { "true" } else { "false" })
+      }
+      let one = '{"name":' + json.encode(m.name) + ',"description":' + json.encode(m.description) + ',"unit":' + json.encode(m.unit) + ',"' + key + '":' + data + "}}"
+      all = all + (if all == "" { "" } else { "," }) + one
+    }
+    '{"resourceMetrics":[{"resource":{"attributes":[' + resource.json + ']},"scopeMetrics":[{"scope":{"name":"observe","version":"0.1.0"},"metrics":[' + all + ']}]}]}'
+  }
 }
 
 // The defaults, as OpenTelemetry's SDKs have them.
@@ -2148,6 +2634,496 @@ type Target {
   o: Options
   // What it carries: "traces", "metrics" or "logs".
   signal: String
+
+  fn start_exporter(self) {
+    let name = exporter_name(self.signal)
+    if not running(name) {
+      start_once(name, fn() => self.exporter())
+    }
+  }
+
+  fn exporter(self) {
+    let inbox: Channel[Export] = channel_named(inbox_name(self.signal))
+    let work: Channel[List[Item]] = channel()
+    spawn self.sender(work)
+    var queue: List[Item] = []
+    var oldest = 0
+    var busy = false
+    var full = 0
+    var waiters: List[Waiter] = []
+    var all_ok = true
+    var stopping = false
+    while true {
+      // A batch, when one is due and the sender is free.
+      if not busy and queue.len() > 0 {
+        let now = time.now_ms()
+        if waiters.len() > 0 or queue.len() >= self.o.max_batch or now >= oldest + self.o.delay_ms {
+          let n = if queue.len() < self.o.max_batch { queue.len() } else { self.o.max_batch }
+          var batch: List[Item] = []
+          var rest: List[Item] = []
+          var i = 0
+          for d in queue {
+            if i < n {
+              batch.push(d)
+            } else {
+              rest.push(d)
+            }
+            i += 1
+          }
+          work.send(batch)
+          busy = true
+          queue = rest
+          oldest = now
+        }
+      }
+
+      // Spans dropped because the queue was full: counted once per turn,
+      // not once each, so a flood of them costs the registry little.
+      if full > 0 {
+        count_with(counted(self.signal, "dropped"), ["reason", "queue full"], full)
+        full = 0
+      }
+
+      // Flushes are done once the sender is idle: a flush sends every batch
+      // at once, so the queue is empty by then.
+      if not busy and waiters.len() > 0 {
+        var done_stop = false
+        for w in waiters {
+          done_stop = done_stop or w.stop
+        }
+        // Shutting down: give up the name before answering, so a span that
+        // ends once shutdown() has returned finds no exporter, and isn't sent.
+        if done_stop {
+          process.unregister(exporter_name(self.signal))
+          work.close()
+        }
+        for w in waiters {
+          w.reply.send(all_ok)
+        }
+        if done_stop {
+          return
+        }
+        waiters = []
+        all_ok = true
+      }
+
+      // Wait for spans, the sender, or the next batch's time.
+      let next = if busy or queue.len() == 0 { inbox.receive() } else { inbox.receive_within(max(1, oldest + self.o.delay_ms - time.now_ms())) }
+      match next {
+        some(m) -> {
+          match m {
+            Add(d) -> {
+              if stopping {
+                // Shutting down: dropped.
+              } else if queue.len() >= self.o.max_queue {
+                full += 1
+              } else {
+                if queue.len() == 0 {
+                  oldest = time.now_ms()
+                }
+                queue.push(d)
+              }
+            }
+            Flush(reply) -> waiters.push(Waiter(reply, false))
+            Sent(ok) -> {
+              busy = false
+              if not ok {
+                all_ok = false
+              }
+            }
+            Shutdown(reply) -> {
+              stopping = true
+              waiters.push(Waiter(reply, true))
+            }
+          }
+        }
+        none -> {}
+      }
+    }
+  }
+
+  // The sender: sends each batch it's given, then tells the exporter.
+  fn sender(self, work: Channel[List[Item]]) {
+    let inbox: Channel[Export] = channel_named(inbox_name(self.signal))
+    while true {
+      match work.receive() {
+        some(batch) -> inbox.send(Sent(self.deliver(batch)))
+        none -> return
+      }
+    }
+  }
+
+  fn deliver(self, batch: List[Item]) -> Bool {
+    self.send_counted(self.encode_batch(batch), batch.len())
+  }
+
+  fn send_counted(self, body: Bytes, n: Int) -> Bool {
+    let started = time.now_ms()
+    var wait = self.o.retry_first_ms
+    while true {
+      let a = self.post(body)
+      if a.why == "" {
+        let rejected = min(n, if a.json { rejected_of(a.body.to_string() ?? "") } else { rejected_of_proto(a.body) })
+        if rejected > 0 {
+          count_with(counted(self.signal, "dropped"), ["reason", "rejected by the collector"], rejected)
+        }
+        count_with(counted(self.signal, "exported"), [], n - rejected)
+        return rejected == 0
+      }
+      let pause = if a.retry_after_ms >= 0 { a.retry_after_ms } else { jitter(wait) }
+      if not a.retryable() or time.now_ms() + pause - started > self.o.export_timeout_ms {
+        count_with(counted(self.signal, "dropped"), ["reason", a.why], n)
+        return false
+      }
+      time.sleep(pause)
+      wait = min(wait + wait / 2, self.o.retry_max_ms)
+    }
+  }
+
+  // The batch as the options say: protobuf or JSON, gzipped or not.
+  fn encode_batch(self, batch: List[Item]) -> Bytes {
+    var spans: List[Done] = []
+    var logs: List[LogRecord] = []
+    for item in batch {
+      match item {
+        SpanItem(d) -> spans.push(d)
+        LogItem(r) -> logs.push(r)
+      }
+    }
+    if self.signal == "logs" {
+      return self.encoded(if self.o.protocol == "http/json" { self.logs_json(logs).to_bytes() } else { self.logs_proto(logs) })
+    }
+    self.encoded(if self.o.protocol == "http/json" { self.otlp_json(spans).to_bytes() } else { self.otlp_proto(spans) })
+  }
+
+  // A request's body, gzipped when the options say (gRPC compresses its
+  // message itself, in its framing).
+  fn encoded(self, raw: Bytes) -> Bytes {
+    if self.o.compression == "gzip" and self.o.protocol != "grpc" { gzip.compress(raw) } else { raw }
+  }
+
+  // One POST to the collector, within timeout_ms.
+  fn post(self, body: Bytes) -> Answer {
+    if self.o.protocol == "grpc" {
+      return self.grpc_post(body)
+    }
+    let kind = if self.o.protocol == "http/json" { "application/json" } else { "application/x-protobuf" }
+    var extra: List[String] = []
+    if self.o.compression == "gzip" {
+      extra = ["Content-Encoding", "gzip"]
+    }
+    self.exchange("POST", kind, extra, body)
+  }
+
+  fn exchange(self, method: String, kind: String, extra: List[String], body: Bytes) -> Answer {
+    var head = "{method} {self.path} HTTP/1.1\r\nHost: {self.host}:{self.port}\r\n"
+    if kind != "" {
+      head = head + "Content-Type: {kind}\r\n"
+    }
+    head = head + "Content-Length: {body.len()}\r\nConnection: close\r\nUser-Agent: binx-observe/0.1.0\r\n"
+    let all = chunks_of(extra, self.o.headers)
+    var i = 0
+    while i + 1 < all.len() {
+      head = head + "{all[i]}: {all[i + 1]}\r\n"
+      i += 2
+    }
+    let request = (head + "\r\n").to_bytes() + body
+    let deadline = time.now_ms() + self.o.timeout_ms
+    if self.https {
+      let attempt = if self.o.ca_file == "" { tls.connect(self.host, self.port) } else { tls.connect_with(self.host, self.port, self.o.ca_file) }
+      let c = attempt catch e {
+        return Answer(0, "can't connect with TLS", -1, pb_empty(), false)
+      }
+      // A write that fails shows up as no answer.
+      let _ = c.write_bytes(request)
+      let a = answer_of(fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
+      c.close()
+      return a
+    }
+    let c = net.connect_within(self.host, self.port, self.o.timeout_ms) catch e {
+      return Answer(0, "can't connect", -1, pb_empty(), false)
+    }
+    let _ = c.write_bytes(request)
+    let a = answer_of(fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
+    c.close()
+    a
+  }
+
+  // A batch as OTLP/HTTP's JSON: one resource (the service and where it
+  // runs), one scope (this package), its spans.
+  fn otlp_json(self, batch: List[Done]) -> String {
+    let resource = attributes_json(self.o.resource_of(), -1, -1)
+    var spans = ""
+    for d in batch {
+      if spans != "" {
+        spans = spans + ","
+      }
+      spans = spans + d.span_json(self.o)
+    }
+    '{"resourceSpans":[{"resource":{"attributes":[' + resource.json + ']},"scopeSpans":[{"scope":{"name":"observe","version":"0.1.0"},"spans":[' + spans + ']}]}]}'
+  }
+
+  fn otlp_proto(self, batch: List[Done]) -> Bytes {
+    let resource = pb_message(1, pb_attrs(1, limit_attrs(self.o.resource_of(), -1).kept, -1))
+    let scope = pb_message(1, pb_string(1, "observe") + pb_string(2, "0.1.0"))
+    var spans = pb_empty()
+    for d in batch {
+      spans = spans + pb_message(2, d.span_proto(self.o))
+    }
+    pb_message(1, resource + pb_message(2, scope + spans))
+  }
+
+  // The call's headers: POST, the path, the authority, gRPC's own.
+  fn grpc_headers(self) -> Bytes {
+    var out = pb_list([131, if self.https { 135 } else { 134 }])
+    out = out + hp_named(4, grpc_path(self.signal)) + hp_named(1, "{self.host}:{self.port}") + hp_named(31, "application/grpc")
+    out = out + hp_new("te", "trailers") + hp_named(58, "grpc-binx-observe/0.1.0")
+    out = out + hp_new("grpc-timeout", "{min(self.o.timeout_ms, 99999999)}m")
+    out = out + hp_new("grpc-accept-encoding", "gzip")
+    if self.o.compression == "gzip" {
+      out = out + hp_new("grpc-encoding", "gzip")
+    }
+    var i = 0
+    while i + 1 < self.o.headers.len() {
+      out = out + hp_new(self.o.headers[i].lower(), self.o.headers[i + 1])
+      i += 2
+    }
+    out
+  }
+
+  // Connects and makes the call, over TLS (with ALPN's "h2") or not.
+  fn grpc_post(self, body: Bytes) -> Answer {
+    let deadline = time.now_ms() + self.o.timeout_ms
+    if self.https {
+      let c = tls.connect_alpn(self.host, self.port, ["h2"], self.o.ca_file) catch e {
+        return Answer(0, "can't connect with TLS", -1, pb_empty(), false)
+      }
+      // gRPC needs HTTP/2, agreed inside TLS.
+      if c.alpn() != "h2" {
+        c.close()
+        return Answer(0, "the collector doesn't offer HTTP/2 over TLS", -1, pb_empty(), false)
+      }
+      let a = self.grpc_call(body, fn(b: Bytes) => c.write_bytes(b), fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
+      c.close()
+      return a
+    }
+    let c = net.connect_within(self.host, self.port, self.o.timeout_ms) catch e {
+      return Answer(0, "can't connect", -1, pb_empty(), false)
+    }
+    let a = self.grpc_call(body, fn(b: Bytes) => c.write_bytes(b), fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
+    c.close()
+    a
+  }
+
+  fn grpc_call(self, body: Bytes, write: fn(Bytes) -> Bool, read: fn(Int) -> Bytes?, deadline: Int) -> Answer {
+    let none_answer = Answer(0, "no answer", -1, pb_empty(), false)
+    let gz = self.o.compression == "gzip"
+    let message = if gz { gzip.compress(body) } else { body }
+    let framed = pb_list([if gz { 1 } else { 0 }]) + be32(message.len()) + message
+    // The preface, our settings (no server push), the headers.
+    let settings = h2_frame(4, 0, 0, pb_list([0, 2, 0, 0, 0, 0]))
+    if not write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_bytes() + settings + h2_frame(1, 4, 1, self.grpc_headers())) {
+      return none_answer
+    }
+    let h = huffman()
+    var table = hpack()
+    var conn_window = 65535
+    var stream_window = 65535
+    var initial_window = 65535
+    var max_frame = 16384
+    var sent = 0
+    var buf = pb_empty()
+    var status = -1
+    var grpc = -1
+    var message_text = ""
+    var details = ""
+    var data = pb_empty()
+    var ended = false
+    var block = pb_empty()
+    var block_ends = false
+    while not ended {
+      // Send what the windows allow.
+      while sent < framed.len() and conn_window > 0 and stream_window > 0 {
+        let n = min(min(framed.len() - sent, max_frame), min(conn_window, stream_window))
+        let last = if sent + n == framed.len() { 1 } else { 0 }
+        if not write(h2_frame(0, last, 1, framed.slice(sent, sent + n))) {
+          return none_answer
+        }
+        sent += n
+        conn_window -= n
+        stream_window -= n
+      }
+      // Read one frame.
+      match fill(buf, 9, read, deadline) {
+        some(b) -> buf = b
+        none -> return none_answer
+      }
+      let size = buf.byte(0) << 16 | buf.byte(1) << 8 | buf.byte(2)
+      let kind = buf.byte(3)
+      let flags = buf.byte(4)
+      let stream = buf.int32_be(5) & 2147483647
+      match fill(buf, 9 + size, read, deadline) {
+        some(b) -> buf = b
+        none -> return none_answer
+      }
+      var payload = buf.slice(9, 9 + size)
+      buf = buf.slice(9 + size, buf.len())
+      if (kind == 0 or kind == 1) and flags & 8 != 0 {
+        // Padding: its length first, the padding last.
+        if size < 1 or payload.byte(0) >= size {
+          return none_answer
+        }
+        payload = payload.slice(1, size - payload.byte(0))
+      }
+      if kind == 0 and stream == 1 {
+        data = data + payload
+        ended = flags & 1 != 0
+      } else if (kind == 1 or kind == 9) and stream == 1 {
+        // Headers, or more of them (CONTINUATION).
+        if kind == 1 {
+          if flags & 32 != 0 {
+            // A priority before the block.
+            if payload.len() < 5 {
+              return none_answer
+            }
+            payload = payload.slice(5, payload.len())
+          }
+          block_ends = flags & 1 != 0
+        }
+        block = block + payload
+        if flags & 4 != 0 {
+          let d = h.hpack_decode(table, block)
+          if not d.ok {
+            return none_answer
+          }
+          table = d.table
+          var i = 0
+          while i + 1 < d.headers.len() {
+            let name = d.headers[i]
+            let value = d.headers[i + 1]
+            if name == ":status" {
+              status = value.to_int() ?? -1
+            } else if name == "grpc-status" {
+              grpc = value.to_int() ?? -1
+            } else if name == "grpc-message" {
+              message_text = percent_decode(value)
+            } else if name == "grpc-status-details-bin" {
+              details = value
+            }
+            i += 2
+          }
+          block = pb_empty()
+          ended = block_ends
+        }
+      } else if kind == 3 and stream == 1 {
+        // The stream was reset.
+        return none_answer
+      } else if kind == 4 and flags & 1 == 0 {
+        // The server's settings: the window for streams, the largest frame.
+        var i = 0
+        while i + 6 <= payload.len() {
+          let id = payload.byte(i) << 8 | payload.byte(i + 1)
+          let value = payload.int32_be(i + 2) & 4294967295
+          if id == 4 {
+            stream_window += value - initial_window
+            initial_window = value
+          } else if id == 5 {
+            max_frame = value
+          }
+          i += 6
+        }
+        if not write(h2_frame(4, 1, 0, pb_empty())) {
+          return none_answer
+        }
+      } else if kind == 6 and flags & 1 == 0 {
+        if not write(h2_frame(6, 1, 0, payload)) {
+          return none_answer
+        }
+      } else if kind == 7 {
+        // Going away: if before our stream, it was never processed.
+        if payload.len() < 4 or payload.int32_be(0) & 2147483647 < 1 {
+          return none_answer
+        }
+      } else if kind == 8 and payload.len() >= 4 {
+        let more = payload.int32_be(0) & 2147483647
+        if stream == 0 {
+          conn_window += more
+        } else if stream == 1 {
+          stream_window += more
+        }
+      }
+    }
+    grpc_answer(status, grpc, message_text, details, data)
+  }
+
+  fn logs_proto(self, logs: List[LogRecord]) -> Bytes {
+    let resource = pb_message(1, pb_attrs(1, limit_attrs(self.o.resource_of(), -1).kept, -1))
+    let scope = pb_message(1, pb_string(1, "observe") + pb_string(2, "0.1.0"))
+    var records = pb_empty()
+    for r in logs {
+      let a = limit_attrs(r.attrs, self.o.attr_count)
+      var out = pb_fixed64(1, r.time_ns) + pb_uint(2, r.severity) + pb_string(3, r.severity_text)
+      // The body is an AnyValue: its one field is written even when empty.
+      out = out + pb_message(5, scalar_proto("s", r.body, self.o.attr_length))
+      out = out + pb_attrs(6, a.kept, self.o.attr_length) + pb_uint(7, a.dropped)
+      if r.trace_id != "" {
+        out = out + pb_fixed32(8, if r.sampled { 1 } else { 0 }) + pb_id(9, r.trace_id) + pb_id(10, r.span_id)
+      }
+      records = records + pb_message(2, out + pb_fixed64(11, r.time_ns))
+    }
+    pb_message(1, resource + pb_message(2, scope + records))
+  }
+
+  // The same, as OTLP's JSON.
+  fn logs_json(self, logs: List[LogRecord]) -> String {
+    let resource = attributes_json(self.o.resource_of(), -1, -1)
+    var records = ""
+    for r in logs {
+      let a = attributes_json(r.attrs, self.o.attr_count, self.o.attr_length)
+      var one = '{"timeUnixNano":"' + "{r.time_ns}" + '","observedTimeUnixNano":"' + "{r.time_ns}" + '"'
+      if r.severity > 0 {
+        one = one + ',"severityNumber":' + "{r.severity}"
+      }
+      one = one + ',"severityText":' + json.encode(r.severity_text) + ',"body":{"stringValue":' + json.encode(cut(r.body, self.o.attr_length)) + '},"attributes":[' + a.json + "]" + dropped_json("droppedAttributesCount", a.dropped)
+      if r.trace_id != "" {
+        one = one + ',"flags":' + (if r.sampled { "1" } else { "0" }) + ',"traceId":"' + r.trace_id + '","spanId":"' + r.span_id + '"'
+      }
+      records = records + (if records == "" { "" } else { "," }) + one + "}"
+    }
+    '{"resourceLogs":[{"resource":{"attributes":[' + resource.json + ']},"scopeLogs":[{"scope":{"name":"observe","version":"0.1.0"},"logRecords":[' + records + ']}]}]}'
+  }
+
+  // The metric exporter: every `interval_ms`, or when asked, sends them all.
+  fn metric_exporter(self, interval_ms: Int, temporality: String) {
+    let inbox: Channel[Export] = channel_named("observe.metric_asks")
+    var next = time.now_ms() + interval_ms
+    while true {
+      let ask = inbox.receive_within(max(1, next - time.now_ms()))
+      let ok = self.send_metrics(temporality)
+      next = time.now_ms() + interval_ms
+      match ask {
+        some(m) -> {
+          match m {
+            Flush(reply) -> reply.send(ok)
+            Shutdown(reply) -> {
+              process.unregister(exporter_name("metrics"))
+              reply.send(ok)
+              return
+            }
+            _ -> {}
+          }
+        }
+        none -> {}
+      }
+    }
+  }
+
+  fn send_metrics(self, temporality: String) -> Bool {
+    let reply: Channel[OtlpPage] = channel(1)
+    ScrapeOtlp(reply, self.o, self.o.protocol == "http/json", temporality).send()
+    let page = reply.receive() ?? OtlpPage(pb_empty(), 0)
+    self.send_counted(self.encoded(page.body), page.points)
+  }
 }
 
 // W3C trace context, as it comes in a `traceparent` header.
@@ -2155,6 +3131,15 @@ type Context {
   trace_id: String
   span_id: String
   sampled: Bool
+
+  // Makes a caller's span the current one.
+  fn join(self) {
+    process.put(key_trace(), self.trace_id)
+    process.put(key_span(), self.span_id)
+    process.put(key_remote(), self.span_id)
+    process.put(key_sampled(), if self.sampled { "1" } else { "0" })
+    process.remove(key_state())
+  }
 }
 
 // The process values this package uses (see process.put).
@@ -2212,7 +3197,7 @@ fn trace_to(endpoint: String, service: String) -> Bool {
 fn trace_with(endpoint: String, o: Options) -> Bool {
   match target_of(endpoint, o) {
     some(t) -> {
-      start_exporter(t)
+      t.start_exporter()
       true
     }
     none -> false
@@ -2488,13 +3473,6 @@ fn pairs(text: String) -> List[String] {
   out
 }
 
-fn start_exporter(t: Target) {
-  let name = exporter_name(t.signal)
-  if not running(name) {
-    start_once(name, fn() => exporter(t))
-  }
-}
-
 /*
   Sends every span ended so far, every log record written and the
   metrics, to the collector now, and waits for its answers: call it
@@ -2566,116 +3544,6 @@ type Waiter {
   max_queue: a collector that's slow or away costs a bounded amount of
   memory, never a growing one.
 */
-fn exporter(t: Target) {
-  let inbox: Channel[Export] = channel_named(inbox_name(t.signal))
-  let work: Channel[List[Item]] = channel()
-  spawn sender(t, work)
-  var queue: List[Item] = []
-  var oldest = 0
-  var busy = false
-  var full = 0
-  var waiters: List[Waiter] = []
-  var all_ok = true
-  var stopping = false
-  while true {
-    // A batch, when one is due and the sender is free.
-    if not busy and queue.len() > 0 {
-      let now = time.now_ms()
-      if waiters.len() > 0 or queue.len() >= t.o.max_batch or now >= oldest + t.o.delay_ms {
-        let n = if queue.len() < t.o.max_batch { queue.len() } else { t.o.max_batch }
-        var batch: List[Item] = []
-        var rest: List[Item] = []
-        var i = 0
-        for d in queue {
-          if i < n {
-            batch.push(d)
-          } else {
-            rest.push(d)
-          }
-          i += 1
-        }
-        work.send(batch)
-        busy = true
-        queue = rest
-        oldest = now
-      }
-    }
-
-    // Spans dropped because the queue was full: counted once per turn,
-    // not once each, so a flood of them costs the registry little.
-    if full > 0 {
-      count_with(counted(t.signal, "dropped"), ["reason", "queue full"], full)
-      full = 0
-    }
-
-    // Flushes are done once the sender is idle: a flush sends every batch
-    // at once, so the queue is empty by then.
-    if not busy and waiters.len() > 0 {
-      var done_stop = false
-      for w in waiters {
-        done_stop = done_stop or w.stop
-      }
-      // Shutting down: give up the name before answering, so a span that
-      // ends once shutdown() has returned finds no exporter, and isn't sent.
-      if done_stop {
-        process.unregister(exporter_name(t.signal))
-        work.close()
-      }
-      for w in waiters {
-        w.reply.send(all_ok)
-      }
-      if done_stop {
-        return
-      }
-      waiters = []
-      all_ok = true
-    }
-
-    // Wait for spans, the sender, or the next batch's time.
-    let next = if busy or queue.len() == 0 { inbox.receive() } else { inbox.receive_within(max(1, oldest + t.o.delay_ms - time.now_ms())) }
-    match next {
-      some(m) -> {
-        match m {
-          Add(d) -> {
-            if stopping {
-              // Shutting down: dropped.
-            } else if queue.len() >= t.o.max_queue {
-              full += 1
-            } else {
-              if queue.len() == 0 {
-                oldest = time.now_ms()
-              }
-              queue.push(d)
-            }
-          }
-          Flush(reply) -> waiters.push(Waiter(reply, false))
-          Sent(ok) -> {
-            busy = false
-            if not ok {
-              all_ok = false
-            }
-          }
-          Shutdown(reply) -> {
-            stopping = true
-            waiters.push(Waiter(reply, true))
-          }
-        }
-      }
-      none -> {}
-    }
-  }
-}
-
-// The sender: sends each batch it's given, then tells the exporter.
-fn sender(t: Target, work: Channel[List[Item]]) {
-  let inbox: Channel[Export] = channel_named(inbox_name(t.signal))
-  while true {
-    match work.receive() {
-      some(batch) -> inbox.send(Sent(deliver(t, batch)))
-      none -> return
-    }
-  }
-}
 
 fn max(a: Int, b: Int) -> Int {
   if a > b { a } else { b }
@@ -2696,6 +3564,11 @@ type Answer {
   body: Bytes
   // The body is JSON (by its Content-Type); protobuf otherwise.
   json: Bool
+
+  // Worth sending again: no answer, or an HTTP status OTLP calls temporary.
+  fn retryable(self) -> Bool {
+    self.code == 0 or self.code == 429 or self.code == 502 or self.code == 503 or self.code == 504 or grpc_retryable(self.code, self.retry_after_ms)
+  }
 }
 
 /*
@@ -2708,63 +3581,11 @@ type Answer {
   last reason: a program never stops or slows down because its collector
   is away.
 */
-fn deliver(t: Target, batch: List[Item]) -> Bool {
-  send_counted(t, encode_batch(t, batch), batch.len())
-}
 
 /*
   Sends one encoded request of `n` items (spans, log records or metric
   points) with OTLP's retries, and counts them as exported or dropped.
 */
-fn send_counted(t: Target, body: Bytes, n: Int) -> Bool {
-  let started = time.now_ms()
-  var wait = t.o.retry_first_ms
-  while true {
-    let a = post(t, body)
-    if a.why == "" {
-      let rejected = min(n, if a.json { rejected_of(a.body.to_string() ?? "") } else { rejected_of_proto(a.body) })
-      if rejected > 0 {
-        count_with(counted(t.signal, "dropped"), ["reason", "rejected by the collector"], rejected)
-      }
-      count_with(counted(t.signal, "exported"), [], n - rejected)
-      return rejected == 0
-    }
-    let pause = if a.retry_after_ms >= 0 { a.retry_after_ms } else { jitter(wait) }
-    if not retryable(a) or time.now_ms() + pause - started > t.o.export_timeout_ms {
-      count_with(counted(t.signal, "dropped"), ["reason", a.why], n)
-      return false
-    }
-    time.sleep(pause)
-    wait = min(wait + wait / 2, t.o.retry_max_ms)
-  }
-}
-
-// The batch as the options say: protobuf or JSON, gzipped or not.
-fn encode_batch(t: Target, batch: List[Item]) -> Bytes {
-  var spans: List[Done] = []
-  var logs: List[LogRecord] = []
-  for item in batch {
-    match item {
-      SpanItem(d) -> spans.push(d)
-      LogItem(r) -> logs.push(r)
-    }
-  }
-  if t.signal == "logs" {
-    return encoded(t, if t.o.protocol == "http/json" { logs_json(t, logs).to_bytes() } else { logs_proto(t, logs) })
-  }
-  encoded(t, if t.o.protocol == "http/json" { otlp_json(t, spans).to_bytes() } else { otlp_proto(t, spans) })
-}
-
-// A request's body, gzipped when the options say (gRPC compresses its
-// message itself, in its framing).
-fn encoded(t: Target, raw: Bytes) -> Bytes {
-  if t.o.compression == "gzip" and t.o.protocol != "grpc" { gzip.compress(raw) } else { raw }
-}
-
-// Worth sending again: no answer, or an HTTP status OTLP calls temporary.
-fn retryable(a: Answer) -> Bool {
-  a.code == 0 or a.code == 429 or a.code == 502 or a.code == 503 or a.code == 504 or grpc_retryable(a.code, a.retry_after_ms)
-}
 
 // `ms`, 50% more or less at random (as OpenTelemetry's exporters wait).
 fn jitter(ms: Int) -> Int {
@@ -2818,57 +3639,11 @@ fn count_text(n: String?) -> Int {
   (n ?? "0").to_int() ?? 0
 }
 
-// One POST to the collector, within timeout_ms.
-fn post(t: Target, body: Bytes) -> Answer {
-  if t.o.protocol == "grpc" {
-    return grpc_post(t, body)
-  }
-  let kind = if t.o.protocol == "http/json" { "application/json" } else { "application/x-protobuf" }
-  var extra: List[String] = []
-  if t.o.compression == "gzip" {
-    extra = ["Content-Encoding", "gzip"]
-  }
-  exchange(t, "POST", kind, extra, body)
-}
-
 /*
   One HTTP request and its answer, on a new connection: `extra` headers
   (name and value pairs) and then the target's own. No Content-Type
   when `kind` is "".
 */
-fn exchange(t: Target, method: String, kind: String, extra: List[String], body: Bytes) -> Answer {
-  var head = "{method} {t.path} HTTP/1.1\r\nHost: {t.host}:{t.port}\r\n"
-  if kind != "" {
-    head = head + "Content-Type: {kind}\r\n"
-  }
-  head = head + "Content-Length: {body.len()}\r\nConnection: close\r\nUser-Agent: binx-observe/0.1.0\r\n"
-  let all = chunks_of(extra, t.o.headers)
-  var i = 0
-  while i + 1 < all.len() {
-    head = head + "{all[i]}: {all[i + 1]}\r\n"
-    i += 2
-  }
-  let request = (head + "\r\n").to_bytes() + body
-  let deadline = time.now_ms() + t.o.timeout_ms
-  if t.https {
-    let attempt = if t.o.ca_file == "" { tls.connect(t.host, t.port) } else { tls.connect_with(t.host, t.port, t.o.ca_file) }
-    let c = attempt catch e {
-      return Answer(0, "can't connect with TLS", -1, pb_empty(), false)
-    }
-    // A write that fails shows up as no answer.
-    let _ = c.write_bytes(request)
-    let a = answer_of(fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
-    c.close()
-    return a
-  }
-  let c = net.connect_within(t.host, t.port, t.o.timeout_ms) catch e {
-    return Answer(0, "can't connect", -1, pb_empty(), false)
-  }
-  let _ = c.write_bytes(request)
-  let a = answer_of(fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
-  c.close()
-  a
-}
 
 /*
   Reads an HTTP answer with `read` (which waits at most the ms it's given),
@@ -2973,107 +3748,15 @@ fn status_code(answer: String) -> Int {
 
 // ---------------------------------------------------------------- OTLP JSON
 
-// A batch as OTLP/HTTP's JSON: one resource (the service and where it
-// runs), one scope (this package), its spans.
-fn otlp_json(t: Target, batch: List[Done]) -> String {
-  let resource = attributes_json(resource_of(t.o), -1, -1)
-  var spans = ""
-  for d in batch {
-    if spans != "" {
-      spans = spans + ","
-    }
-    spans = spans + span_json(d, t.o)
-  }
-  '{"resourceSpans":[{"resource":{"attributes":[' + resource.json + ']},"scopeSpans":[{"scope":{"name":"observe","version":"0.1.0"},"spans":[' + spans + ']}]}]}'
-}
-
 /*
   What the collector is told about the service: its name, this package,
   then (unless detect is off) where it runs, as OpenTelemetry's resource
   detectors name it, then your attributes (which win over detected ones).
 */
-fn resource_of(o: Options) -> List[Attribute] {
-  var out = [text("service.name", service_name(o)), text("telemetry.sdk.name", "observe"), text("telemetry.sdk.language", "binx"), text("telemetry.sdk.version", "0.1.0")]
-  if o.detect {
-    let exe = os.executable()
-    out.push(text("host.name", os.hostname()))
-    out.push(text("host.arch", if os.arch() == "aarch64" { "arm64" } else { "amd64" }))
-    out.push(text("os.type", if os.system() == "macos" { "darwin" } else { "linux" }))
-    out.push(int("process.pid", os.pid()))
-    out.push(text("process.executable.name", base_name(exe)))
-    out.push(text("process.executable.path", exe))
-    out.push(text("process.runtime.name", "binx"))
-    out.push(text("process.runtime.version", os.binx_version()))
-  }
-  var i = 0
-  while i + 1 < o.resource.len() {
-    if o.resource[i] != "service.name" {
-      out.push(text(o.resource[i], o.resource[i + 1]))
-    }
-    i += 2
-  }
-  out
-}
-
-// The service's name; unnamed, "unknown_service:<program>", as the SDKs say.
-fn service_name(o: Options) -> String {
-  if o.service != "" {
-    return o.service
-  }
-  if o.detect { "unknown_service:" + base_name(os.executable()) } else { "unknown_service" }
-}
 
 fn base_name(path: String) -> String {
   let parts = path.split("/")
   parts[parts.len() - 1]
-}
-
-fn span_json(d: Done, o: Options) -> String {
-  let s = d.span
-  var out = '{"traceId":"' + s.trace_id + '","spanId":"' + s.span_id + '"'
-  if s.state != "" {
-    out = out + ',"traceState":' + json.encode(s.state)
-  }
-  if s.parent_id != "" {
-    out = out + ',"parentSpanId":"' + s.parent_id + '"'
-  }
-  // Sampled, and whether the parent was remote (OTLP's span flags).
-  out = out + ',"flags":' + "{257 + if s.remote_parent { 512 } else { 0 }}"
-  out = out + ',"name":' + json.encode(s.name) + ',"kind":' + "{s.kind}"
-  out = out + ',"startTimeUnixNano":"' + "{s.start_ns}" + '","endTimeUnixNano":"' + "{d.end_ns}" + '"'
-  let attrs = attributes_json(s.attrs, o.attr_count, o.attr_length)
-  out = out + ',"attributes":[' + attrs.json + "]" + dropped_json("droppedAttributesCount", attrs.dropped)
-  if s.events.len() > 0 {
-    let first = max(0, s.events.len() - o.event_count)
-    var events = ""
-    var i = first
-    while i < s.events.len() {
-      let e = s.events[i]
-      let a = attributes_json(e.attrs, o.event_attr_count, o.attr_length)
-      events = events + (if events == "" { "" } else { "," }) + '{"timeUnixNano":"' + "{e.time_ns}" + '","name":' + json.encode(e.name) + ',"attributes":[' + a.json + "]" + dropped_json("droppedAttributesCount", a.dropped) + "}"
-      i += 1
-    }
-    out = out + ',"events":[' + events + "]" + dropped_json("droppedEventsCount", first)
-  }
-  if s.links.len() > 0 {
-    let first = max(0, s.links.len() - o.link_count)
-    var links = ""
-    var i = first
-    while i < s.links.len() {
-      let l = s.links[i]
-      let a = attributes_json(l.attrs, o.link_attr_count, o.attr_length)
-      let flags = (if l.sampled { 1 } else { 0 }) + 256 + if l.remote { 512 } else { 0 }
-      links = links + (if links == "" { "" } else { "," }) + '{"traceId":"' + l.trace_id + '","spanId":"' + l.span_id + '","flags":' + "{flags}" + ',"attributes":[' + a.json + "]" + dropped_json("droppedAttributesCount", a.dropped) + "}"
-      i += 1
-    }
-    out = out + ',"links":[' + links + "]" + dropped_json("droppedLinksCount", first)
-  }
-  if d.status == 1 {
-    out = out + ',"status":{"code":1}'
-  } else if d.status == 2 {
-    out = out + ',"status":{"code":2,"message":' + json.encode(d.message) + "}"
-  }
-  out + "}"
 }
 
 fn dropped_json(name: String, n: Int) -> String {
@@ -3099,7 +3782,7 @@ fn attributes_json(attrs: List[Attribute], count: Int, length: Int) -> Encoded {
     if out != "" {
       out = out + ","
     }
-    out = out + '{"key":' + json.encode(a.key) + ',"value":' + value_json(a, length) + "}"
+    out = out + '{"key":' + json.encode(a.key) + ',"value":' + a.value_json(length) + "}"
   }
   Encoded(out, l.dropped)
 }
@@ -3133,18 +3816,6 @@ fn limit_attrs(attrs: List[Attribute], count: Int) -> Limited {
     }
   }
   Limited(kept, dropped)
-}
-
-fn value_json(a: Attribute, length: Int) -> String {
-  let one = a.kind.lower()
-  if a.kind == one {
-    return scalar_json(one, a.values[0], length)
-  }
-  var items = ""
-  for v in a.values {
-    items = items + (if items == "" { "" } else { "," }) + scalar_json(one, v, length)
-  }
-  '{"arrayValue":{"values":[' + items + "]}}"
 }
 
 fn scalar_json(kind: String, v: String, length: Int) -> String {
@@ -3191,70 +3862,14 @@ fn cut(v: String, length: Int) -> String {
   OpenTelemetry's SDKs send by default: field numbers from
   opentelemetry/proto/trace/v1/trace.proto and common/v1/common.proto.
 */
-fn otlp_proto(t: Target, batch: List[Done]) -> Bytes {
-  let resource = pb_message(1, pb_attrs(1, limit_attrs(resource_of(t.o), -1).kept, -1))
-  let scope = pb_message(1, pb_string(1, "observe") + pb_string(2, "0.1.0"))
-  var spans = pb_empty()
-  for d in batch {
-    spans = spans + pb_message(2, span_proto(d, t.o))
-  }
-  pb_message(1, resource + pb_message(2, scope + spans))
-}
-
-fn span_proto(d: Done, o: Options) -> Bytes {
-  let s = d.span
-  var out = pb_id(1, s.trace_id) + pb_id(2, s.span_id) + pb_string(3, s.state)
-  if s.parent_id != "" {
-    out = out + pb_id(4, s.parent_id)
-  }
-  out = out + pb_string(5, s.name) + pb_uint(6, s.kind) + pb_fixed64(7, s.start_ns) + pb_fixed64(8, d.end_ns)
-  let attrs = limit_attrs(s.attrs, o.attr_count)
-  out = out + pb_attrs(9, attrs.kept, o.attr_length) + pb_uint(10, attrs.dropped)
-  let first_event = max(0, s.events.len() - o.event_count)
-  var i = first_event
-  while i < s.events.len() {
-    let e = s.events[i]
-    let a = limit_attrs(e.attrs, o.event_attr_count)
-    out = out + pb_message(11, pb_fixed64(1, e.time_ns) + pb_string(2, e.name) + pb_attrs(3, a.kept, o.attr_length) + pb_uint(4, a.dropped))
-    i += 1
-  }
-  out = out + pb_uint(12, first_event)
-  let first_link = max(0, s.links.len() - o.link_count)
-  i = first_link
-  while i < s.links.len() {
-    let l = s.links[i]
-    let a = limit_attrs(l.attrs, o.link_attr_count)
-    let flags = (if l.sampled { 1 } else { 0 }) + 256 + if l.remote { 512 } else { 0 }
-    out = out + pb_message(13, pb_id(1, l.trace_id) + pb_id(2, l.span_id) + pb_attrs(4, a.kept, o.attr_length) + pb_uint(5, a.dropped) + pb_fixed32(6, flags))
-    i += 1
-  }
-  out = out + pb_uint(14, first_link)
-  if d.status != 0 {
-    out = out + pb_message(15, pb_string(2, if d.status == 2 { d.message } else { "" }) + pb_uint(3, d.status))
-  }
-  out + pb_fixed32(16, 257 + if s.remote_parent { 512 } else { 0 })
-}
 
 // Repeated KeyValue in field `field`.
 fn pb_attrs(field: Int, attrs: List[Attribute], length: Int) -> Bytes {
   var out = pb_empty()
   for a in attrs {
-    out = out + pb_message(field, pb_string(1, a.key) + pb_message(2, any_value(a, length)))
+    out = out + pb_message(field, pb_string(1, a.key) + pb_message(2, a.any_value(length)))
   }
   out
-}
-
-// An AnyValue: its one field is always written, even when it's 0 or "".
-fn any_value(a: Attribute, length: Int) -> Bytes {
-  let one = a.kind.lower()
-  if a.kind == one {
-    return scalar_proto(one, a.values[0], length)
-  }
-  var items = pb_empty()
-  for v in a.values {
-    items = items + pb_message(1, scalar_proto(one, v, length))
-  }
-  pb_message(5, items)
 }
 
 fn scalar_proto(kind: String, v: String, length: Int) -> Bytes {
@@ -3546,24 +4161,6 @@ fn hp_new(name: String, value: String) -> Bytes {
   pb_list([0]) + hp_str(name) + hp_str(value)
 }
 
-// The call's headers: POST, the path, the authority, gRPC's own.
-fn grpc_headers(t: Target) -> Bytes {
-  var out = pb_list([131, if t.https { 135 } else { 134 }])
-  out = out + hp_named(4, grpc_path(t.signal)) + hp_named(1, "{t.host}:{t.port}") + hp_named(31, "application/grpc")
-  out = out + hp_new("te", "trailers") + hp_named(58, "grpc-binx-observe/0.1.0")
-  out = out + hp_new("grpc-timeout", "{min(t.o.timeout_ms, 99999999)}m")
-  out = out + hp_new("grpc-accept-encoding", "gzip")
-  if t.o.compression == "gzip" {
-    out = out + hp_new("grpc-encoding", "gzip")
-  }
-  var i = 0
-  while i + 1 < t.o.headers.len() {
-    out = out + hp_new(t.o.headers[i].lower(), t.o.headers[i + 1])
-    i += 2
-  }
-  out
-}
-
 // ---------------------------------------------------------------- HPACK
 
 // The decoder's dynamic table: its entries oldest first, from `first`.
@@ -3575,6 +4172,36 @@ type Hpack {
   first: Int
   size: Int
   max: Int
+
+  // Entry `i` of the static table (1 to 61) and then the dynamic one.
+  fn hp_entry(self, i: Int) -> List[String]? {
+    if i >= 1 and i <= 61 {
+      return [self.fixed[(i - 1) * 2], self.fixed[(i - 1) * 2 + 1]]
+    }
+    let at = self.names.len() - 1 - (i - 62)
+    if i >= 62 and at >= self.first {
+      return [self.names[at], self.values[at]]
+    }
+    none
+  }
+
+  // Adds an entry, dropping the oldest ones that no longer fit.
+  fn hp_add(self, name: String, value: String) -> Hpack {
+    var out = self
+    out.names.push(name)
+    out.values.push(value)
+    out.size += name.len() + value.len() + 32
+    out.hp_fit()
+  }
+
+  fn hp_fit(self) -> Hpack {
+    var out = self
+    while out.size > out.max and out.first < out.names.len() {
+      out.size -= out.names[out.first].len() + out.values[out.first].len() + 32
+      out.first += 1
+    }
+    out
+  }
 }
 
 fn hpack() -> Hpack {
@@ -3678,6 +4305,127 @@ type Huffman {
   first_code: List[Int]
   first_index: List[Int]
   count: List[Int]
+
+  // Decodes Huffman-coded bytes; none if they aren't valid (the end must be
+  // padding of at most 7 one bits).
+  fn huffman_decode(self, data: Bytes) -> Bytes? {
+    var out: List[Int] = []
+    var code = 0
+    var length = 0
+    var ones = true
+    for i in 0..data.len() {
+      let byte = data.byte(i)
+      var bit = 7
+      while bit >= 0 {
+        let b = (byte >> bit) & 1
+        code = code << 1 | b
+        length += 1
+        ones = ones and b == 1
+        if length > 30 {
+          return none
+        }
+        let offset = code - self.first_code[length]
+        if offset >= 0 and offset < self.count[length] {
+          out.push(self.symbols[self.first_index[length] + offset])
+          code = 0
+          length = 0
+          ones = true
+        }
+        bit -= 1
+      }
+    }
+    if length > 7 or not ones {
+      return none
+    }
+    Bytes.from_list(out)
+  }
+
+  fn hp_read_str(self, b: Bytes, at: Int) -> HpString {
+    if at >= b.len() {
+      return HpString("", -1)
+    }
+    let coded = b.byte(at) >= 128
+    let len = hp_read_int(b, at, 7)
+    if len.next < 0 or len.next + len.value > b.len() {
+      return HpString("", -1)
+    }
+    let raw = b.slice(len.next, len.next + len.value)
+    let decoded = if coded { self.huffman_decode(raw) } else { raw }
+    match decoded {
+      some(bytes) -> {
+        match bytes.to_string() {
+          some(text) -> return HpString(text, len.next + len.value)
+          none -> {}
+        }
+      }
+      none -> {}
+    }
+    HpString("", -1)
+  }
+
+  fn hpack_decode(self, table: Hpack, block: Bytes) -> Decoded {
+    var t = table
+    var headers: List[String] = []
+    var at = 0
+    let broken = Decoded(table, [], false)
+    while at < block.len() {
+      let b = block.byte(at)
+      if b >= 128 {
+        // An entry from a table.
+        let i = hp_read_int(block, at, 7)
+        match t.hp_entry(i.value) {
+          some(e) -> {
+            headers.push(e[0])
+            headers.push(e[1])
+          }
+          none -> return broken
+        }
+        at = i.next
+      } else if b >= 32 and b < 64 {
+        // A new size for the dynamic table.
+        let size = hp_read_int(block, at, 5)
+        if size.next < 0 or size.value > 4096 {
+          return broken
+        }
+        t.max = size.value
+        t = t.hp_fit()
+        at = size.next
+      } else {
+        // A literal: 01 adds it to the table, 0000 and 0001 don't.
+        let indexing = b >= 64
+        let index = hp_read_int(block, at, if indexing { 6 } else { 4 })
+        if index.next < 0 {
+          return broken
+        }
+        var name = ""
+        var next = index.next
+        if index.value == 0 {
+          let n = self.hp_read_str(block, next)
+          if n.next < 0 {
+            return broken
+          }
+          name = n.text
+          next = n.next
+        } else {
+          match t.hp_entry(index.value) {
+            some(e) -> name = e[0]
+            none -> return broken
+          }
+        }
+        let v = self.hp_read_str(block, next)
+        if v.next < 0 {
+          return broken
+        }
+        headers.push(name)
+        headers.push(v.text)
+        if indexing {
+          t = t.hp_add(name, v.text)
+        }
+        at = v.next
+      }
+    }
+    Decoded(t, headers, true)
+  }
 }
 
 fn huffman() -> Huffman {
@@ -3701,40 +4449,6 @@ fn huffman() -> Huffman {
     code = (code + n) << 1
   }
   Huffman(symbols, first_code, first_index, count)
-}
-
-// Decodes Huffman-coded bytes; none if they aren't valid (the end must be
-// padding of at most 7 one bits).
-fn huffman_decode(h: Huffman, data: Bytes) -> Bytes? {
-  var out: List[Int] = []
-  var code = 0
-  var length = 0
-  var ones = true
-  for i in 0..data.len() {
-    let byte = data.byte(i)
-    var bit = 7
-    while bit >= 0 {
-      let b = (byte >> bit) & 1
-      code = code << 1 | b
-      length += 1
-      ones = ones and b == 1
-      if length > 30 {
-        return none
-      }
-      let offset = code - h.first_code[length]
-      if offset >= 0 and offset < h.count[length] {
-        out.push(h.symbols[h.first_index[length] + offset])
-        code = 0
-        length = 0
-        ones = true
-      }
-      bit -= 1
-    }
-  }
-  if length > 7 or not ones {
-    return none
-  }
-  Bytes.from_list(out)
 }
 
 // A number read from a header block, and where the next byte is (-1:
@@ -3768,59 +4482,6 @@ type HpString {
   next: Int
 }
 
-fn hp_read_str(h: Huffman, b: Bytes, at: Int) -> HpString {
-  if at >= b.len() {
-    return HpString("", -1)
-  }
-  let coded = b.byte(at) >= 128
-  let len = hp_read_int(b, at, 7)
-  if len.next < 0 or len.next + len.value > b.len() {
-    return HpString("", -1)
-  }
-  let raw = b.slice(len.next, len.next + len.value)
-  let decoded = if coded { huffman_decode(h, raw) } else { raw }
-  match decoded {
-    some(bytes) -> {
-      match bytes.to_string() {
-        some(text) -> return HpString(text, len.next + len.value)
-        none -> {}
-      }
-    }
-    none -> {}
-  }
-  HpString("", -1)
-}
-
-// Entry `i` of the static table (1 to 61) and then the dynamic one.
-fn hp_entry(t: Hpack, i: Int) -> List[String]? {
-  if i >= 1 and i <= 61 {
-    return [t.fixed[(i - 1) * 2], t.fixed[(i - 1) * 2 + 1]]
-  }
-  let at = t.names.len() - 1 - (i - 62)
-  if i >= 62 and at >= t.first {
-    return [t.names[at], t.values[at]]
-  }
-  none
-}
-
-// Adds an entry, dropping the oldest ones that no longer fit.
-fn hp_add(t: Hpack, name: String, value: String) -> Hpack {
-  var out = t
-  out.names.push(name)
-  out.values.push(value)
-  out.size += name.len() + value.len() + 32
-  hp_fit(out)
-}
-
-fn hp_fit(t: Hpack) -> Hpack {
-  var out = t
-  while out.size > out.max and out.first < out.names.len() {
-    out.size -= out.names[out.first].len() + out.values[out.first].len() + 32
-    out.first += 1
-  }
-  out
-}
-
 // A header block's headers (name, value, name, value...) and the table
 // after it.
 type Decoded {
@@ -3829,241 +4490,13 @@ type Decoded {
   ok: Bool
 }
 
-fn hpack_decode(h: Huffman, table: Hpack, block: Bytes) -> Decoded {
-  var t = table
-  var headers: List[String] = []
-  var at = 0
-  let broken = Decoded(table, [], false)
-  while at < block.len() {
-    let b = block.byte(at)
-    if b >= 128 {
-      // An entry from a table.
-      let i = hp_read_int(block, at, 7)
-      match hp_entry(t, i.value) {
-        some(e) -> {
-          headers.push(e[0])
-          headers.push(e[1])
-        }
-        none -> return broken
-      }
-      at = i.next
-    } else if b >= 32 and b < 64 {
-      // A new size for the dynamic table.
-      let size = hp_read_int(block, at, 5)
-      if size.next < 0 or size.value > 4096 {
-        return broken
-      }
-      t.max = size.value
-      t = hp_fit(t)
-      at = size.next
-    } else {
-      // A literal: 01 adds it to the table, 0000 and 0001 don't.
-      let indexing = b >= 64
-      let index = hp_read_int(block, at, if indexing { 6 } else { 4 })
-      if index.next < 0 {
-        return broken
-      }
-      var name = ""
-      var next = index.next
-      if index.value == 0 {
-        let n = hp_read_str(h, block, next)
-        if n.next < 0 {
-          return broken
-        }
-        name = n.text
-        next = n.next
-      } else {
-        match hp_entry(t, index.value) {
-          some(e) -> name = e[0]
-          none -> return broken
-        }
-      }
-      let v = hp_read_str(h, block, next)
-      if v.next < 0 {
-        return broken
-      }
-      headers.push(name)
-      headers.push(v.text)
-      if indexing {
-        t = hp_add(t, name, v.text)
-      }
-      at = v.next
-    }
-  }
-  Decoded(t, headers, true)
-}
-
 // ---------------------------------------------------------------- the call
-
-// Connects and makes the call, over TLS (with ALPN's "h2") or not.
-fn grpc_post(t: Target, body: Bytes) -> Answer {
-  let deadline = time.now_ms() + t.o.timeout_ms
-  if t.https {
-    let c = tls.connect_alpn(t.host, t.port, ["h2"], t.o.ca_file) catch e {
-      return Answer(0, "can't connect with TLS", -1, pb_empty(), false)
-    }
-    // gRPC needs HTTP/2, agreed inside TLS.
-    if c.alpn() != "h2" {
-      c.close()
-      return Answer(0, "the collector doesn't offer HTTP/2 over TLS", -1, pb_empty(), false)
-    }
-    let a = grpc_call(t, body, fn(b: Bytes) => c.write_bytes(b), fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
-    c.close()
-    return a
-  }
-  let c = net.connect_within(t.host, t.port, t.o.timeout_ms) catch e {
-    return Answer(0, "can't connect", -1, pb_empty(), false)
-  }
-  let a = grpc_call(t, body, fn(b: Bytes) => c.write_bytes(b), fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
-  c.close()
-  a
-}
 
 /*
   Sends one Export call with `body` (a request, as otlp_proto makes it)
   and reads its answer: writes go through `write`, reads through `read`
   (which waits at most the ms it's given), until `deadline`.
 */
-fn grpc_call(t: Target, body: Bytes, write: fn(Bytes) -> Bool, read: fn(Int) -> Bytes?, deadline: Int) -> Answer {
-  let none_answer = Answer(0, "no answer", -1, pb_empty(), false)
-  let gz = t.o.compression == "gzip"
-  let message = if gz { gzip.compress(body) } else { body }
-  let framed = pb_list([if gz { 1 } else { 0 }]) + be32(message.len()) + message
-  // The preface, our settings (no server push), the headers.
-  let settings = h2_frame(4, 0, 0, pb_list([0, 2, 0, 0, 0, 0]))
-  if not write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_bytes() + settings + h2_frame(1, 4, 1, grpc_headers(t))) {
-    return none_answer
-  }
-  let h = huffman()
-  var table = hpack()
-  var conn_window = 65535
-  var stream_window = 65535
-  var initial_window = 65535
-  var max_frame = 16384
-  var sent = 0
-  var buf = pb_empty()
-  var status = -1
-  var grpc = -1
-  var message_text = ""
-  var details = ""
-  var data = pb_empty()
-  var ended = false
-  var block = pb_empty()
-  var block_ends = false
-  while not ended {
-    // Send what the windows allow.
-    while sent < framed.len() and conn_window > 0 and stream_window > 0 {
-      let n = min(min(framed.len() - sent, max_frame), min(conn_window, stream_window))
-      let last = if sent + n == framed.len() { 1 } else { 0 }
-      if not write(h2_frame(0, last, 1, framed.slice(sent, sent + n))) {
-        return none_answer
-      }
-      sent += n
-      conn_window -= n
-      stream_window -= n
-    }
-    // Read one frame.
-    match fill(buf, 9, read, deadline) {
-      some(b) -> buf = b
-      none -> return none_answer
-    }
-    let size = buf.byte(0) << 16 | buf.byte(1) << 8 | buf.byte(2)
-    let kind = buf.byte(3)
-    let flags = buf.byte(4)
-    let stream = buf.int32_be(5) & 2147483647
-    match fill(buf, 9 + size, read, deadline) {
-      some(b) -> buf = b
-      none -> return none_answer
-    }
-    var payload = buf.slice(9, 9 + size)
-    buf = buf.slice(9 + size, buf.len())
-    if (kind == 0 or kind == 1) and flags & 8 != 0 {
-      // Padding: its length first, the padding last.
-      if size < 1 or payload.byte(0) >= size {
-        return none_answer
-      }
-      payload = payload.slice(1, size - payload.byte(0))
-    }
-    if kind == 0 and stream == 1 {
-      data = data + payload
-      ended = flags & 1 != 0
-    } else if (kind == 1 or kind == 9) and stream == 1 {
-      // Headers, or more of them (CONTINUATION).
-      if kind == 1 {
-        if flags & 32 != 0 {
-          // A priority before the block.
-          if payload.len() < 5 {
-            return none_answer
-          }
-          payload = payload.slice(5, payload.len())
-        }
-        block_ends = flags & 1 != 0
-      }
-      block = block + payload
-      if flags & 4 != 0 {
-        let d = hpack_decode(h, table, block)
-        if not d.ok {
-          return none_answer
-        }
-        table = d.table
-        var i = 0
-        while i + 1 < d.headers.len() {
-          let name = d.headers[i]
-          let value = d.headers[i + 1]
-          if name == ":status" {
-            status = value.to_int() ?? -1
-          } else if name == "grpc-status" {
-            grpc = value.to_int() ?? -1
-          } else if name == "grpc-message" {
-            message_text = percent_decode(value)
-          } else if name == "grpc-status-details-bin" {
-            details = value
-          }
-          i += 2
-        }
-        block = pb_empty()
-        ended = block_ends
-      }
-    } else if kind == 3 and stream == 1 {
-      // The stream was reset.
-      return none_answer
-    } else if kind == 4 and flags & 1 == 0 {
-      // The server's settings: the window for streams, the largest frame.
-      var i = 0
-      while i + 6 <= payload.len() {
-        let id = payload.byte(i) << 8 | payload.byte(i + 1)
-        let value = payload.int32_be(i + 2) & 4294967295
-        if id == 4 {
-          stream_window += value - initial_window
-          initial_window = value
-        } else if id == 5 {
-          max_frame = value
-        }
-        i += 6
-      }
-      if not write(h2_frame(4, 1, 0, pb_empty())) {
-        return none_answer
-      }
-    } else if kind == 6 and flags & 1 == 0 {
-      if not write(h2_frame(6, 1, 0, payload)) {
-        return none_answer
-      }
-    } else if kind == 7 {
-      // Going away: if before our stream, it was never processed.
-      if payload.len() < 4 or payload.int32_be(0) & 2147483647 < 1 {
-        return none_answer
-      }
-    } else if kind == 8 and payload.len() >= 4 {
-      let more = payload.int32_be(0) & 2147483647
-      if stream == 0 {
-        conn_window += more
-      } else if stream == 1 {
-        stream_window += more
-      }
-    }
-  }
-  grpc_answer(status, grpc, message_text, details, data)
-}
 
 // Reads until `buf` has `need` bytes; none if the connection ends first or
 // the deadline passes.
@@ -4247,78 +4680,13 @@ fn bools(key: String, values: List[Bool]) -> Attribute {
   Attribute(key, "B", out)
 }
 
-// Adds a text attribute (OpenTelemetry's names, like "http.route", or your
-// own, like "order.id"). Setting a name again replaces its value.
-fn attr(s: Span, key: String, value: String) -> Span {
-  with_attr(s, text(key, value))
-}
-
-// Adds a whole-number attribute.
-fn attr_int(s: Span, key: String, value: Int) -> Span {
-  with_attr(s, int(key, value))
-}
-
-// Adds a decimal attribute.
-fn attr_float(s: Span, key: String, value: Float) -> Span {
-  with_attr(s, float(key, value))
-}
-
-// Adds a true-or-false attribute.
-fn attr_bool(s: Span, key: String, value: Bool) -> Span {
-  with_attr(s, bool(key, value))
-}
-
-// Adds an attribute of any type (observe.int, observe.texts...).
-fn with_attr(s: Span, a: Attribute) -> Span {
-  var out = s
-  out.attrs.push(a)
-  out
-}
-
-// Adds several attributes.
-fn with_attrs(s: Span, attrs: List[Attribute]) -> Span {
-  var out = s
-  for a in attrs {
-    out.attrs.push(a)
-  }
-  out
-}
-
-// Gives the span another name (once the route is known, say).
-fn rename(s: Span, name: String) -> Span {
-  var out = s
-  out.name = name
-  out
-}
-
 // ---------------------------------------------------------------- events and links
-
-// Notes something that happened now, during the span.
-fn event(s: Span, name: String) -> Span {
-  event_with(s, name, [])
-}
-
-// Notes something that happened now, with attributes.
-fn event_with(s: Span, name: String, attrs: List[Attribute]) -> Span {
-  var out = s
-  out.events.push(Event(name, time.now().ns, attrs))
-  out
-}
 
 /*
   Notes a failure on the span, as OpenTelemetry's "exception" event (its
   kind and message), without failing the span: for a failure that was
   handled, like a retry that then worked.
 */
-fn record_error(s: Span, e: Error) -> Span {
-  event_with(s, "exception", [text("exception.type", kind_name(e.kind)), text("exception.message", e.message)])
-}
-
-// Notes the failure (record_error), then ends the span as failed with its
-// message.
-fn fail_with(s: Span, e: Error) {
-  fail(record_error(s, e), e.message)
-}
 
 // A failure's kind, by its name in BinX.
 fn kind_name(k: Failure) -> String {
@@ -4333,63 +4701,7 @@ fn kind_name(k: Failure) -> String {
   }
 }
 
-// Links the span to another trace's span, given by its traceparent (from
-// a message, say). An invalid traceparent is ignored.
-fn link(s: Span, traceparent: String) -> Span {
-  link_with(s, traceparent, [])
-}
-
-// The same, with attributes for the link.
-fn link_with(s: Span, traceparent: String, attrs: List[Attribute]) -> Span {
-  match parse_traceparent(traceparent) {
-    some(c) -> {
-      var out = s
-      out.links.push(Link(c.trace_id, c.span_id, c.sampled, true, attrs))
-      out
-    }
-    none -> s
-  }
-}
-
-// Links the span to another span of this program.
-fn link_span(s: Span, other: Span) -> Span {
-  var out = s
-  out.links.push(Link(other.trace_id, other.span_id, other.sampled, false, []))
-  out
-}
-
 // ---------------------------------------------------------------- ending
-
-// Ends the span: its parent becomes the current span again.
-fn end(s: Span) {
-  finish(s, 0, "")
-}
-
-// Ends the span, marked as a success (OpenTelemetry's status ok): for work
-// whose success you want to be explicit about.
-fn ok(s: Span) {
-  finish(s, 1, "")
-}
-
-// Ends the span as failed, with why: the trace shows it in red.
-fn fail(s: Span, message: String) {
-  finish(s, 2, message)
-}
-
-fn finish(s: Span, status: Int, message: String) {
-  if s.parent_id == "" {
-    process.remove(key_span())
-  } else {
-    process.put(key_span(), s.parent_id)
-  }
-  if s.root {
-    forget()
-  }
-  if s.sampled and running("observe.exporter") {
-    let inbox: Channel[Export] = channel_named("observe.spans")
-    inbox.send(Add(SpanItem(Done(s, time.now().ns, status, message))))
-  }
-}
 
 // Forgets the current trace in this process (the next span starts a new
 // one). Baggage stays: it isn't tied to a span.
@@ -4515,7 +4827,7 @@ fn headers() -> List[http.Header] {
 fn continue_trace(traceparent: String) -> Bool {
   match parse_traceparent(traceparent) {
     some(c) -> {
-      join(c)
+      c.join()
       true
     }
     none -> false
@@ -4550,7 +4862,7 @@ fn extract(get: fn(String) -> String?) -> Bool {
     if p == "tracecontext" {
       match parse_traceparent(get("traceparent") ?? "") {
         some(c) -> {
-          join(c)
+          c.join()
           match get("tracestate") {
             some(state) -> process.put(key_state(), state)
             none -> {}
@@ -4562,7 +4874,7 @@ fn extract(get: fn(String) -> String?) -> Bool {
     } else if p == "b3" {
       match parse_b3(get("b3") ?? "") {
         some(c) -> {
-          join_b3(c)
+          c.join_b3()
           found = true
         }
         none -> {}
@@ -4570,7 +4882,7 @@ fn extract(get: fn(String) -> String?) -> Bool {
     } else if p == "b3multi" {
       match parse_b3_multi(get("X-B3-TraceId") ?? "", get("X-B3-SpanId") ?? "", get("X-B3-Sampled") ?? "", get("X-B3-Flags") ?? "") {
         some(c) -> {
-          join_b3(c)
+          c.join_b3()
           found = true
         }
         none -> {}
@@ -4583,23 +4895,6 @@ fn extract(get: fn(String) -> String?) -> Bool {
     }
   }
   found
-}
-
-// Makes a caller's span the current one.
-fn join(c: Context) {
-  process.put(key_trace(), c.trace_id)
-  process.put(key_span(), c.span_id)
-  process.put(key_remote(), c.span_id)
-  process.put(key_sampled(), if c.sampled { "1" } else { "0" })
-  process.remove(key_state())
-}
-
-fn join_b3(c: B3) {
-  join(Context(c.trace_id, c.span_id, c.sampled == "1"))
-  // B3 can leave the choice to us: decided as for a new trace.
-  if c.sampled == "" {
-    process.put(key_sampled(), "")
-  }
 }
 
 // ---------------------------------------------------------------- propagators
@@ -4645,6 +4940,14 @@ type B3 {
   trace_id: String
   span_id: String
   sampled: String
+
+  fn join_b3(self) {
+    Context(self.trace_id, self.span_id, self.sampled == "1").join()
+    // B3 can leave the choice to us: decided as for a new trace.
+    if self.sampled == "" {
+      process.put(key_sampled(), "")
+    }
+  }
 }
 
 /*
@@ -5103,47 +5406,7 @@ fn db_end(token: String, outcome: List[String]) {
   let t: DbToken? = json.decode(token)
   match t {
     none -> {}
-    some(d) -> db_finish(d, outcome)
-  }
-}
-
-fn db_finish(d: DbToken, outcome: List[String]) {
-  var s = Span(d.name, d.trace_id, d.span_id, d.parent_id, d.remote, 3, d.start_ns, [], [], [], d.state, d.sampled, d.root)
-  var all = d.attrs
-  for x in outcome {
-    all.push(x)
-  }
-  var i = 0
-  while i + 1 < all.len() {
-    if all[i] != "error.message" {
-      s.attrs.push(db_attribute(all[i], all[i + 1]))
-    }
-    i += 2
-  }
-
-  let failure = value_of(outcome, "error.type")
-
-  // The duration, by the conventions' attributes (an exemplar links it to
-  // this span: it is still the current one).
-  var labels: List[String] = []
-  for key in ["db.system.name", "db.namespace", "db.operation.name", "server.address", "server.port", "db.response.status_code", "error.type"] {
-    match value_of(all, key) {
-      some(v) -> {
-        labels.push(key.replace(".", "_"))
-        labels.push(v)
-      }
-      none -> {}
-    }
-  }
-  let seconds = (time.now().ns - d.start_ns).to_float() / 1000000000.0
-  record_with("db_client_operation_duration_seconds", labels, seconds)
-
-  match failure {
-    none -> end(s)
-    some(kind) -> {
-      let message = value_of(outcome, "error.message") ?? kind
-      fail(event_with(s, "exception", [text("exception.type", kind), text("exception.message", message)]), message)
-    }
+    some(d) -> d.db_finish(outcome)
   }
 }
 
@@ -5159,6 +5422,46 @@ type DbToken {
   sampled: Bool
   root: Bool
   attrs: List[String]
+
+  fn db_finish(self, outcome: List[String]) {
+    var s = Span(self.name, self.trace_id, self.span_id, self.parent_id, self.remote, 3, self.start_ns, [], [], [], self.state, self.sampled, self.root)
+    var all = self.attrs
+    for x in outcome {
+      all.push(x)
+    }
+    var i = 0
+    while i + 1 < all.len() {
+      if all[i] != "error.message" {
+        s.attrs.push(db_attribute(all[i], all[i + 1]))
+      }
+      i += 2
+    }
+
+    let failure = value_of(outcome, "error.type")
+
+    // The duration, by the conventions' attributes (an exemplar links it to
+    // this span: it is still the current one).
+    var labels: List[String] = []
+    for key in ["db.system.name", "db.namespace", "db.operation.name", "server.address", "server.port", "db.response.status_code", "error.type"] {
+      match value_of(all, key) {
+        some(v) -> {
+          labels.push(key.replace(".", "_"))
+          labels.push(v)
+        }
+        none -> {}
+      }
+    }
+    let seconds = (time.now().ns - self.start_ns).to_float() / 1000000000.0
+    record_with("db_client_operation_duration_seconds", labels, seconds)
+
+    match failure {
+      none -> s.end()
+      some(kind) -> {
+        let message = value_of(outcome, "error.message") ?? kind
+        s.event_with("exception", [text("exception.type", kind), text("exception.message", message)]).fail(message)
+      }
+    }
+  }
 }
 
 // The attribute, with the type the conventions give it.
@@ -5188,6 +5491,19 @@ type LogRecord {
   trace_id: String
   span_id: String
   sampled: Bool
+
+  // The record as one line, in the form of Go's slog text handler.
+  fn log_line(self) -> String {
+    let at = time.utc_moment(self.time_ns).format("YYYY-MM-DD[T]HH:mm:ss.SSS") + "Z"
+    var line = "time={at} level={self.severity_text} msg={logfmt(self.body)}"
+    for a in self.attrs {
+      line = line + " {logfmt_key(a.key)}={logfmt(a.values.join(","))}"
+    }
+    if self.trace_id != "" {
+      line = line + " trace_id={self.trace_id} span_id={self.span_id}"
+    }
+    line
+  }
 }
 
 /*
@@ -5219,7 +5535,7 @@ fn log_with(level: String, message: String, attrs: List[Attribute]) {
     let inbox: Channel[Export] = channel_named(inbox_name("logs"))
     inbox.send(Add(LogItem(r)))
   } else {
-    print(log_line(r))
+    print(r.log_line())
   }
 }
 
@@ -5280,19 +5596,6 @@ fn severity_text(severity: Int, level: String) -> String {
   }
 }
 
-// The record as one line, in the form of Go's slog text handler.
-fn log_line(r: LogRecord) -> String {
-  let at = time.utc_moment(r.time_ns).format("YYYY-MM-DD[T]HH:mm:ss.SSS") + "Z"
-  var line = "time={at} level={r.severity_text} msg={logfmt(r.body)}"
-  for a in r.attrs {
-    line = line + " {logfmt_key(a.key)}={logfmt(a.values.join(","))}"
-  }
-  if r.trace_id != "" {
-    line = line + " trace_id={r.trace_id} span_id={r.span_id}"
-  }
-  line
-}
-
 // A value as logfmt writes it: quoted (as JSON quotes) when it's empty or
 // holds a space, a quote, = or a control character.
 fn logfmt(v: String) -> String {
@@ -5329,7 +5632,7 @@ fn logs_to(endpoint: String, service: String) -> Bool {
 fn logs_with(endpoint: String, o: Options) -> Bool {
   match signal_target(endpoint, o, "logs") {
     some(t) -> {
-      start_exporter(t)
+      t.start_exporter()
       true
     }
     none -> false
@@ -5414,42 +5717,6 @@ fn signal_options_from_env(upper: String) -> Options {
   Log records as OTLP's protobuf (ExportLogsServiceRequest): field
   numbers from opentelemetry/proto/logs/v1/logs.proto.
 */
-fn logs_proto(t: Target, logs: List[LogRecord]) -> Bytes {
-  let resource = pb_message(1, pb_attrs(1, limit_attrs(resource_of(t.o), -1).kept, -1))
-  let scope = pb_message(1, pb_string(1, "observe") + pb_string(2, "0.1.0"))
-  var records = pb_empty()
-  for r in logs {
-    let a = limit_attrs(r.attrs, t.o.attr_count)
-    var out = pb_fixed64(1, r.time_ns) + pb_uint(2, r.severity) + pb_string(3, r.severity_text)
-    // The body is an AnyValue: its one field is written even when empty.
-    out = out + pb_message(5, scalar_proto("s", r.body, t.o.attr_length))
-    out = out + pb_attrs(6, a.kept, t.o.attr_length) + pb_uint(7, a.dropped)
-    if r.trace_id != "" {
-      out = out + pb_fixed32(8, if r.sampled { 1 } else { 0 }) + pb_id(9, r.trace_id) + pb_id(10, r.span_id)
-    }
-    records = records + pb_message(2, out + pb_fixed64(11, r.time_ns))
-  }
-  pb_message(1, resource + pb_message(2, scope + records))
-}
-
-// The same, as OTLP's JSON.
-fn logs_json(t: Target, logs: List[LogRecord]) -> String {
-  let resource = attributes_json(resource_of(t.o), -1, -1)
-  var records = ""
-  for r in logs {
-    let a = attributes_json(r.attrs, t.o.attr_count, t.o.attr_length)
-    var one = '{"timeUnixNano":"' + "{r.time_ns}" + '","observedTimeUnixNano":"' + "{r.time_ns}" + '"'
-    if r.severity > 0 {
-      one = one + ',"severityNumber":' + "{r.severity}"
-    }
-    one = one + ',"severityText":' + json.encode(r.severity_text) + ',"body":{"stringValue":' + json.encode(cut(r.body, t.o.attr_length)) + '},"attributes":[' + a.json + "]" + dropped_json("droppedAttributesCount", a.dropped)
-    if r.trace_id != "" {
-      one = one + ',"flags":' + (if r.sampled { "1" } else { "0" }) + ',"traceId":"' + r.trace_id + '","spanId":"' + r.span_id + '"'
-    }
-    records = records + (if records == "" { "" } else { "," }) + one + "}"
-  }
-  '{"resourceLogs":[{"resource":{"attributes":[' + resource.json + ']},"scopeLogs":[{"scope":{"name":"observe","version":"0.1.0"},"logRecords":[' + records + ']}]}]}'
-}
 
 // ---------------------------------------------------------------- metrics over OTLP
 
@@ -5481,7 +5748,7 @@ fn metrics_with(endpoint: String, o: Options, interval_ms: Int, temporality: Str
     some(t) -> {
       let name = exporter_name("metrics")
       if not running(name) {
-        start_once(name, fn() => metric_exporter(t, max(interval_ms, 1), which))
+        start_once(name, fn() => t.metric_exporter(max(interval_ms, 1), which))
       }
       true
     }
@@ -5523,38 +5790,6 @@ fn ask_metrics(stop: Bool) -> Bool {
   let inbox: Channel[Export] = channel_named("observe.metric_asks")
   inbox.send(if stop { Shutdown(reply) } else { Flush(reply) })
   reply.receive_within(60000) ?? false
-}
-
-// The metric exporter: every `interval_ms`, or when asked, sends them all.
-fn metric_exporter(t: Target, interval_ms: Int, temporality: String) {
-  let inbox: Channel[Export] = channel_named("observe.metric_asks")
-  var next = time.now_ms() + interval_ms
-  while true {
-    let ask = inbox.receive_within(max(1, next - time.now_ms()))
-    let ok = send_metrics(t, temporality)
-    next = time.now_ms() + interval_ms
-    match ask {
-      some(m) -> {
-        match m {
-          Flush(reply) -> reply.send(ok)
-          Shutdown(reply) -> {
-            process.unregister(exporter_name("metrics"))
-            reply.send(ok)
-            return
-          }
-          _ -> {}
-        }
-      }
-      none -> {}
-    }
-  }
-}
-
-fn send_metrics(t: Target, temporality: String) -> Bool {
-  let reply: Channel[OtlpPage] = channel(1)
-  send(ScrapeOtlp(reply, t.o, t.o.protocol == "http/json", temporality))
-  let page = reply.receive() ?? OtlpPage(pb_empty(), 0)
-  send_counted(t, encoded(t, page.body), page.points)
 }
 
 // One OTLP request's body, and how many points it holds.
@@ -5620,27 +5855,6 @@ fn points_in(metrics: List[OtlpMetric]) -> Int {
   counter's _total (OpenMetrics' family name, as OpenTelemetry's
   Prometheus rules say); _seconds and _bytes give the unit.
 */
-fn otlp_metrics(r: Registry, temporality: String, now: Int) -> List[OtlpMetric] {
-  var out: List[OtlpMetric] = []
-  let started = os.usage().started_ms
-  for p in runtime_list() {
-    out.push(plain_otlp(r, p, temporality, started, now))
-  }
-  for name in r.order {
-    match r.families[name] {
-      some(f) -> out.push(family_otlp(r, name, f, temporality, now))
-      none -> {}
-    }
-    match r.watchers[name] {
-      some(w) -> {
-        let read = w.read
-        out.push(plain_otlp(r, Plain(name, w.help, w.kind, [], read()), temporality, started, now))
-      }
-      none -> {}
-    }
-  }
-  out
-}
 
 // Counters and histograms you update are sent as deltas under "delta" and
 // "lowmemory"; the ones read when sent (watched, the program's own) only
@@ -5664,74 +5878,6 @@ fn unit_of(name: String) -> String {
   ""
 }
 
-fn plain_otlp(r: Registry, p: Plain, temporality: String, started: Int, now: Int) -> OtlpMetric {
-  if p.kind != "counter" {
-    return OtlpMetric(p.name, p.help, unit_of(p.name), "gauge", false, 0, [point(p.labels, started, now, p.value)])
-  }
-  let delta = delta_for(temporality, true)
-  var value = p.value
-  var start = started
-  if delta {
-    match r.sent["{p.name}\n"] {
-      some(before) -> {
-        value = if p.value >= before.value { p.value - before.value } else { p.value }
-        start = r.sent_ms
-      }
-      none -> {}
-    }
-  }
-  OtlpMetric(otlp_name(p.name, "counter"), p.help, unit_of(p.name), "sum", true, if delta { 1 } else { 2 }, [point(p.labels, start, now, value)])
-}
-
-fn family_otlp(r: Registry, name: String, f: Family, temporality: String, now: Int) -> OtlpMetric {
-  let delta = delta_for(temporality, false) and (f.kind == "counter" or f.kind == "histogram")
-  var points: List[OtlpPoint] = []
-  for key in f.series.keys() {
-    let s = f.series[key] ?? new_series(f)
-    let before: Series? = if delta { r.sent["{name}\n{key}"] } else { none }
-    var start = s.created_ms
-    match before {
-      some(_) -> start = r.sent_ms
-      none -> {}
-    }
-    var p = point(s.labels, start, now, s.value)
-    match f.kind {
-      "counter" -> {
-        match before {
-          some(b) -> p.value = if s.value >= b.value { s.value - b.value } else { s.value }
-          none -> {}
-        }
-        if s.ex.trace_id != "" {
-          p.exemplars = [s.ex]
-        }
-      }
-      "histogram" -> p = histogram_point(f, s, before, p)
-      "summary" -> {
-        let fresh = if f.goals.quantiles.len() > 0 { quantiles_now(f.goals, s, now) } else { s }
-        p.count = fresh.count
-        p.sum = fresh.sum
-        if f.goals.quantiles.len() > 0 {
-          let head = fresh.summary.streams[fresh.summary.head]
-          for q in f.goals.quantiles {
-            p.quantiles.push(q)
-            p.values.push(stream_query(f.goals, head, q))
-          }
-        }
-      }
-      _ -> {}
-    }
-    points.push(p)
-  }
-  let data = match f.kind {
-    "counter" -> "sum"
-    "histogram" -> if f.native.on { "exponential_histogram" } else { "histogram" }
-    "summary" -> "summary"
-    _ -> "gauge"
-  }
-  let t = if data == "gauge" or data == "summary" { 0 } else if delta { 1 } else { 2 }
-  OtlpMetric(otlp_name(name, f.kind), f.help, unit_of(name), data, f.kind == "counter", t, points)
-}
-
 /*
   A histogram's point: its classic buckets (OTLP counts each bucket on its
   own, +Inf last), or its native buckets as an exponential histogram
@@ -5739,52 +5885,6 @@ fn family_otlp(r: Registry, name: String, f: Family, temporality: String, now: I
   change since then; a native histogram that changed its schema or zero
   bucket since starts again.
 */
-fn histogram_point(f: Family, s: Series, before: Series?, p: OtlpPoint) -> OtlpPoint {
-  var out = p
-  var b = new_series(f)
-  var has_before = false
-  match before {
-    some(x) -> {
-      b = x
-      has_before = not f.native.on or (x.nh.schema == s.nh.schema and x.nh.zero_threshold == s.nh.zero_threshold)
-    }
-    none -> {}
-  }
-  if not has_before {
-    out.start_ns = s.created_ms * 1000000
-  }
-  out.count = s.count - if has_before { b.count } else { 0 }
-  out.sum = s.sum - if has_before { b.sum } else { 0.0 }
-  if f.native.on {
-    out.scale = s.nh.schema
-    out.zero_threshold = s.nh.zero_threshold
-    out.zero_count = s.nh.zero_count - if has_before { b.nh.zero_count } else { 0 }
-    let pos = dense(s.nh.positive, if has_before { b.nh.positive } else { {} })
-    let neg = dense(s.nh.negative, if has_before { b.nh.negative } else { {} })
-    out.positive_offset = pos.offset
-    out.positive = pos.counts
-    out.negative_offset = neg.offset
-    out.negative = neg.counts
-    out.exemplars = s.nh_ex
-    return out
-  }
-  out.bounds = f.bounds
-  // The registry keeps one count per limit; the +Inf bucket is the rest.
-  var i = 0
-  var below = 0
-  while i < s.counts.len() {
-    below += s.counts[i] - if has_before and i < b.counts.len() { b.counts[i] } else { 0 }
-    out.counts.push(s.counts[i] - if has_before and i < b.counts.len() { b.counts[i] } else { 0 })
-    i += 1
-  }
-  out.counts.push(out.count - below)
-  for ex in s.bucket_ex {
-    if ex.trace_id != "" {
-      out.exemplars.push(ex)
-    }
-  }
-  out
-}
 
 // Native buckets as OTLP's: one count per index from the first to the
 // last, empty ones included, less what `before` had.
@@ -5810,68 +5910,15 @@ fn dense(m: Map[Int, Int], before: Map[Int, Int]) -> Dense {
 // A series holding only a value: a watched or the program's own counter,
 // as last sent.
 fn value_series(v: Float) -> Series {
-  var out = new_series(new_family("gauge"))
+  var out = new_family("gauge").new_series()
   out.value = v
   out
-}
-
-// After a delta send: every series as it was sent, for the next one.
-fn remember_sent(reg: Registry, now: Int) -> Registry {
-  var r = reg
-  var sent: Map[String, Series] = {}
-  for name in r.order {
-    match r.families[name] {
-      some(f) -> {
-        for key in f.series.keys() {
-          match f.series[key] {
-            some(s) -> sent["{name}\n{key}"] = s
-            none -> {}
-          }
-        }
-      }
-      none -> {}
-    }
-    match r.watchers[name] {
-      some(w) -> {
-        let read = w.read
-        sent["{name}\n"] = value_series(read())
-      }
-      none -> {}
-    }
-  }
-  for p in runtime_list() {
-    sent["{p.name}\n"] = value_series(p.value)
-  }
-  r.sent = sent
-  r.sent_ms = now
-  r
 }
 
 /*
   The metrics as OTLP's protobuf (ExportMetricsServiceRequest): field
   numbers from opentelemetry/proto/metrics/v1/metrics.proto.
 */
-fn metrics_proto_otlp(o: Options, metrics: List[OtlpMetric]) -> Bytes {
-  let resource = pb_message(1, pb_attrs(1, limit_attrs(resource_of(o), -1).kept, -1))
-  let scope = pb_message(1, pb_string(1, "observe") + pb_string(2, "0.1.0"))
-  var all = pb_empty()
-  for m in metrics {
-    var points = pb_empty()
-    for p in m.points {
-      points = points + pb_message(1, point_proto(m.data, p))
-    }
-    let temporality = if m.temporality > 0 { pb_uint(2, m.temporality) } else { pb_empty() }
-    let data = match m.data {
-      "sum" -> pb_message(7, points + temporality + pb_uint(3, if m.monotonic { 1 } else { 0 }))
-      "histogram" -> pb_message(9, points + temporality)
-      "exponential_histogram" -> pb_message(10, points + temporality)
-      "summary" -> pb_message(11, points)
-      _ -> pb_message(5, points)
-    }
-    all = all + pb_message(2, pb_string(1, m.name) + pb_string(2, m.description) + pb_string(3, m.unit) + data)
-  }
-  pb_message(1, resource + pb_message(2, scope + all))
-}
 
 /*
   A point, as Go's protobuf library writes it: fields in the order of
@@ -5885,7 +5932,7 @@ fn point_proto(data: String, p: OtlpPoint) -> Bytes {
   let times = pb_fixed64_set(2, p.start_ns) + pb_fixed64_set(3, p.time_ns)
   var exemplars = pb_empty()
   for ex in p.exemplars {
-    exemplars = exemplars + pb_message(if data == "histogram" { 8 } else if data == "exponential_histogram" { 11 } else { 5 }, otlp_exemplar_proto(ex))
+    exemplars = exemplars + pb_message(if data == "histogram" { 8 } else if data == "exponential_histogram" { 11 } else { 5 }, ex.otlp_exemplar_proto())
   }
   match data {
     "histogram" -> {
@@ -5923,11 +5970,6 @@ fn buckets_proto(offset: Int, counts: List[Int]) -> Bytes {
   pb_sint_set(1, offset) + pb_packed(2, packed)
 }
 
-fn otlp_exemplar_proto(ex: Exemplar) -> Bytes {
-  // The value is a oneof: last.
-  pb_fixed64_set(2, ex.at_ms * 1000000) + pb_id(4, ex.span_id) + pb_id(5, ex.trace_id) + pb_double(3, ex.value)
-}
-
 // proto3's rule for a plain field: written only when it isn't 0.
 fn pb_fixed64_set(field: Int, n: Int) -> Bytes {
   if n == 0 { pb_empty() } else { pb_fixed64(field, n) }
@@ -5955,32 +5997,6 @@ fn labels_as_attrs(labels: List[String]) -> List[Attribute] {
     i += 2
   }
   out
-}
-
-// The same, as OTLP's JSON.
-fn metrics_json(o: Options, metrics: List[OtlpMetric]) -> String {
-  let resource = attributes_json(resource_of(o), -1, -1)
-  var all = ""
-  for m in metrics {
-    var points = ""
-    for p in m.points {
-      points = points + (if points == "" { "" } else { "," }) + point_json(m.data, p)
-    }
-    let key = match m.data {
-      "exponential_histogram" -> "exponentialHistogram"
-      _ -> m.data
-    }
-    var data = '{"dataPoints":[' + points + "]"
-    if m.temporality > 0 {
-      data = data + ',"aggregationTemporality":' + "{m.temporality}"
-    }
-    if m.data == "sum" {
-      data = data + ',"isMonotonic":' + (if m.monotonic { "true" } else { "false" })
-    }
-    let one = '{"name":' + json.encode(m.name) + ',"description":' + json.encode(m.description) + ',"unit":' + json.encode(m.unit) + ',"' + key + '":' + data + "}}"
-    all = all + (if all == "" { "" } else { "," }) + one
-  }
-  '{"resourceMetrics":[{"resource":{"attributes":[' + resource.json + ']},"scopeMetrics":[{"scope":{"name":"observe","version":"0.1.0"},"metrics":[' + all + ']}]}]}'
 }
 
 fn point_json(data: String, p: OtlpPoint) -> String {

@@ -662,10 +662,10 @@ fn test_retries_wait_about_as_long_as_asked() {
 
 fn test_temporary_failures_are_retried_and_others_not() {
   for code in [0, 429, 502, 503, 504] {
-    assert(observe.retryable(observe.Answer(code, "x", -1, "".to_bytes(), false)))
+    assert(observe.Answer(code, "x", -1, "".to_bytes(), false).retryable())
   }
   for code in [400, 401, 403, 404, 413, 500, 501] {
-    assert(not observe.retryable(observe.Answer(code, "x", -1, "".to_bytes(), false)))
+    assert(not observe.Answer(code, "x", -1, "".to_bytes(), false).retryable())
   }
 }
 

@@ -227,8 +227,8 @@ fn min(a: Int, b: Int) -> Int {
 
 fn test_one_sample_needs_no_compressing() {
   let g = observe.Goals([0.5], [0.05], 1000, 1)
-  assert_eq(observe.compress(g, 1.0, [observe.Sample(4.0, 1.0, 0.0)]).len(), 1)
-  assert_eq(observe.compress(g, 0.0, []).len(), 0)
+  assert_eq(g.compress(1.0, [observe.Sample(4.0, 1.0, 0.0)]).len(), 1)
+  assert_eq(g.compress(0.0, []).len(), 0)
 }
 
 fn test_a_quantile_near_the_top_with_a_wide_error() {
@@ -369,10 +369,10 @@ fn test_unsampled_or_traceless_counts_have_no_exemplar() {
 
 fn test_exemplar_times_are_padded() {
   let ex = observe.Exemplar("t1", "s1", 2.0, 1767225600005)
-  assert_eq(observe.exemplar_text(ex, true), " # \{trace_id=\"t1\",span_id=\"s1\"} 2.0 1767225600.005")
-  assert_eq(observe.exemplar_text(observe.Exemplar("t", "s", 2.0, 1767225600050), true), " # \{trace_id=\"t\",span_id=\"s\"} 2.0 1767225600.050")
-  assert_eq(observe.exemplar_text(observe.Exemplar("t", "s", 2.0, 1767225600500), true), " # \{trace_id=\"t\",span_id=\"s\"} 2.0 1767225600.500")
-  assert_eq(observe.exemplar_text(ex, false), "")
+  assert_eq(ex.exemplar_text(true), " # \{trace_id=\"t1\",span_id=\"s1\"} 2.0 1767225600.005")
+  assert_eq(observe.Exemplar("t", "s", 2.0, 1767225600050).exemplar_text(true), " # \{trace_id=\"t\",span_id=\"s\"} 2.0 1767225600.050")
+  assert_eq(observe.Exemplar("t", "s", 2.0, 1767225600500).exemplar_text(true), " # \{trace_id=\"t\",span_id=\"s\"} 2.0 1767225600.500")
+  assert_eq(ex.exemplar_text(false), "")
 }
 
 // ---------------------------------------------------------------- the /metrics page

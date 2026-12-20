@@ -321,7 +321,7 @@ fn test_spans_are_written_as_otlp_json() {
   let t = observe.Target(false, "localhost", 4318, "/v1/traces", o, "traces")
   let root = observe.Span("GET /orders/\{id}", "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", "", false, 2, 1000, [observe.text("http.route", "/orders/\{id}"), observe.int("http.response.status_code", 200)], [], [], "", true, true)
   let inner = observe.Span("say \"hi\"", "4bf92f3577b34da6a3ce929d0e0e4736", "1111111111111111", "00f067aa0ba902b7", false, 1, 1500, [], [], [], "", true, false)
-  let text = observe.otlp_json(t, [observe.Done(root, 2000, 0, ""), observe.Done(inner, 1800, 2, "card declined")])
+  let text = t.otlp_json([observe.Done(root, 2000, 0, ""), observe.Done(inner, 1800, 2, "card declined")])
   assert(text.starts_with('{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"orders"}}'))
   assert(text.contains('{"key":"deployment.environment","value":{"stringValue":"prod"}}'))
   assert(not text.contains("ignored"))

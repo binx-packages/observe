@@ -124,7 +124,7 @@ fn spans_of(batch: Bytes) -> List[Bytes] {
 
 fn test_a_batch_reads_back_field_by_field() {
   let t = observe.target_of("http://127.0.0.1:4318", observe.options("orders")) ?? panic("target")
-  let batch = observe.otlp_proto(t, [done(2)])
+  let batch = t.otlp_proto([done(2)])
   let rs = field(batch, 1)
   // The resource names the service.
   let resource = field(rs, 1)
@@ -182,11 +182,11 @@ fn test_a_batch_reads_back_field_by_field() {
 
 fn test_an_ok_status_has_no_message_and_unset_none() {
   let t = observe.target_of("http://127.0.0.1:4318", observe.options("orders")) ?? panic("target")
-  let ok = spans_of(observe.otlp_proto(t, [done(1)]))[0]
+  let ok = spans_of(t.otlp_proto([done(1)]))[0]
   let status = field(ok, 15)
   assert(absent(status, 2))
   assert_eq(number_of(status, 3), 1)
-  let unset = spans_of(observe.otlp_proto(t, [done(0)]))[0]
+  let unset = spans_of(t.otlp_proto([done(0)]))[0]
   assert(absent(unset, 15))
 }
 
@@ -197,7 +197,7 @@ fn test_limits_drop_and_count_as_in_json() {
   o.event_count = 0
   o.link_count = 0
   let t = observe.target_of("http://127.0.0.1:4318", o) ?? panic("target")
-  let s = spans_of(observe.otlp_proto(t, [done(0)]))[0]
+  let s = spans_of(t.otlp_proto([done(0)]))[0]
   let attrs = all_fields(s, 9)
   assert_eq(attrs.len(), 2)
   // Cut to 3 characters, not 3 bytes.
