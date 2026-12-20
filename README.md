@@ -471,6 +471,8 @@ observe.log_failure(e)       // a failure, with exception.type and exception.mes
 
 Levels are OpenTelemetry's (and Go's `slog`): `trace`, `debug`, `info`, `warn`, `error`, `fatal`, with severity numbers 1, 5, 9, 13, 17 and 21. `observe.log_level("warn")` skips anything less severe; the default is `info`. Like `trace_to`, call it in `main`: processes started afterwards inherit it. A level by another name (`"notice"`) is always written, with its name upper-cased and no number. (There's no `observe.error`: `error` is BinX's own.)
 
+**Secrets stay out.** To log a value of your own type, write it as JSON: `observe.info("login: {json.encode(login)}")`. Fields marked [`#[Sensitive]`](https://binx-lang.org/docs/language#hiding-secrets-sensitive) (a password, a key) come out as `"[hidden]"`, so a secret can't reach the collector by accident. An attribute holds what you give it: `observe.text("user", login.user)`, never the whole value.
+
 A record written inside a span carries the span's trace and span ids, so the collector links it to its trace, in every process the request started.
 
 **Where records go.** Without an exporter, each is printed as a line, in the form of Go's `slog` text handler:
