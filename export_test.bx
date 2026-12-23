@@ -143,7 +143,7 @@ fn observe_exported(n: Int) -> Bool {
 // Starts a pretend collector and waits until it listens: a request sent
 // before would be refused, and the test would be about that instead.
 fn started(ready: Channel[Bool]) {
-  let _ = ready.receive_within(5000) ?? panic("the collector didn't start")
+  let _ = ready.receive_within(5000).value() ?? panic("the collector didn't start")
 }
 
 fn count_of(text: String, part: String) -> Int {
@@ -205,7 +205,7 @@ fn test_spans_reach_the_collector_on_flush() {
   if not delivered() {
     return
   }
-  let request = got.receive_within(patience(5000)) ?? panic("nothing arrived")
+  let request = got.receive_within(patience(5000)).value() ?? panic("nothing arrived")
   assert(request.starts_with("POST /v1/traces HTTP/1.1\r\n"))
   assert(request.contains("\r\nHost: 127.0.0.1:54321\r\n"))
   assert(request.contains("\r\nContent-Type: application/json\r\n"))
@@ -220,7 +220,7 @@ fn test_spans_reach_the_collector_on_flush() {
   if not delivered() or faults() {
     return
   }
-  assert((got.receive_within(300) ?? "") == "")
+  assert((got.receive_within(300).value() ?? "") == "")
 }
 
 fn test_spans_go_after_the_delay_without_flush() {
@@ -233,7 +233,7 @@ fn test_spans_go_after_the_delay_without_flush() {
   assert(observe.trace_with("http://127.0.0.1:54322", o))
   let s = observe.span("alone")
   s.end()
-  let request = got.receive_within(patience(3000)) ?? panic("nothing arrived after the delay")
+  let request = got.receive_within(patience(3000)).value() ?? panic("nothing arrived after the delay")
   assert(request.contains('"name":"alone"'))
   // The exporter has its answer once it handles the next message.
   if not delivered() {
@@ -252,7 +252,7 @@ fn test_a_full_batch_goes_at_once() {
     let s = observe.span("span {i}")
     s.end()
   }
-  let first = got.receive_within(patience(5000)) ?? panic("the full batch didn't go")
+  let first = got.receive_within(patience(5000)).value() ?? panic("the full batch didn't go")
   if faults() {
     // The 512 may have been cut short and the 88 gone first: still, no
     // request is larger than a batch.
@@ -268,7 +268,7 @@ fn test_a_full_batch_goes_at_once() {
     // least once.
     var total = 512
     while true {
-      match got.receive_within(300) {
+      match got.receive_within(300).value() {
         some(r) -> total += count_of(r, '"spanId"')
         none -> break
       }
@@ -276,7 +276,7 @@ fn test_a_full_batch_goes_at_once() {
     assert(total >= 600)
     return
   }
-  let rest = got.receive_within(patience(5000)) ?? panic("the rest didn't go")
+  let rest = got.receive_within(patience(5000)).value() ?? panic("the rest didn't go")
   assert_eq(count_of(rest, '"spanId"'), 88)
 }
 
@@ -292,7 +292,7 @@ fn test_unsampled_spans_are_not_sent() {
   if not delivered() {
     return
   }
-  assert((got.receive_within(300) ?? "") == "")
+  assert((got.receive_within(300).value() ?? "") == "")
 }
 
 fn test_a_second_trace_to_keeps_the_first_exporter() {
@@ -307,7 +307,7 @@ fn test_a_second_trace_to_keeps_the_first_exporter() {
   if not delivered() {
     return
   }
-  assert((got.receive_within(patience(5000)) ?? "").contains('"stringValue":"orders"'))
+  assert((got.receive_within(patience(5000)).value() ?? "").contains('"stringValue":"orders"'))
 }
 
 // ---------------------------------------------------------------- when the collector fails
@@ -327,8 +327,8 @@ fn test_an_error_that_wont_change_isnt_retried() {
   }
   assert(metric("# HELP observe_spans_dropped_total Spans not sent, by why."))
   // Sent once: a 400 would be a 400 again.
-  let _ = got.receive_within(5000) ?? panic("the request didn't arrive")
-  assert((got.receive_within(200) ?? "") == "")
+  let _ = got.receive_within(5000).value() ?? panic("the request didn't arrive")
+  assert((got.receive_within(200).value() ?? "") == "")
   assert(metric("observe_spans_dropped_total\{reason=\"HTTP 400\"} 1"))
 }
 
@@ -344,8 +344,8 @@ fn test_a_server_error_is_dropped_at_once_too() {
   if faults() {
     return
   }
-  let _ = got.receive_within(5000) ?? panic("the request didn't arrive")
-  assert((got.receive_within(200) ?? "") == "")
+  let _ = got.receive_within(5000).value() ?? panic("the request didn't arrive")
+  assert((got.receive_within(200).value() ?? "") == "")
   assert(metric("observe_spans_dropped_total\{reason=\"HTTP 500\"} 1"))
 }
 
@@ -361,7 +361,7 @@ fn test_a_busy_collector_is_tried_again() {
     return
   }
   for _ in 0..3 {
-    assert((got.receive_within(patience(5000)) ?? "").contains("third time lucky"))
+    assert((got.receive_within(patience(5000)).value() ?? "").contains("third time lucky"))
   }
   assert(observe_exported(1))
   assert(not dropped())
@@ -452,7 +452,7 @@ fn test_a_full_queue_drops_new_spans_and_counts_them() {
     let s = observe.span("span {i}")
     s.end()
   }
-  let _ = got.receive_within(patience(5000)) ?? panic("the first batch didn't go")
+  let _ = got.receive_within(patience(5000)).value() ?? panic("the first batch didn't go")
   for i in 10..50 {
     let s = observe.span("span {i}")
     s.end()
@@ -509,14 +509,14 @@ fn test_shutdown_sends_what_is_left_then_stops() {
   let sent = observe.shutdown()
   assert(sent or faults())
   if sent {
-    assert((got.receive_within(patience(5000)) ?? "").contains('"name":"before"'))
+    assert((got.receive_within(patience(5000)).value() ?? "").contains('"name":"before"'))
   }
   // After it, nothing is sent, and flush has nothing to wait for.
   let b = observe.span("after")
   b.end()
   assert(observe.flush())
   if not faults() {
-    assert((got.receive_within(300) ?? "") == "")
+    assert((got.receive_within(300).value() ?? "") == "")
   }
 }
 
@@ -538,16 +538,16 @@ fn test_a_shutdown_drops_spans_that_come_meanwhile() {
   let b = observe.span("too late")
   b.end()
   hold.send(true)
-  assert((done.receive_within(patience(5000)) ?? false) or faults())
+  assert((done.receive_within(patience(5000)).value() ?? false) or faults())
   if not faults() {
-    assert((got.receive_within(300) ?? "") == "")
+    assert((got.receive_within(300).value() ?? "") == "")
   }
 }
 
 // A request reached the collector. With simulated failures, every try can
 // break, and then the batch is dropped: that's allowed (and counted).
 fn arrived(got: Channel[String]) -> Bool {
-  match got.receive_within(patience(5000)) {
+  match got.receive_within(patience(5000)).value() {
     some(_) -> true
     none -> {
       assert(faults())
@@ -716,7 +716,7 @@ fn test_spans_go_over_https_with_the_given_certificate_authority() -> ! {
   if not delivered() {
     return
   }
-  let request = got.receive_within(patience(5000)) ?? panic("nothing arrived")
+  let request = got.receive_within(patience(5000)).value() ?? panic("nothing arrived")
   assert(request.contains('"stringValue":"billing"'))
   assert(request.contains('"name":"encrypted"'))
 }
@@ -767,7 +767,7 @@ fn test_the_environment_sets_headers_and_resource_attributes() -> ! {
   if not delivered() {
     return
   }
-  let request = got.receive_within(patience(5000)) ?? panic("nothing arrived")
+  let request = got.receive_within(patience(5000)).value() ?? panic("nothing arrived")
   assert(request.starts_with("POST /v1/traces HTTP/1.1"))
   assert(request.contains("\r\nx-api-key: secret\r\n"))
   assert(request.contains("\r\nx-team: payments\r\n"))
@@ -795,7 +795,7 @@ fn test_the_traces_endpoint_is_used_as_it_is() -> ! {
   if not delivered() {
     return
   }
-  assert((got.receive_within(patience(5000)) ?? "").contains('"name":"traces endpoint"'))
+  assert((got.receive_within(patience(5000)).value() ?? "").contains('"name":"traces endpoint"'))
 }
 
 fn test_the_environment_can_sample() -> ! {
@@ -838,7 +838,7 @@ fn test_the_environment_sets_the_batches() -> ! {
   // Without a flush: the delay sends them, three at most per request.
   var total = 0
   while total < 7 {
-    match got.receive_within(patience(3000)) {
+    match got.receive_within(patience(3000)).value() {
       some(r) -> {
         let n = count_of(r, '"spanId"')
         assert(n >= 1 and n <= 3)
@@ -925,7 +925,7 @@ fn test_a_database_statement_becomes_a_client_span() {
   if not delivered() {
     return
   }
-  let request = got.receive_within(patience(5000)) ?? panic("nothing arrived")
+  let request = got.receive_within(patience(5000)).value() ?? panic("nothing arrived")
   assert(request.contains('"parentSpanId":"' + outer.span_id + '","flags":257,"name":"SELECT shop","kind":3'))
   assert(request.contains('{"key":"db.query.text","value":{"stringValue":"select * from orders where city = $1"}}'))
   assert(request.contains('{"key":"server.port","value":{"intValue":"5432"}}'))
@@ -949,7 +949,7 @@ fn test_a_failed_statement_is_an_error_with_its_code() {
   if not delivered() {
     return
   }
-  let request = got.receive_within(patience(5000)) ?? panic("nothing arrived")
+  let request = got.receive_within(patience(5000)).value() ?? panic("nothing arrived")
   assert(request.contains('"name":"INSERT shop","kind":3'))
   assert(request.contains('{"key":"error.type","value":{"stringValue":"23505"}}'))
   assert(request.contains('{"key":"db.response.status_code","value":{"stringValue":"23505"}}'))

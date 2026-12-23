@@ -43,13 +43,13 @@ fn send_receipt(id: String) {
 
 // ---------------------------------------------------------------- starting
 
-fn main() {
+fn main() -> ! {
   observe.describe("orders_total", "Orders taken, by city.")
   if observe.trace_from_env() {
     print("traces go to the collector")
   }
   observe.serve_metrics(9464)
   print("shop on :8080, metrics on :9464/metrics ({process.stats().workers} worker threads)")
-  http.serve(8080, observe.wrap(app))
+  http.serve(8080, observe.wrap(app))?
   observe.flush()
 }

@@ -3,5 +3,14 @@
   "dependencies": {
     "observe": "../..",
     "postgres": "github.com/binx-packages/postgres@main"
+  },
+  "permissions": {
+    "observe": [
+      "network",
+      "environment"
+    ],
+    "postgres": [
+      "network"
+    ]
   }
 }

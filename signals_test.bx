@@ -48,7 +48,7 @@ fn complete(data: String) -> Bool {
 }
 
 fn started(ready: Channel[Bool]) {
-  let _ = ready.receive_within(5000) ?? panic("the collector didn't start")
+  let _ = ready.receive_within(5000).value() ?? panic("the collector didn't start")
 }
 
 fn json(service: String) -> observe.Options {
@@ -69,7 +69,7 @@ fn patience(ms: Int) -> Int {
 
 // The next request's body (the head cut off), or "" when none came.
 fn next_body(got: Channel[String], ms: Int) -> String {
-  let r = got.receive_within(patience(ms)) ?? ""
+  let r = got.receive_within(patience(ms)).value() ?? ""
   match r.find("\r\n\r\n") {
     some(at) -> r.slice(at + 4, r.len())
     none -> ""
@@ -105,7 +105,7 @@ fn test_log_records_reach_the_collector_with_their_span() {
     assert(faults())
     return
   }
-  let request = got.receive_within(patience(5000)) ?? panic("nothing arrived")
+  let request = got.receive_within(patience(5000)).value() ?? panic("nothing arrived")
   assert(request.starts_with("POST /v1/logs HTTP/1.1\r\n"))
   assert(request.contains('"service.name","value":{"stringValue":"orders"}'))
   assert(request.contains('"scopeLogs":[{"scope":{"name":"observe","version":"0.1.0"},"logRecords":['))
@@ -373,7 +373,7 @@ fn test_metrics_reach_the_collector_as_otlp() {
     assert(faults())
     return
   }
-  let request = got.receive_within(patience(5000)) ?? panic("nothing arrived")
+  let request = got.receive_within(patience(5000)).value() ?? panic("nothing arrived")
   assert(request.starts_with("POST /v1/metrics HTTP/1.1\r\n"))
   assert(request.contains('"scopeMetrics":[{"scope":{"name":"observe","version":"0.1.0"},"metrics":['))
   // A counter: its name without _total, a cumulative monotonic sum.

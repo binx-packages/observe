@@ -224,7 +224,7 @@ fn call(body: Bytes, script: List[Bytes], writes: Int, sent: Channel[Bytes]) -> 
   }
   target("none").grpc_call(body,
     fn(b: Bytes) -> Bool {
-    match tokens.receive_within(1) {
+    match tokens.receive_within(1).value() {
       some(_) -> {
         sent.send(b)
         true
@@ -232,7 +232,7 @@ fn call(body: Bytes, script: List[Bytes], writes: Int, sent: Channel[Bytes]) -> 
       none -> false
     }
   },
-    fn(ms: Int) => reads.receive_within(1), time.now_ms() + 5000)
+    fn(ms: Int) => reads.receive_within(1).value(), time.now_ms() + 5000)
 }
 
 fn ok_answer(rest: Bytes) -> List[Bytes] {
@@ -251,7 +251,7 @@ fn chunks(list: List[Bytes]) -> Bytes {
 fn everything(sent: Channel[Bytes]) -> Bytes {
   var out = "".to_bytes()
   while true {
-    match sent.receive_within(1) {
+    match sent.receive_within(1).value() {
       some(b) -> out = out + b
       none -> break
     }
@@ -516,7 +516,7 @@ fn test_spans_go_over_grpc_through_the_exporter() {
   let got: Channel[Bytes] = channel()
   let ready: Channel[Bool] = channel(1)
   spawn h2_collector(54353, got, ready)
-  let _ = ready.receive_within(5000) ?? panic("the collector didn't start")
+  let _ = ready.receive_within(5000).value() ?? panic("the collector didn't start")
   var o = observe.options("orders")
   o.protocol = "grpc"
   assert(observe.trace_with("http://127.0.0.1:54353", o))
@@ -526,7 +526,7 @@ fn test_spans_go_over_grpc_through_the_exporter() {
     assert((env.get("BINX_FAULTS") ?? "") != "")
     return
   }
-  let request = got.receive_within(5000) ?? panic("nothing arrived")
+  let request = got.receive_within(5000).value() ?? panic("nothing arrived")
   assert(has(request, "PRI * HTTP/2.0".to_bytes()))
   assert(has(request, "sent over grpc".to_bytes()))
 }
@@ -571,20 +571,20 @@ fn test_grpc_goes_over_tls_with_alpn() {
   let got: Channel[Bytes] = channel()
   let ready: Channel[Bool] = channel(1)
   spawn h2_tls_collector(54354, true, got, ready)
-  let _ = ready.receive_within(5000) ?? panic("the collector didn't start")
+  let _ = ready.receive_within(5000).value() ?? panic("the collector didn't start")
   let a = tls_target(54354).grpc_post("over tls".to_bytes())
   if a.code != 200 {
     assert((env.get("BINX_FAULTS") ?? "") != "")
     return
   }
-  assert(has(got.receive_within(5000) ?? panic("nothing arrived"), "over tls".to_bytes()))
+  assert(has(got.receive_within(5000).value() ?? panic("nothing arrived"), "over tls".to_bytes()))
 }
 
 fn test_a_tls_collector_without_http2_is_named() {
   let got: Channel[Bytes] = channel()
   let ready: Channel[Bool] = channel(1)
   spawn h2_tls_collector(54355, false, got, ready)
-  let _ = ready.receive_within(5000) ?? panic("the collector didn't start")
+  let _ = ready.receive_within(5000).value() ?? panic("the collector didn't start")
   let a = tls_target(54355).grpc_post("x".to_bytes())
   if (env.get("BINX_FAULTS") ?? "") != "" and a.why == "can't connect with TLS" {
     return

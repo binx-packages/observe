@@ -3,8 +3,8 @@
   "packages": {
     "github.com/binx-packages/postgres": {
       "version": "main",
-      "commit": "09a373bbd3639c5ca5c4ae0b1be80ac20fc0111e",
-      "sha256": "ee1d7d64be54a32178e2015115c52280d9a52caf98e091ce3962410ae08acac2"
+      "commit": "a911129804b2f2001a370d138299a330b3cba4b3",
+      "sha256": "2d59613a1e31fc37eb945be760e754390ecd3f30eab44d29bc5ff758b7abbbf6"
     }
   }
 }

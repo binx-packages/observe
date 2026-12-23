@@ -495,7 +495,7 @@ fn test_push_sends_every_metric_to_the_group_s_address() {
     if (env_faults()) { return }
     panic(e.message)
   }
-  let got = asked.receive_within(5000) ?? panic("nothing arrived")
+  let got = asked.receive_within(5000).value() ?? panic("nothing arrived")
   assert(got.starts_with("PUT /metrics/job/nightly%20backup/city/Montr%C3%A9al/path@base64/YS9i/empty@base64/= HTTP/1.1\r\n"))
   assert(got.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"))
   assert(got.contains("\np_push_rows_total 1\n"))
@@ -504,13 +504,13 @@ fn test_push_sends_every_metric_to_the_group_s_address() {
     if (env_faults()) { return }
     panic(e.message)
   }
-  assert((asked.receive_within(5000) ?? "").starts_with("POST /metrics/job/import HTTP/1.1\r\n"))
+  assert((asked.receive_within(5000).value() ?? "").starts_with("POST /metrics/job/import HTTP/1.1\r\n"))
 
   observe.push_delete("http://127.0.0.1:54360", "import", ["instance", "a/b"]) catch e {
     if (env_faults()) { return }
     panic(e.message)
   }
-  let deleted = asked.receive_within(5000) ?? ""
+  let deleted = asked.receive_within(5000).value() ?? ""
   assert(deleted.starts_with("DELETE /metrics/job/import/instance@base64/YS9i HTTP/1.1\r\n"))
   assert(not deleted.contains("Content-Type") and deleted.contains("Content-Length: 0\r\n"))
 }

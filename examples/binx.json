@@ -2,5 +2,11 @@
   "name": "observe_examples",
   "dependencies": {
     "observe": ".."
+  },
+  "permissions": {
+    "observe": [
+      "network",
+      "environment"
+    ]
   }
 }

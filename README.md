@@ -10,10 +10,10 @@ binx add github.com/binx-packages/observe
 import http
 import observe
 
-fn main() {
+fn main() -> ! {
   observe.serve_metrics(9464)        // Prometheus scrapes :9464/metrics
   observe.from_env()                 // OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318
-  http.serve(8080, observe.wrap(app))
+  http.serve(8080, observe.wrap(app))?
 }
 ```
 

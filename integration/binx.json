@@ -2,5 +2,11 @@
   "name": "observe_integration",
   "dependencies": {
     "observe": ".."
+  },
+  "permissions": {
+    "observe": [
+      "network",
+      "environment"
+    ]
   }
 }

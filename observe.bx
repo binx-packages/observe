@@ -4,10 +4,10 @@
     import observe
     import http
 
-    fn main() {
+    fn main() -> ! {
       observe.serve_metrics(9464)                           // Prometheus scrapes :9464/metrics
       observe.trace_to("http://localhost:4318", "orders")   // an OpenTelemetry collector
-      http.serve(8080, observe.wrap(app))                   // every request: a span and metrics
+      http.serve(8080, observe.wrap(app))?                  // every request: a span and metrics
     }
 
   Metrics live in one process (the registry), which every other process
@@ -867,7 +867,8 @@ fn serve_metrics(port: Int) {
   spawn serve_metrics_on(port)
 }
 
-fn serve_metrics_on(port: Int) {
+// A port already in use ends this process, which says so in the log.
+fn serve_metrics_on(port: Int) -> ! {
   http.serve(port, fn(req: http.Request) -> http.Response {
     if req.path == "/metrics" {
       return metrics(req)
@@ -2708,7 +2709,7 @@ type Target {
       }
 
       // Wait for spans, the sender, or the next batch's time.
-      let next = if busy or queue.len() == 0 { inbox.receive() } else { inbox.receive_within(max(1, oldest + self.o.delay_ms - time.now_ms())) }
+      let next = if busy or queue.len() == 0 { inbox.receive() } else { inbox.receive_within(max(1, oldest + self.o.delay_ms - time.now_ms())).value() }
       match next {
         some(m) -> {
           match m {
@@ -3098,7 +3099,7 @@ type Target {
     let inbox: Channel[Export] = channel_named("observe.metric_asks")
     var next = time.now_ms() + interval_ms
     while true {
-      let ask = inbox.receive_within(max(1, next - time.now_ms()))
+      let ask = inbox.receive_within(max(1, next - time.now_ms())).value()
       let ok = self.send_metrics(temporality)
       next = time.now_ms() + interval_ms
       match ask {
@@ -3527,7 +3528,7 @@ private fn ask_signal(ms: Int, stop: Bool, signal: String) -> Bool {
   let reply: Channel[Bool] = channel(1)
   let inbox: Channel[Export] = channel_named(inbox_name(signal))
   inbox.send(if stop { Shutdown(reply) } else { Flush(reply) })
-  reply.receive_within(ms) ?? false
+  reply.receive_within(ms).value() ?? false
 }
 
 // Someone waiting for a flush (or a shutdown, `stop`).
@@ -5289,7 +5290,7 @@ private fn is_hex(s: String) -> Bool {
   http_server_requests_total and http_server_request_duration_seconds, by
   method, route and status.
 
-    http.serve(8080, observe.wrap(app))
+    http.serve(8080, observe.wrap(app))?
 */
 fn wrap(app: fn(http.Request) -> http.Response) -> fn(http.Request) -> http.Response {
   fn(req: http.Request) -> http.Response {
@@ -5789,7 +5790,7 @@ private fn ask_metrics(stop: Bool) -> Bool {
   let reply: Channel[Bool] = channel(1)
   let inbox: Channel[Export] = channel_named("observe.metric_asks")
   inbox.send(if stop { Shutdown(reply) } else { Flush(reply) })
-  reply.receive_within(60000) ?? false
+  reply.receive_within(60000).value() ?? false
 }
 
 // One OTLP request's body, and how many points it holds.

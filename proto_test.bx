@@ -289,7 +289,7 @@ fn test_spans_go_as_gzipped_protobuf() {
   let got: Channel[Bytes] = channel()
   let ready: Channel[Bool] = channel(1)
   spawn collector(54350, reply("application/x-protobuf", "".to_bytes()), got, ready)
-  let _ = ready.receive_within(5000) ?? panic("the collector didn't start")
+  let _ = ready.receive_within(5000).value() ?? panic("the collector didn't start")
   var o = observe.options("orders")
   o.compression = "gzip"
   assert(observe.trace_with("http://127.0.0.1:54350", o))
@@ -299,7 +299,7 @@ fn test_spans_go_as_gzipped_protobuf() {
     assert(faults())
     return
   }
-  let parts = head_and_body(got.receive_within(5000) ?? panic("nothing arrived"))
+  let parts = head_and_body(got.receive_within(5000).value() ?? panic("nothing arrived"))
   let head = parts[0].to_string() ?? ""
   assert(head.starts_with("POST /v1/traces HTTP/1.1\r\n"))
   assert(head.contains("\r\nContent-Type: application/x-protobuf\r\n"))
@@ -313,7 +313,7 @@ fn test_protobuf_without_gzip_is_the_default() {
   let ready: Channel[Bool] = channel(1)
   // The collector refuses one span, in protobuf.
   spawn collector(54351, reply("application/x-protobuf", bytes("0a020801")), got, ready)
-  let _ = ready.receive_within(5000) ?? panic("the collector didn't start")
+  let _ = ready.receive_within(5000).value() ?? panic("the collector didn't start")
   assert(observe.trace_to("http://127.0.0.1:54351", "orders"))
   let a = observe.span("first")
   a.end()
@@ -324,7 +324,7 @@ fn test_protobuf_without_gzip_is_the_default() {
   if faults() {
     return
   }
-  let parts = head_and_body(got.receive_within(5000) ?? panic("nothing arrived"))
+  let parts = head_and_body(got.receive_within(5000).value() ?? panic("nothing arrived"))
   let head = parts[0].to_string() ?? ""
   assert(head.contains("\r\nContent-Type: application/x-protobuf\r\n"))
   assert(not head.contains("Content-Encoding"))
@@ -336,7 +336,7 @@ fn test_json_can_be_gzipped_too() {
   let got: Channel[Bytes] = channel()
   let ready: Channel[Bool] = channel(1)
   spawn collector(54352, reply("application/json", '{"partialSuccess":{"rejectedSpans":"0"}}'.to_bytes()), got, ready)
-  let _ = ready.receive_within(5000) ?? panic("the collector didn't start")
+  let _ = ready.receive_within(5000).value() ?? panic("the collector didn't start")
   var o = observe.options("orders")
   o.protocol = "http/json"
   o.compression = "gzip"
@@ -347,7 +347,7 @@ fn test_json_can_be_gzipped_too() {
     assert(faults())
     return
   }
-  let parts = head_and_body(got.receive_within(5000) ?? panic("nothing arrived"))
+  let parts = head_and_body(got.receive_within(5000).value() ?? panic("nothing arrived"))
   let head = parts[0].to_string() ?? ""
   assert(head.contains("\r\nContent-Type: application/json\r\n"))
   assert(head.contains("\r\nContent-Encoding: gzip\r\n"))
