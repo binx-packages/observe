@@ -10,7 +10,7 @@ import postgres
 
 fn main() -> ! {
   let url = env.get("DATABASE_URL") ?? panic("DATABASE_URL is not set")
-  observe.trace_from_env()
+  let _ = observe.trace_from_env()
 
   let db = postgres.pool(url, 2)?.traced(observe.db_start, observe.db_end)
   let report = observe.span("nightly report")
