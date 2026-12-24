@@ -224,14 +224,14 @@ fn call(body: Bytes, script: List[Bytes], writes: Int, sent: Channel[Bytes]) -> 
   }
   target("none").grpc_call(body,
     fn(b: Bytes) -> Bool {
-    match tokens.receive_within(1).value() {
-      some(_) -> {
-        sent.send(b)
-        true
+      match tokens.receive_within(1).value() {
+        some(_) -> {
+          sent.send(b)
+          true
+        }
+        none -> false
       }
-      none -> false
-    }
-  },
+    },
     fn(ms: Int) => reads.receive_within(1).value(), time.now_ms() + 5000)
 }
 
@@ -413,13 +413,13 @@ fn test_resets_goaway_and_broken_frames_mean_no_answer() {
     frame(3, 0, 1, observe.be32(7)),
     frame(7, 0, 0, observe.be32(0) + observe.be32(0)),
     frame(7, 0, 0, bytes("00")),
-  // Padding longer than the frame; a priority with too few bytes.
+    // Padding longer than the frame; a priority with too few bytes.
     frame(1, 8, 1, observe.pb_list([9]) + bytes("00")),
     frame(1, 8, 1, "".to_bytes()),
     frame(1, 32 + 4, 1, bytes("0000")),
-  // A header block HPACK can't read.
+    // A header block HPACK can't read.
     frame(1, 4, 1, bytes("be")),
-  // A frame cut short: the connection ends inside it.
+    // A frame cut short: the connection ends inside it.
     bytes("00000a00"),
     bytes("00000a000100000001ff")
   ]
