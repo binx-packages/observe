@@ -3210,6 +3210,7 @@ fn trace_with(endpoint: String, o: Options) -> Bool {
   README for the list). false (and no tracing) when no endpoint is set or
   OTEL_SDK_DISABLED is true.
 */
+@ignorable
 fn trace_from_env() -> Bool {
   if (env.get("OTEL_SDK_DISABLED") ?? "").lower() == "true" {
     return false
@@ -3510,6 +3511,7 @@ fn shutdown() -> Bool {
   in `main` sends whatever the environment asks for, as Go's autoexport
   does. true if any of them started.
 */
+@ignorable
 fn from_env() -> Bool {
   let traces = trace_from_env()
   let metrics = metrics_from_env()
@@ -5648,6 +5650,7 @@ private fn logs_with(endpoint: String, o: Options) -> Bool {
   OTEL_LOGRECORD_ATTRIBUTE_*_LIMIT. false when no endpoint is set,
   OTEL_LOGS_EXPORTER is "none", or OTEL_SDK_DISABLED is true.
 */
+@ignorable
 fn logs_from_env() -> Bool {
   match signal_endpoint("logs") {
     some(endpoint) -> logs_with(endpoint, logs_options_from_env())
@@ -5766,6 +5769,7 @@ fn metrics_with(endpoint: String, o: Options, interval_ms: Int, temporality: Str
   endpoint is set, OTEL_METRICS_EXPORTER is "none", or OTEL_SDK_DISABLED
   is true.
 */
+@ignorable
 fn metrics_from_env() -> Bool {
   match signal_endpoint("metrics") {
     some(endpoint) -> {
