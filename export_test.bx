@@ -579,6 +579,52 @@ fn test_a_collector_that_never_answers_times_out() {
   hold.send(true)
 }
 
+// A collector that takes connections and never reads from them. Its port
+// goes to `ready`.
+fn deaf_collector(ready: Channel[Int]) {
+  let l = net.listen(0) ?? panic("no free port")
+  ready.send(l.port)
+  var held: List[net.Conn] = []
+  while true {
+    held.push(l.accept() ?? panic("accept failed"))
+  }
+}
+
+// Sends one span, too big for the system to keep on its way, to a deaf
+// collector: it must be given up in about `timeout_ms`.
+fn gives_up_on(scheme: String, protocol: String) {
+  let ready: Channel[Int] = channel(1)
+  spawn deaf_collector(ready)
+  let port = ready.receive_within(5000).value() ?? panic("the collector didn't start")
+  var o = quick("orders")
+  o.protocol = protocol
+  o.timeout_ms = 300
+  o.export_timeout_ms = 50
+  assert(observe.trace_with("{scheme}://127.0.0.1:{port}", o))
+  let s = observe.span("unread").attr("basket", "croissant ".repeat(2_000_000))
+  s.end()
+  let before = time.now_ms()
+  assert(not observe.flush_within(5_000))
+  assert(time.now_ms() - before < patience(4_000))
+  assert(dropped())
+}
+
+fn test_a_collector_that_never_reads_times_out() {
+  gives_up_on("http", "http/json")
+}
+
+fn test_a_collector_that_never_reads_grpc_times_out() {
+  gives_up_on("http", "grpc")
+}
+
+fn test_a_collector_that_never_answers_the_tls_handshake_times_out() {
+  gives_up_on("https", "http/json")
+}
+
+fn test_a_collector_that_never_answers_the_grpc_tls_handshake_times_out() {
+  gives_up_on("https", "grpc")
+}
+
 // A collector that starts its answer, then sends it a byte at a time,
 // every few ms, never finishing.
 fn dripping(port: Int, ready: Channel[Bool]) {

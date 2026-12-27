@@ -2816,6 +2816,14 @@ type Target {
     self.exchange("POST", kind, extra, body)
   }
 
+  // Connects over TLS, the handshake included in the time limit.
+  fn connect_tls(self, protocols: List[String]) -> tls.Conn! {
+    var how = tls.client()
+    how.ca_file = self.o.ca_file
+    how.protocols = protocols
+    tls.connect_using(self.host, self.port, how, self.o.timeout_ms)
+  }
+
   fn exchange(self, method: String, kind: String, extra: List[String], body: Bytes) -> Answer {
     var head = "{method} {self.path} HTTP/1.1\r\nHost: {self.host}:{self.port}\r\n"
     if kind != "" {
@@ -2831,12 +2839,11 @@ type Target {
     let request = (head + "\r\n").to_bytes() + body
     let deadline = time.now_ms() + self.o.timeout_ms
     if self.https {
-      let attempt = if self.o.ca_file == "" { tls.connect(self.host, self.port) } else { tls.connect_with(self.host, self.port, self.o.ca_file) }
-      let c = attempt catch e {
+      let c = self.connect_tls([]) catch e {
         return Answer(0, "can't connect with TLS", -1, pb_empty(), false)
       }
       // A write that fails shows up as no answer.
-      let _ = c.write_bytes(request)
+      let _ = c.write_bytes_within(request, left(deadline)) ?? false
       let a = answer_of(fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
       c.close()
       return a
@@ -2844,7 +2851,7 @@ type Target {
     let c = net.connect_within(self.host, self.port, self.o.timeout_ms) catch e {
       return Answer(0, "can't connect", -1, pb_empty(), false)
     }
-    let _ = c.write_bytes(request)
+    let _ = c.write_bytes_within(request, left(deadline)) ?? false
     let a = answer_of(fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
     c.close()
     a
@@ -2896,7 +2903,7 @@ type Target {
   fn grpc_post(self, body: Bytes) -> Answer {
     let deadline = time.now_ms() + self.o.timeout_ms
     if self.https {
-      let c = tls.connect_alpn(self.host, self.port, ["h2"], self.o.ca_file) catch e {
+      let c = self.connect_tls(["h2"]) catch e {
         return Answer(0, "can't connect with TLS", -1, pb_empty(), false)
       }
       // gRPC needs HTTP/2, agreed inside TLS.
@@ -2904,14 +2911,14 @@ type Target {
         c.close()
         return Answer(0, "the collector doesn't offer HTTP/2 over TLS", -1, pb_empty(), false)
       }
-      let a = self.grpc_call(body, fn(b: Bytes) => c.write_bytes(b), fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
+      let a = self.grpc_call(body, fn(b: Bytes) => c.write_bytes_within(b, left(deadline)) ?? false, fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
       c.close()
       return a
     }
     let c = net.connect_within(self.host, self.port, self.o.timeout_ms) catch e {
       return Answer(0, "can't connect", -1, pb_empty(), false)
     }
-    let a = self.grpc_call(body, fn(b: Bytes) => c.write_bytes(b), fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
+    let a = self.grpc_call(body, fn(b: Bytes) => c.write_bytes_within(b, left(deadline)) ?? false, fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
     c.close()
     a
   }
@@ -3547,6 +3554,11 @@ type Waiter {
   max_queue: a collector that's slow or away costs a bounded amount of
   memory, never a growing one.
 */
+
+// How many ms are left until `deadline`: at least one, so a last try is made.
+private fn left(deadline: Int) -> Int {
+  max(deadline - time.now_ms(), 1)
+}
 
 private fn max(a: Int, b: Int) -> Int {
   if a > b { a } else { b }

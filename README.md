@@ -377,7 +377,7 @@ observe.trace_with("http://collector:4318", o)
 | Field | Default | What it is |
 |---|---|---|
 | `service`, `headers`, `resource`, `ca_file` | | As the variables above. |
-| `timeout_ms` | 10000 | One request. |
+| `timeout_ms` | 10000 | One request, from connecting (TLS too) to the end of the answer: a collector that stops reading can't hold it up. |
 | `delay_ms` | 5000 | The longest a span waits for its batch. |
 | `export_timeout_ms` | 30000 | One batch, retries included. |
 | `max_queue` | 2048 | Spans waiting, at most. |
