@@ -285,24 +285,26 @@ fn test_a_remote_parent_and_tracestate_are_sent() {
 
 // ---------------------------------------------------------------- samplers
 
-fn test_unknown_samplers_change_nothing() {
-  assert(not observe.sampler("jaeger_remote", 1.0))
-  assert(observe.sampler("always_off", 1.0))
-  assert(not observe.sampler("sometimes", 1.0))
+fn test_an_unknown_sampler_in_the_environment_changes_nothing() -> ! {
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:24399")?
+  env.set("OTEL_TRACES_SAMPLER", " Always_Off ")?
+  assert(observe.trace_from_env())
+  env.set("OTEL_TRACES_SAMPLER", "jaeger_remote")?
+  assert(observe.trace_from_env())
   let s = observe.span("x")
   assert(not s.sampled)
   s.end()
 }
 
 fn test_always_on_and_off_ignore_the_caller() {
-  assert(observe.sampler("always_on", 0.0))
+  observe.sampler(observe.AlwaysOn, 0.0)
   assert(observe.continue_trace("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"))
   let a = observe.span("kept anyway")
   assert(a.sampled)
   assert((observe.traceparent() ?? "").ends_with("-01"))
   a.end()
   observe.forget()
-  assert(observe.sampler("always_off", 1.0))
+  observe.sampler(observe.AlwaysOff, 1.0)
   assert(observe.continue_trace("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
   let b = observe.span("dropped anyway")
   assert(not b.sampled)
@@ -310,7 +312,7 @@ fn test_always_on_and_off_ignore_the_caller() {
 }
 
 fn test_parent_based_samplers_follow_the_caller_and_decide_new_traces() {
-  assert(observe.sampler("parentbased_always_off", 1.0))
+  observe.sampler(observe.ParentBasedAlwaysOff, 1.0)
   let fresh = observe.span("new trace")
   assert(not fresh.sampled)
   fresh.end()
@@ -319,7 +321,7 @@ fn test_parent_based_samplers_follow_the_caller_and_decide_new_traces() {
   assert(followed.sampled)
   followed.end()
   observe.forget()
-  assert(observe.sampler("parentbased_always_on", 1.0))
+  observe.sampler(observe.ParentBasedAlwaysOn, 1.0)
   assert(observe.continue_trace("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"))
   let dropped = observe.span("caller dropped it")
   assert(not dropped.sampled)
@@ -327,7 +329,7 @@ fn test_parent_based_samplers_follow_the_caller_and_decide_new_traces() {
 }
 
 fn test_trace_id_ratio_decides_from_the_id_alone() {
-  assert(observe.sampler("traceidratio", 0.5))
+  observe.sampler(observe.TraceIdRatio, 0.5)
   assert(observe.continue_trace("00-4bf92f3577b34da6a300000000000000-00f067aa0ba902b7-00"))
   let low = observe.span("low id")
   assert(low.sampled)
@@ -346,7 +348,7 @@ fn sampled_elsewhere(out: Channel[Bool]) {
 }
 
 fn test_processes_inherit_the_sampler() {
-  assert(observe.sampler("always_off", 1.0))
+  observe.sampler(observe.AlwaysOff, 1.0)
   let out: Channel[Bool] = channel(1)
   spawn sampled_elsewhere(out)
   assert(not (out.receive() ?? true))
@@ -367,34 +369,34 @@ fn test_the_default_headers_are_w3c_with_baggage() {
 }
 
 fn test_b3_headers_are_written() {
-  assert(observe.propagators(["b3"]))
+  observe.propagators([observe.B3Single])
   let s = observe.client_span("call")
   let h = observe.headers()
   assert_eq(h.len(), 1)
   assert_eq(value(h, "b3"), "{s.trace_id}-{s.span_id}-1")
-  assert(observe.propagators([" B3Multi ", "tracecontext"]))
+  observe.propagators([observe.B3Multi, observe.TraceContext])
   let m = observe.headers()
   assert_eq(value(m, "x-b3-traceid"), s.trace_id)
   assert_eq(value(m, "X-B3-SpanId"), s.span_id)
   assert_eq(value(m, "X-B3-Sampled"), "1")
   assert_eq(value(m, "traceparent"), "00-{s.trace_id}-{s.span_id}-01")
   s.end()
-  assert(observe.sampler("always_off", 1.0))
+  observe.sampler(observe.AlwaysOff, 1.0)
   let d = observe.client_span("dropped")
-  assert(observe.propagators(["b3"]))
+  observe.propagators([observe.B3Single])
   assert_eq(value(observe.headers(), "b3"), "{d.trace_id}-{d.span_id}-0")
-  assert(observe.propagators(["b3multi"]))
+  observe.propagators([observe.B3Multi])
   assert_eq(value(observe.headers(), "X-B3-Sampled"), "0")
   d.end()
 }
 
 fn test_none_and_unknown_propagators() {
-  assert(not observe.propagators(["jaeger", "tracecontext"]))
+  observe.propagators(observe.propagators_in("jaeger, TraceContext ,"))
   let s = observe.span("x")
   assert_eq(observe.headers().len(), 1)
-  assert(observe.propagators(["none"]))
+  observe.propagators(observe.propagators_in("none"))
   assert_eq(observe.headers().len(), 0)
-  assert(observe.propagators([]))
+  observe.propagators([])
   assert_eq(observe.headers().len(), 0)
   assert(not observe.continue_from([http.Header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")]))
   s.end()
@@ -454,7 +456,7 @@ fn test_b3_multi_headers_are_read() {
 }
 
 fn test_b3_from_headers_continues_the_trace() {
-  assert(observe.propagators(["b3multi", "b3"]))
+  observe.propagators([observe.B3Multi, observe.B3Single])
   assert(observe.continue_from([http.Header("x-b3-traceid", "80f198ee56343ba864fe8b2a57d3eff7"), http.Header("X-B3-SpanId", "e457b5a2e4d86bd1"), http.Header("X-B3-Sampled", "0")]))
   let s = observe.consumer_span("process")
   assert_eq(s.trace_id, "80f198ee56343ba864fe8b2a57d3eff7")
@@ -469,8 +471,8 @@ fn test_b3_from_headers_continues_the_trace() {
 }
 
 fn test_a_b3_trace_without_a_choice_is_decided_here() {
-  assert(observe.propagators(["b3"]))
-  assert(observe.sampler("parentbased_always_off", 1.0))
+  observe.propagators([observe.B3Single])
+  observe.sampler(observe.ParentBasedAlwaysOff, 1.0)
   assert(observe.continue_from([http.Header("b3", "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1")]))
   let s = observe.span("deferred")
   // Decided as a new trace: parentbased_always_off drops it.
@@ -478,7 +480,7 @@ fn test_a_b3_trace_without_a_choice_is_decided_here() {
   assert_eq(s.trace_id, "80f198ee56343ba864fe8b2a57d3eff7")
   s.end()
   observe.forget()
-  assert(observe.sampler("parentbased_always_on", 1.0))
+  observe.sampler(observe.ParentBasedAlwaysOn, 1.0)
   assert(observe.continue_from([http.Header("b3", "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1")]))
   let kept = observe.span("deferred")
   assert(kept.sampled)

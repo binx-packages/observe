@@ -93,7 +93,7 @@ fn main() -> ! {
   let second = call(54361, "/broken", "")
   assert(second.starts_with("HTTP/1.1 503"))
   let s = observe.span("nightly close")
-  observe.log_with("warn", "card retried", [observe.text("city", "montreal"), observe.int("tries", 2)])
+  observe.log_with(observe.LogWarn, "card retried", [observe.text("city", "montreal"), observe.int("tries", 2)])
   s.end()
   if not observe.flush() {
     panic("the collector didn't take the spans, metrics or log records")

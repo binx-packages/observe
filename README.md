@@ -290,7 +290,7 @@ s.end()
 | `observe.traceparent() -> String?` | Just the `traceparent` value. |
 | `observe.continue_from(headers) -> Bool` | Continues the trace a message's headers carry, in any chosen format, and takes its baggage: for a queue consumer. Header names in any case. `true` if they held a trace. |
 | `observe.continue_trace(traceparent) -> Bool` | Continues a trace from just a traceparent. The next span is its child. `false` for an invalid value. |
-| `observe.propagators(names) -> Bool` | Chooses the header formats, by OpenTelemetry's names (as `OTEL_PROPAGATORS`): `tracecontext` (W3C), `baggage`, `b3` (one header, as Zipkin and Istio use), `b3multi` (`X-B3-TraceId`, `X-B3-SpanId`, `X-B3-Sampled`), `none`. The default is `["tracecontext", "baggage"]`. Unknown names are left out, and make it give `false`. |
+| `observe.propagators(formats)` | Chooses the header formats: `observe.TraceContext` (W3C), `observe.BaggageHeader`, `observe.B3Single` (one header, as Zipkin and Istio use), `observe.B3Multi` (`X-B3-TraceId`, `X-B3-SpanId`, `X-B3-Sampled`). The default is `[observe.TraceContext, observe.BaggageHeader]`; `[]` is none. `OTEL_PROPAGATORS` chooses them by OpenTelemetry's names. |
 
 `observe.wrap` reads incoming requests with the same formats. When several are chosen and a request has more than one, the last one in the list wins, as in OpenTelemetry's SDKs. B3 trace ids of 16 digits are widened to 32, and a B3 trace that leaves the sampling choice open is decided here, as a new trace would be.
 
@@ -386,8 +386,8 @@ observe.trace_with("http://collector:4318", o)
 | `attr_count`, `attr_length` | 128, -1 | See [limits](#limits) (-1: no limit). |
 | `event_count`, `link_count`, `event_attr_count`, `link_attr_count` | 128 each | See [limits](#limits). |
 | `detect` | `true` | Tell the collector where the program runs: see below. |
-| `protocol` | `"http/protobuf"` | Or `"http/json"` or `"grpc"`. |
-| `compression` | `"none"` | Or `"gzip"`. |
+| `protocol` | `observe.HttpProtobuf` | Or `observe.HttpJson` or `observe.Grpc`. |
+| `compression` | `observe.NoCompression` | Or `observe.Gzip`. |
 
 **Before the program ends**, call `observe.flush()` (sends what's waiting and waits for the answer, up to a minute; `observe.flush_within(ms)` to choose) or `observe.shutdown()` (the same, then stops sending: spans that end afterwards are dropped). Without one, spans from the program's last seconds are lost.
 
@@ -403,17 +403,17 @@ As in OpenTelemetry's SDKs, a span carries at most 128 attributes, 128 events an
 
 `observe.sample(0.1)` keeps one trace in ten. The decision comes from the trace id, so every service that sees a trace decides the same way. A trace that comes with a request keeps the caller's choice. Spans of a trace that isn't kept cost almost nothing: ids are still made and passed on (with the `00` flag), but nothing is sent. Call it in `main`, before starting other processes, which inherit it.
 
-For the other ways OpenTelemetry samples, `observe.sampler(name, ratio)`, with the names `OTEL_TRACES_SAMPLER` takes:
+For the other ways OpenTelemetry samples, `observe.sampler(which, ratio)`, or `OTEL_TRACES_SAMPLER` with its names:
 
-| Name | Keeps |
-|---|---|
-| `parentbased_always_on` (the default) | What the caller chose; every new trace. |
-| `parentbased_always_off` | What the caller chose; no new trace. |
-| `parentbased_traceidratio` | What the caller chose; `ratio` of new traces (`observe.sample` sets this one). |
-| `always_on`, `always_off` | Every trace, or none, whatever the caller chose. |
-| `traceidratio` | `ratio` of traces, whatever the caller chose. |
+| Sampler | `OTEL_TRACES_SAMPLER` | Keeps |
+|---|---|---|
+| `observe.ParentBasedAlwaysOn` (the default) | `parentbased_always_on` | What the caller chose; every new trace. |
+| `observe.ParentBasedAlwaysOff` | `parentbased_always_off` | What the caller chose; no new trace. |
+| `observe.ParentBasedTraceIdRatio` | `parentbased_traceidratio` | What the caller chose; `ratio` of new traces (`observe.sample` sets this one). |
+| `observe.AlwaysOn`, `observe.AlwaysOff` | `always_on`, `always_off` | Every trace, or none, whatever the caller chose. |
+| `observe.TraceIdRatio` | `traceidratio` | `ratio` of traces, whatever the caller chose. |
 
-An unknown name changes nothing, and gives `false`. Remote samplers (`jaeger_remote`) aren't supported.
+An unknown name in the variable changes nothing. Remote samplers (`jaeger_remote`) aren't supported.
 
 ## Metrics over OTLP
 
@@ -443,9 +443,9 @@ A name ending in `_seconds` gets the unit `s`, in `_bytes` the unit `By`. Labels
 
 | Temporality | Counters and histograms are sent as |
 |---|---|
-| `"cumulative"` (the default) | Their totals since they were made. What Prometheus, Grafana and most backends want. |
-| `"delta"` | What changed since the last send: Datadog and New Relic prefer it. Gauges stay as they are. |
-| `"lowmemory"` | Delta for the ones you update, cumulative for those read when sent (OpenTelemetry's own choice of the name). |
+| `observe.Cumulative` (the default) | Their totals since they were made. What Prometheus, Grafana and most backends want. |
+| `observe.Delta` | What changed since the last send: Datadog and New Relic prefer it. Gauges stay as they are. |
+| `observe.LowMemory` | Delta for the ones you update, cumulative for those read when sent (OpenTelemetry's own choice of the name). |
 
 A native histogram that changed its scale since the last send (it had too many buckets) is sent whole, from when it was made, since the two can't be subtracted. A counter read when sent that went down (its source started again) sends its new value.
 
@@ -465,11 +465,11 @@ Points that arrived are counted as `observe_metric_points_exported_total`, the o
 ```
 observe.info("order shipped")
 observe.warn("payment retried")
-observe.log_with("error", "card declined", [observe.text("city", "montreal"), observe.int("cents", 4599)])
+observe.log_with(observe.LogError, "card declined", [observe.text("city", "montreal"), observe.int("cents", 4599)])
 observe.log_failure(e)       // a failure, with exception.type and exception.message
 ```
 
-Levels are OpenTelemetry's (and Go's `slog`): `trace`, `debug`, `info`, `warn`, `error`, `fatal`, with severity numbers 1, 5, 9, 13, 17 and 21. `observe.log_level("warn")` skips anything less severe; the default is `info`. Like `trace_to`, call it in `main`: processes started afterwards inherit it. A level by another name (`"notice"`) is always written, with its name upper-cased and no number. (There's no `observe.error`: `error` is BinX's own.)
+Levels are OpenTelemetry's (and Go's `slog`): `observe.LogTrace`, `LogDebug`, `LogInfo`, `LogWarn`, `LogError` and `LogFatal`, with severity numbers 1, 5, 9, 13, 17 and 21. `observe.log_level(observe.LogWarn)` skips anything less severe; the default is `LogInfo`. A level that comes as text, from a setting say, is read with `observe.Level.from("warn")`. Like `trace_to`, call it in `main`: processes started afterwards inherit it. A level of your own (`observe.OtherLevel("notice")`) is always written, with its name upper-cased and no number. (There's no `observe.error`: `error` is BinX's own.)
 
 **Secrets stay out.** To log a value of your own type, write it as JSON: `observe.info("login: {json.encode(login)}")`. Fields marked [`#[Sensitive]`](https://binx-lang.org/docs/language#hiding-secrets-sensitive) (a password, a key) come out as `"[hidden]"`, so a secret can't reach the collector by accident. An attribute holds what you give it: `observe.text("user", login.user)`, never the whole value.
 

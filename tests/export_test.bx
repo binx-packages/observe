@@ -124,7 +124,7 @@ fn rude_collector(port: Int, answer: String, ready: Channel[Bool]) {
 // Options for these tests: JSON, so a test can read what was sent.
 fn json(service: String) -> observe.Options {
   var o = observe.options(service)
-  o.protocol = "http/json"
+  o.protocol = observe.HttpJson
   o
 }
 
@@ -592,7 +592,7 @@ fn deaf_collector(ready: Channel[Int]) {
 
 // Sends one span, too big for the system to keep on its way, to a deaf
 // collector: it must be given up in about `timeout_ms`.
-fn gives_up_on(scheme: String, protocol: String) {
+fn gives_up_on(scheme: String, protocol: observe.Protocol) {
   let ready: Channel[Int] = channel(1)
   spawn deaf_collector(ready)
   let port = ready.receive_within(5000).value() ?? panic("the collector didn't start")
@@ -610,19 +610,19 @@ fn gives_up_on(scheme: String, protocol: String) {
 }
 
 fn test_a_collector_that_never_reads_times_out() {
-  gives_up_on("http", "http/json")
+  gives_up_on("http", observe.HttpJson)
 }
 
 fn test_a_collector_that_never_reads_grpc_times_out() {
-  gives_up_on("http", "grpc")
+  gives_up_on("http", observe.Grpc)
 }
 
 fn test_a_collector_that_never_answers_the_tls_handshake_times_out() {
-  gives_up_on("https", "http/json")
+  gives_up_on("https", observe.HttpJson)
 }
 
 fn test_a_collector_that_never_answers_the_grpc_tls_handshake_times_out() {
-  gives_up_on("https", "grpc")
+  gives_up_on("https", observe.Grpc)
 }
 
 // A collector that starts its answer, then sends it a byte at a time,

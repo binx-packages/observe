@@ -291,7 +291,7 @@ fn test_spans_go_as_gzipped_protobuf() {
   spawn collector(54350, reply("application/x-protobuf", "".to_bytes()), got, ready)
   let _ = ready.receive_within(5000).value() ?? panic("the collector didn't start")
   var o = observe.options("orders")
-  o.compression = "gzip"
+  o.compression = observe.Gzip
   assert(observe.trace_with("http://127.0.0.1:54350", o))
   let s = observe.span("packed")
   s.end()
@@ -338,8 +338,8 @@ fn test_json_can_be_gzipped_too() {
   spawn collector(54352, reply("application/json", '{"partialSuccess":{"rejectedSpans":"0"}}'.to_bytes()), got, ready)
   let _ = ready.receive_within(5000).value() ?? panic("the collector didn't start")
   var o = observe.options("orders")
-  o.protocol = "http/json"
-  o.compression = "gzip"
+  o.protocol = observe.HttpJson
+  o.compression = observe.Gzip
   assert(observe.trace_with("http://127.0.0.1:54352", o))
   let s = observe.span("as json")
   s.end()
@@ -359,23 +359,23 @@ fn test_json_can_be_gzipped_too() {
 
 fn test_the_environment_chooses_the_protocol_and_compression() -> ! {
   var o = observe.options_from_env()
-  assert_eq(o.protocol, "http/protobuf")
-  assert_eq(o.compression, "none")
+  assert_eq(o.protocol, observe.HttpProtobuf)
+  assert_eq(o.compression, observe.NoCompression)
   env.set("OTEL_EXPORTER_OTLP_PROTOCOL", " HTTP/JSON ")?
   env.set("OTEL_EXPORTER_OTLP_COMPRESSION", "gzip")?
   o = observe.options_from_env()
-  assert_eq(o.protocol, "http/json")
-  assert_eq(o.compression, "gzip")
+  assert_eq(o.protocol, observe.HttpJson)
+  assert_eq(o.compression, observe.Gzip)
   // The traces settings win over the general ones.
   env.set("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf")?
   env.set("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", "none")?
   o = observe.options_from_env()
-  assert_eq(o.protocol, "http/protobuf")
-  assert_eq(o.compression, "none")
+  assert_eq(o.protocol, observe.HttpProtobuf)
+  assert_eq(o.compression, observe.NoCompression)
   // Values it doesn't know keep the defaults.
   env.set("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "carrier pigeon")?
   env.set("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", "zstd")?
   o = observe.options_from_env()
-  assert_eq(o.protocol, "http/protobuf")
-  assert_eq(o.compression, "none")
+  assert_eq(o.protocol, observe.HttpProtobuf)
+  assert_eq(o.compression, observe.NoCompression)
 }

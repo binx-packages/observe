@@ -52,7 +52,7 @@ enum Metric {
   Scrape(reply: Channel[String], open: Bool)
   ScrapeProto(reply: Channel[Bytes])
   // Every metric as one OTLP request, for the metric exporter.
-  ScrapeOtlp(reply: Channel[OtlpPage], o: Options, as_json: Bool, temporality: String)
+  ScrapeOtlp(reply: Channel[OtlpPage], o: Options, as_json: Bool, temporality: Temporality)
 
   // Sends to the registry, starting it if no process runs it yet.
   fn send(self) {
@@ -1039,7 +1039,7 @@ type Registry {
         let now = time.now_ms()
         let metrics = r.otlp_metrics(temporality, now)
         reply.send(OtlpPage(if as_json { o.metrics_json(metrics).to_bytes() } else { o.metrics_proto_otlp(metrics) }, points_in(metrics)))
-        if temporality != "cumulative" {
+        if temporality != Cumulative {
           r = r.remember_sent(now)
         }
       }
@@ -1121,7 +1121,7 @@ type Registry {
     out
   }
 
-  fn otlp_metrics(self, temporality: String, now: Int) -> List[OtlpMetric] {
+  fn otlp_metrics(self, temporality: Temporality, now: Int) -> List[OtlpMetric] {
     var out: List[OtlpMetric] = []
     let started = os.usage().started_ms
     for p in runtime_list() {
@@ -1143,7 +1143,7 @@ type Registry {
     out
   }
 
-  fn plain_otlp(self, p: Plain, temporality: String, started: Int, now: Int) -> OtlpMetric {
+  fn plain_otlp(self, p: Plain, temporality: Temporality, started: Int, now: Int) -> OtlpMetric {
     if p.kind != "counter" {
       return OtlpMetric(p.name, p.help, unit_of(p.name), "gauge", false, 0, [point(p.labels, started, now, p.value)])
     }
@@ -1162,7 +1162,7 @@ type Registry {
     OtlpMetric(otlp_name(p.name, "counter"), p.help, unit_of(p.name), "sum", true, if delta { 1 } else { 2 }, [point(p.labels, start, now, value)])
   }
 
-  fn family_otlp(self, name: String, f: Family, temporality: String, now: Int) -> OtlpMetric {
+  fn family_otlp(self, name: String, f: Family, temporality: Temporality, now: Int) -> OtlpMetric {
     let delta = delta_for(temporality, false) and (f.kind == "counter" or f.kind == "histogram")
     var points: List[OtlpPoint] = []
     for key in f.series.keys() {
@@ -2488,6 +2488,20 @@ enum Export {
   Shutdown(reply: Channel[Bool])
 }
 
+// OTLP's encodings.
+enum Protocol {
+  // Protobuf over HTTP/1.1, port 4318: what OpenTelemetry's SDKs do.
+  HttpProtobuf = "http/protobuf"
+  HttpJson = "http/json"
+  // Protobuf over HTTP/2, port 4317.
+  Grpc = "grpc"
+}
+
+enum Compression {
+  NoCompression = "none"
+  Gzip = "gzip"
+}
+
 /*
   How spans are sent. observe.options(service) gives the defaults (those of
   OpenTelemetry's own SDKs); change what you need, then pass it to
@@ -2535,11 +2549,8 @@ type Options {
   // Find and send host.name, os.type, process.pid and the rest about this
   // program (true by default).
   detect: Bool
-  // OTLP's encodings: "http/protobuf" (the default, as in the SDKs),
-  // "http/json", or "grpc" (protobuf over HTTP/2, port 4317).
-  protocol: String
-  // "gzip" or "none" (the default).
-  compression: String
+  protocol: Protocol
+  compression: Compression
 
   fn resource_of(self) -> List[Attribute] {
     var out = [text("service.name", self.service_name()), text("telemetry.sdk.name", "observe"), text("telemetry.sdk.language", "binx"), text("telemetry.sdk.version", "0.1.0")]
@@ -2623,7 +2634,7 @@ type Options {
 
 // The defaults, as OpenTelemetry's SDKs have them.
 fn options(service: String) -> Options {
-  Options(service, [], [], "", 10000, 5000, 30000, 2048, 512, 5000, 30000, 128, -1, 128, 128, 128, 128, true, "http/protobuf", "none")
+  Options(service, [], [], "", 10000, 5000, 30000, 2048, 512, 5000, 30000, 128, -1, 128, 128, 128, 128, true, HttpProtobuf, NoCompression)
 }
 
 // Where telemetry goes: an OTLP endpoint, and how.
@@ -2792,25 +2803,25 @@ type Target {
       }
     }
     if self.signal == "logs" {
-      return self.encoded(if self.o.protocol == "http/json" { self.logs_json(logs).to_bytes() } else { self.logs_proto(logs) })
+      return self.encoded(if self.o.protocol == HttpJson { self.logs_json(logs).to_bytes() } else { self.logs_proto(logs) })
     }
-    self.encoded(if self.o.protocol == "http/json" { self.otlp_json(spans).to_bytes() } else { self.otlp_proto(spans) })
+    self.encoded(if self.o.protocol == HttpJson { self.otlp_json(spans).to_bytes() } else { self.otlp_proto(spans) })
   }
 
   // A request's body, gzipped when the options say (gRPC compresses its
   // message itself, in its framing).
   fn encoded(self, raw: Bytes) -> Bytes {
-    if self.o.compression == "gzip" and self.o.protocol != "grpc" { gzip.compress(raw) } else { raw }
+    if self.o.compression == Gzip and self.o.protocol != Grpc { gzip.compress(raw) } else { raw }
   }
 
   // One POST to the collector, within timeout_ms.
   fn post(self, body: Bytes) -> Answer {
-    if self.o.protocol == "grpc" {
+    if self.o.protocol == Grpc {
       return self.grpc_post(body)
     }
-    let kind = if self.o.protocol == "http/json" { "application/json" } else { "application/x-protobuf" }
+    let kind = if self.o.protocol == HttpJson { "application/json" } else { "application/x-protobuf" }
     var extra: List[String] = []
-    if self.o.compression == "gzip" {
+    if self.o.compression == Gzip {
       extra = ["Content-Encoding", "gzip"]
     }
     self.exchange("POST", kind, extra, body)
@@ -2888,7 +2899,7 @@ type Target {
     out = out + hp_new("te", "trailers") + hp_named(58, "grpc-binx-observe/0.1.0")
     out = out + hp_new("grpc-timeout", "{min(self.o.timeout_ms, 99999999)}m")
     out = out + hp_new("grpc-accept-encoding", "gzip")
-    if self.o.compression == "gzip" {
+    if self.o.compression == Gzip {
       out = out + hp_new("grpc-encoding", "gzip")
     }
     var i = 0
@@ -2925,7 +2936,7 @@ type Target {
 
   fn grpc_call(self, body: Bytes, write: fn(Bytes) -> Bool, read: fn(Int) -> Bytes?, deadline: Int) -> Answer {
     let none_answer = Answer(0, "no answer", -1, pb_empty(), false)
-    let gz = self.o.compression == "gzip"
+    let gz = self.o.compression == Gzip
     let message = if gz { gzip.compress(body) } else { body }
     let framed = pb_list([if gz { 1 } else { 0 }]) + be32(message.len()) + message
     // The preface, our settings (no server push), the headers.
@@ -3102,7 +3113,7 @@ type Target {
   }
 
   // The metric exporter: every `interval_ms`, or when asked, sends them all.
-  fn metric_exporter(self, interval_ms: Int, temporality: String) {
+  fn metric_exporter(self, interval_ms: Int, temporality: Temporality) {
     let inbox: Channel[Export] = channel_named("observe.metric_asks")
     var next = time.now_ms() + interval_ms
     while true {
@@ -3126,9 +3137,9 @@ type Target {
     }
   }
 
-  fn send_metrics(self, temporality: String) -> Bool {
+  fn send_metrics(self, temporality: Temporality) -> Bool {
     let reply: Channel[OtlpPage] = channel(1)
-    ScrapeOtlp(reply, self.o, self.o.protocol == "http/json", temporality).send()
+    ScrapeOtlp(reply, self.o, self.o.protocol == HttpJson, temporality).send()
     let page = reply.receive() ?? OtlpPage(pb_empty(), 0)
     self.send_counted(self.encoded(page.body), page.points)
   }
@@ -3232,14 +3243,15 @@ fn trace_from_env() -> Bool {
   let name = (env.get("OTEL_TRACES_SAMPLER") ?? "").trim().lower()
   let arg = (env.get("OTEL_TRACES_SAMPLER_ARG") ?? "").trim().to_float() ?? 1.0
   if name != "" {
-    let _ = sampler(name, arg)
+    match Sampler.from(name) {
+      ok(which) -> sampler(which, arg)
+      err(_) -> {}
+    }
   } else if (env.get("OTEL_TRACES_SAMPLER_ARG") ?? "") != "" {
     sample(arg)
   }
   match env.get("OTEL_PROPAGATORS") {
-    some(list) -> {
-      let _ = propagators(list.split(","))
-    }
+    some(list) -> propagators(propagators_in(list))
     none -> {}
   }
   trace_with(endpoint, o)
@@ -3274,13 +3286,9 @@ fn options_from_env() -> Options {
   o.event_attr_count = env_ms("OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT", count)
   o.link_attr_count = env_ms("OTEL_LINK_ATTRIBUTE_COUNT_LIMIT", count)
   let protocol = (env.get("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL") ?? env.get("OTEL_EXPORTER_OTLP_PROTOCOL") ?? "").trim().lower()
-  if protocol == "http/protobuf" or protocol == "http/json" or protocol == "grpc" {
-    o.protocol = protocol
-  }
+  o.protocol = Protocol.from(protocol) catch HttpProtobuf
   let compression = (env.get("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION") ?? env.get("OTEL_EXPORTER_OTLP_COMPRESSION") ?? "").trim().lower()
-  if compression == "gzip" or compression == "none" {
-    o.compression = compression
-  }
+  o.compression = Compression.from(compression) catch NoCompression
   o
 }
 
@@ -3320,34 +3328,32 @@ private fn env_count(name: String, fallback: Int) -> Int {
   `main` before starting other processes: processes inherit it.
 */
 fn sample(ratio: Float) {
-  let _ = sampler("parentbased_traceidratio", ratio)
+  sampler(ParentBasedTraceIdRatio, ratio)
+}
+
+// Which traces are kept, with OpenTelemetry's names (OTEL_TRACES_SAMPLER).
+enum Sampler {
+  // Every trace, or none, whatever the caller chose.
+  AlwaysOn = "always_on"
+  AlwaysOff = "always_off"
+  // A share of them, whatever the caller chose.
+  TraceIdRatio = "traceidratio"
+  // The caller's choice, and every new trace: the default.
+  ParentBasedAlwaysOn = "parentbased_always_on"
+  // The caller's choice, and no new trace.
+  ParentBasedAlwaysOff = "parentbased_always_off"
+  // The caller's choice, and a share of new traces.
+  ParentBasedTraceIdRatio = "parentbased_traceidratio"
 }
 
 /*
-  Chooses how traces are sampled, by OpenTelemetry's names (the same as
-  OTEL_TRACES_SAMPLER):
-
-    always_on, always_off           every trace, or none
-    traceidratio                    `ratio` of them (0.0 to 1.0)
-    parentbased_always_on           the caller's choice; new traces all kept (the default)
-    parentbased_always_off          the caller's choice; new traces never
-    parentbased_traceidratio        the caller's choice; `ratio` of new traces
-
-  The decision comes from the trace id, so every service decides the same
-  way. false, and nothing changes, for another name.
+  Chooses how traces are sampled; `ratio` is the share the two *Ratio ones
+  keep (0.0 to 1.0). The decision comes from the trace id, so every service
+  decides the same way.
 */
-fn sampler(name: String, ratio: Float) -> Bool {
-  let known = ["always_on", "always_off", "traceidratio", "parentbased_always_on", "parentbased_always_off", "parentbased_traceidratio"]
-  var found = false
-  for k in known {
-    found = found or k == name
-  }
-  if not found {
-    return false
-  }
-  process.put(key_sampler(), name)
+fn sampler(which: Sampler, ratio: Float) {
+  process.put(key_sampler(), which.text())
   process.put(key_ratio(), "{ratio}")
-  true
 }
 
 /*
@@ -4914,32 +4920,42 @@ private fn extract(get: fn(String) -> String?) -> Bool {
 
 // ---------------------------------------------------------------- propagators
 
+// A header format, with OpenTelemetry's names (OTEL_PROPAGATORS).
+enum Propagator {
+  // traceparent and tracestate (W3C).
+  TraceContext = "tracecontext"
+  // baggage (W3C).
+  BaggageHeader = "baggage"
+  // b3, one header (Zipkin, Istio).
+  B3Single = "b3"
+  // X-B3-TraceId, X-B3-SpanId and X-B3-Sampled.
+  B3Multi = "b3multi"
+}
+
 /*
   Chooses the header formats observe.headers() writes and observe.wrap /
-  continue_from read, by OpenTelemetry's names (as OTEL_PROPAGATORS):
-
-    tracecontext    traceparent and tracestate (W3C)
-    baggage         baggage (W3C)
-    b3              b3: one header (Zipkin, Istio)
-    b3multi         X-B3-TraceId, X-B3-SpanId, X-B3-Sampled
-    none            nothing
-
-  The default is ["tracecontext", "baggage"]. Unknown names are left out,
-  and make it give false.
+  continue_from read. The default is [observe.TraceContext,
+  observe.BaggageHeader]; [] writes and reads nothing.
 */
-fn propagators(names: List[String]) -> Bool {
-  var ok = true
+fn propagators(formats: List[Propagator]) {
   var chosen: List[String] = []
-  for n in names {
-    let name = n.trim().lower()
-    if name == "tracecontext" or name == "baggage" or name == "b3" or name == "b3multi" {
-      chosen.push(name)
-    } else if name != "none" and name != "" {
-      ok = false
-    }
+  for f in formats {
+    chosen.push(f.text())
   }
   process.put(key_propagators(), if chosen.len() == 0 { "none" } else { chosen.join(",") })
-  ok
+}
+
+// The formats a list of names has ("b3,baggage"), without the ones this
+// package doesn't know.
+private fn propagators_in(list: String) -> List[Propagator] {
+  var out: List[Propagator] = []
+  for name in list.split(",") {
+    match Propagator.from(name.trim().lower()) {
+      ok(f) -> out.push(f)
+      err(_) -> {}
+    }
+  }
+  out
 }
 
 private fn chosen_propagators() -> List[String] {
@@ -5521,31 +5537,76 @@ type LogRecord {
   }
 }
 
-/*
-  Writes a log record: "trace", "debug", "info", "warn", "error" or "fatal",
-  as OpenTelemetry (and Go's slog) name them. It carries the current span,
-  so the collector links it to its trace.
+// How much a log record matters, as OpenTelemetry (and Go's slog) name it.
+enum Level {
+  LogTrace
+  LogDebug
+  LogInfo
+  LogWarn
+  LogError
+  LogFatal
+  // One of your own ("notice"): always written, whatever log_level says.
+  OtherLevel(name: String)
 
-    observe.log("warn", "payment retried")
-    observe.log_with("info", "order shipped", [observe.text("city", "montreal"), observe.int("items", 3)])
+  // The level a text names, capitals or not: from a setting, say.
+  fn from(name: String) -> Level {
+    match name.lower() {
+      "trace" -> LogTrace
+      "debug" -> LogDebug
+      "info" -> LogInfo
+      "warn", "warning" -> LogWarn
+      "error" -> LogError
+      "fatal" -> LogFatal
+      _ -> OtherLevel(name)
+    }
+  }
+
+  // Its name, as records carry it: "WARN".
+  fn text(self) -> String {
+    match self {
+      LogTrace -> "TRACE"
+      LogDebug -> "DEBUG"
+      LogInfo -> "INFO"
+      LogWarn -> "WARN"
+      LogError -> "ERROR"
+      LogFatal -> "FATAL"
+      OtherLevel(name) -> name.upper()
+    }
+  }
+
+  // OpenTelemetry's number for it (0: none).
+  fn severity(self) -> Int {
+    match self {
+      LogTrace -> 1
+      LogDebug -> 5
+      LogInfo -> 9
+      LogWarn -> 13
+      LogError -> 17
+      LogFatal -> 21
+      OtherLevel(_) -> 0
+    }
+  }
+}
+
+/*
+  Writes a log record. It carries the current span, so the collector links
+  it to its trace.
+
+    observe.log_with(observe.LogWarn, "payment retried", [observe.text("city", "montreal"), observe.int("tries", 3)])
 
   With logs_to (or logs_from_env), records go to the collector, in batches,
   as spans do. Without, each is printed as a line, as Go's slog prints:
-  time=2026-12-19T14:07:05.123Z level=INFO msg="order shipped" city=montreal
+  time=2026-12-19T14:07:05.123Z level=WARN msg="payment retried" city=montreal tries=3
 */
-private fn log(level: String, message: String) {
-  log_with(level, message, [])
-}
-
-fn log_with(level: String, message: String, attrs: List[Attribute]) {
-  let severity = severity_of(level)
-  // A level by another name (severity 0) is always written.
-  if severity > 0 and severity < severity_of(process.get(key_log_level()) ?? "info") {
+fn log_with(level: Level, message: String, attrs: List[Attribute]) {
+  let severity = level.severity()
+  // One of the program's own (severity 0) is always written.
+  if severity > 0 and severity < least_severity() {
     return
   }
   let span = process.get(key_span()) ?? ""
   let trace = if span == "" { "" } else { process.get(key_trace()) ?? "" }
-  let r = LogRecord(time.now().ns, severity, severity_text(severity, level), message, attrs, trace, span, (process.get(key_sampled()) ?? "1") == "1")
+  let r = LogRecord(time.now().ns, severity, level.text(), message, attrs, trace, span, (process.get(key_sampled()) ?? "1") == "1")
   if running(exporter_name("logs")) {
     let inbox: Channel[Export] = channel_named(inbox_name("logs"))
     inbox.send(Add(LogItem(r)))
@@ -5556,59 +5617,39 @@ fn log_with(level: String, message: String, attrs: List[Attribute]) {
 
 // Shortcuts: observe.info("order shipped").
 fn info(message: String) {
-  log("info", message)
+  log_with(LogInfo, message, [])
 }
 
 fn warn(message: String) {
-  log("warn", message)
+  log_with(LogWarn, message, [])
 }
 
 fn debug(message: String) {
-  log("debug", message)
+  log_with(LogDebug, message, [])
 }
 
 // Logs a failure at "error", with its kind and message as OpenTelemetry's
 // exception attributes.
 fn log_failure(e: Error) {
-  log_with("error", e.message, [text("exception.type", kind_name(e.kind)), text("exception.message", e.message)])
+  log_with(LogError, e.message, [text("exception.type", kind_name(e.kind)), text("exception.message", e.message)])
 }
 
 /*
-  The least severe level written: "info" by default, so debug and trace
+  The least severe level written: LogInfo by default, so debug and trace
   records are skipped (as Go's slog does). Like trace_to, call it in
   `main`: processes started afterwards inherit it.
 */
-fn log_level(level: String) {
-  process.put(key_log_level(), level.lower())
+fn log_level(level: Level) {
+  process.put(key_log_level(), "{level.severity()}")
+}
+
+// The severity number set with log_level.
+private fn least_severity() -> Int {
+  (process.get(key_log_level()) ?? "").to_int() ?? 9
 }
 
 private fn key_log_level() -> String {
   "observe.log_level"
-}
-
-private fn severity_of(level: String) -> Int {
-  match level.lower() {
-    "trace" -> 1
-    "debug" -> 5
-    "info" -> 9
-    "warn" -> 13
-    "warning" -> 13
-    "error" -> 17
-    "fatal" -> 21
-    _ -> 0
-  }
-}
-
-private fn severity_text(severity: Int, level: String) -> String {
-  match severity {
-    1 -> "TRACE"
-    5 -> "DEBUG"
-    9 -> "INFO"
-    13 -> "WARN"
-    17 -> "ERROR"
-    21 -> "FATAL"
-    _ -> level.upper()
-  }
 }
 
 // A value as logfmt writes it: quoted (as JSON quotes) when it's empty or
@@ -5723,9 +5764,9 @@ private fn signal_options_from_env(upper: String) -> Options {
   o.ca_file = env.get("OTEL_EXPORTER_OTLP_{upper}_CERTIFICATE") ?? env.get("OTEL_EXPORTER_OTLP_CERTIFICATE") ?? ""
   o.timeout_ms = env_ms("OTEL_EXPORTER_OTLP_{upper}_TIMEOUT", env_ms("OTEL_EXPORTER_OTLP_TIMEOUT", 10000))
   let protocol = (env.get("OTEL_EXPORTER_OTLP_{upper}_PROTOCOL") ?? env.get("OTEL_EXPORTER_OTLP_PROTOCOL") ?? "").trim().lower()
-  o.protocol = if protocol == "http/json" or protocol == "grpc" { protocol } else { "http/protobuf" }
+  o.protocol = Protocol.from(protocol) catch HttpProtobuf
   let compression = (env.get("OTEL_EXPORTER_OTLP_{upper}_COMPRESSION") ?? env.get("OTEL_EXPORTER_OTLP_COMPRESSION") ?? "").trim().lower()
-  o.compression = if compression == "gzip" { "gzip" } else { "none" }
+  o.compression = Compression.from(compression) catch NoCompression
   o
 }
 
@@ -5744,27 +5785,27 @@ private fn signal_options_from_env(upper: String) -> Options {
   same metrics stay on the Prometheus page too.
 */
 fn metrics_to(endpoint: String, service: String) -> Bool {
-  metrics_with(endpoint, options(service), 60000, "cumulative")
+  metrics_with(endpoint, options(service), 60000, Cumulative)
 }
 
-/*
-  The same, with your options, how often, and the temporality, as
-  OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE names it:
-  "cumulative" (totals since the start, the default), "delta" (counters
-  and histograms as the change since the last send) or "lowmemory" (delta
-  for counters and histograms you update, cumulative for the ones read
-  when sent).
-*/
-fn metrics_with(endpoint: String, o: Options, interval_ms: Int, temporality: String) -> Bool {
-  let which = temporality.lower()
-  if which != "cumulative" and which != "delta" and which != "lowmemory" {
-    return false
-  }
+// What counters and histograms are sent as, with OpenTelemetry's names
+// (OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE).
+enum Temporality {
+  // Totals since the start: the default.
+  Cumulative = "cumulative"
+  // The change since the last send.
+  Delta = "delta"
+  // Delta for the ones you update, cumulative for the ones read when sent.
+  LowMemory = "lowmemory"
+}
+
+// The same, with your options, how often, and the temporality.
+fn metrics_with(endpoint: String, o: Options, interval_ms: Int, temporality: Temporality) -> Bool {
   match signal_target(endpoint, o, "metrics") {
     some(t) -> {
       let name = exporter_name("metrics")
       if not running(name) {
-        start_once(name, fn() => t.metric_exporter(max(interval_ms, 1), which))
+        start_once(name, fn() => t.metric_exporter(max(interval_ms, 1), temporality))
       }
       true
     }
@@ -5778,8 +5819,8 @@ fn metrics_with(endpoint: String, o: Options, interval_ms: Int, temporality: Str
   /v1/metrics), the _METRICS_ forms of the headers, certificate, timeout,
   protocol and compression, OTEL_METRIC_EXPORT_INTERVAL and _TIMEOUT, and
   OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE. false when no
-  endpoint is set, OTEL_METRICS_EXPORTER is "none", or OTEL_SDK_DISABLED
-  is true.
+  endpoint is set, OTEL_METRICS_EXPORTER is "none", OTEL_SDK_DISABLED is
+  true, or the temporality isn't one of `Temporality`.
 */
 @ignorable
 fn metrics_from_env() -> Bool {
@@ -5788,7 +5829,10 @@ fn metrics_from_env() -> Bool {
       var o = signal_options_from_env("METRICS")
       o.export_timeout_ms = env_ms("OTEL_METRIC_EXPORT_TIMEOUT", 30000)
       let temporality = (env.get("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE") ?? "").trim().lower()
-      metrics_with(endpoint, o, env_count("OTEL_METRIC_EXPORT_INTERVAL", 60000), if temporality == "" { "cumulative" } else { temporality })
+      let which = Temporality.from(temporality ?: "cumulative") catch {
+        return false
+      }
+      metrics_with(endpoint, o, env_count("OTEL_METRIC_EXPORT_INTERVAL", 60000), which)
     }
     none -> false
   }
@@ -5873,11 +5917,11 @@ private fn points_in(metrics: List[OtlpMetric]) -> Int {
   Prometheus rules say); _seconds and _bytes give the unit.
 */
 
-// Counters and histograms you update are sent as deltas under "delta" and
-// "lowmemory"; the ones read when sent (watched, the program's own) only
-// under "delta".
-private fn delta_for(temporality: String, read_when_sent: Bool) -> Bool {
-  temporality == "delta" or (temporality == "lowmemory" and not read_when_sent)
+// Counters and histograms you update are sent as deltas under Delta and
+// LowMemory; the ones read when sent (watched, the program's own) only
+// under Delta.
+private fn delta_for(temporality: Temporality, read_when_sent: Bool) -> Bool {
+  temporality == Delta or (temporality == LowMemory and not read_when_sent)
 }
 
 private fn otlp_name(name: String, kind: String) -> String {

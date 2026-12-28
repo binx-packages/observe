@@ -152,8 +152,8 @@ fn test_broken_blocks_are_refused() {
 
 fn test_our_headers_read_back() {
   var o = observe.options("orders")
-  o.protocol = "grpc"
-  o.compression = "gzip"
+  o.protocol = observe.Grpc
+  o.compression = observe.Gzip
   o.headers = ["X-API-Key", "secret"]
   let t = observe.target_of("https://collector.example.com:4317", o) ?? panic("target")
   let d = decode(observe.hpack(), t.grpc_headers())
@@ -163,7 +163,7 @@ fn test_our_headers_read_back() {
   assert(h.contains("|grpc-timeout|10000m|"))
   assert(h.contains("|grpc-encoding|gzip|"))
   assert(h.ends_with("|x-api-key|secret"))
-  o.compression = "none"
+  o.compression = observe.NoCompression
   let plain = observe.target_of("http://collector:4317", o) ?? panic("target")
   let p = joined(decode(observe.hpack(), plain.grpc_headers()).headers)
   assert(p.contains(":scheme|http|"))
@@ -200,9 +200,9 @@ fn message(body: Bytes) -> Bytes {
   observe.pb_list([0]) + observe.be32(body.len()) + body
 }
 
-fn target(compression: String) -> observe.Target {
+fn target(compression: observe.Compression) -> observe.Target {
   var o = observe.options("orders")
-  o.protocol = "grpc"
+  o.protocol = observe.Grpc
   o.compression = compression
   observe.target_of("http://127.0.0.1:4317", o) ?? panic("target")
 }
@@ -222,7 +222,7 @@ fn call(body: Bytes, script: List[Bytes], writes: Int, sent: Channel[Bytes]) -> 
   for _ in 0..n {
     tokens.send(true)
   }
-  target("none").grpc_call(body,
+  target(observe.NoCompression).grpc_call(body,
     fn(b: Bytes) -> Bool {
       match tokens.receive_within(1).value() {
         some(_) -> {
@@ -447,7 +447,7 @@ fn test_a_write_that_fails_at_any_step_means_no_answer() {
 }
 
 fn test_the_deadline_ends_a_call() {
-  let a = target("none").grpc_call("x".to_bytes(), fn(b: Bytes) => true, fn(ms: Int) -> Bytes? {
+  let a = target(observe.NoCompression).grpc_call("x".to_bytes(), fn(b: Bytes) => true, fn(ms: Int) -> Bytes? {
     "".to_bytes()
   }, time.now_ms() + 20)
   assert_eq(a.why, "no answer")
@@ -458,7 +458,7 @@ fn test_the_deadline_ends_a_call() {
 
 fn test_no_collector_means_no_connection() {
   var o = observe.options("orders")
-  o.protocol = "grpc"
+  o.protocol = observe.Grpc
   o.timeout_ms = 500
   let t = observe.target_of("http://127.0.0.1:54399", o) ?? panic("target")
   assert_eq(t.grpc_post("x".to_bytes()).why, "can't connect")
@@ -466,7 +466,7 @@ fn test_no_collector_means_no_connection() {
 
 fn test_the_environment_can_choose_grpc() -> ! {
   env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")?
-  assert_eq(observe.options_from_env().protocol, "grpc")
+  assert_eq(observe.options_from_env().protocol, observe.Grpc)
 }
 
 // ---------------------------------------------------------------- through the exporter
@@ -518,7 +518,7 @@ fn test_spans_go_over_grpc_through_the_exporter() {
   spawn h2_collector(54353, got, ready)
   let _ = ready.receive_within(5000).value() ?? panic("the collector didn't start")
   var o = observe.options("orders")
-  o.protocol = "grpc"
+  o.protocol = observe.Grpc
   assert(observe.trace_with("http://127.0.0.1:54353", o))
   let s = observe.span("sent over grpc")
   s.end()
@@ -561,7 +561,7 @@ fn h2_tls_collector(port: Int, alpn: Bool, got: Channel[Bytes], ready: Channel[B
 
 fn tls_target(port: Int) -> observe.Target {
   var o = observe.options("orders")
-  o.protocol = "grpc"
+  o.protocol = observe.Grpc
   o.ca_file = "tests/data/ca.pem"
   o.timeout_ms = 2000
   observe.target_of("https://localhost:{port}", o) ?? panic("target")
