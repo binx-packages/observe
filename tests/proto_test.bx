@@ -252,7 +252,8 @@ fn collector(port: Int, answer: Bytes, got: Channel[Bytes], ready: Channel[Bool]
     var size = -1
     var split = -1
     while split < 0 or data.len() - split - 4 < size {
-      match c.read_bytes_within(5000) ?? none {
+      let read = c.read_bytes_within(5000) catch _ { none }
+      match read {
         some(part) -> data = data + part
         none -> break
       }

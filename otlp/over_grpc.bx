@@ -47,14 +47,14 @@ extend Target {
         c.close()
         return Answer(0, "the collector doesn't offer HTTP/2 over TLS", -1, pb_empty(), false)
       }
-      let a = self.grpc_call(body, fn(b: Bytes) => c.write_bytes_within(b, exporter.left(deadline)) ?? false, fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
+      let a = self.grpc_call(body, fn(b: Bytes) => c.write_bytes_within(b, exporter.left(deadline)) ?? false, fn(ms: Int) => c.read_bytes_within(ms) catch _ { none }, deadline)
       c.close()
       return a
     }
     let c = net.connect_within(self.host, self.port, self.o.timeout_ms) catch e {
       return Answer(0, "can't connect", -1, pb_empty(), false)
     }
-    let a = self.grpc_call(body, fn(b: Bytes) => c.write_bytes_within(b, exporter.left(deadline)) ?? false, fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
+    let a = self.grpc_call(body, fn(b: Bytes) => c.write_bytes_within(b, exporter.left(deadline)) ?? false, fn(ms: Int) => c.read_bytes_within(ms) catch _ { none }, deadline)
     c.close()
     a
   }

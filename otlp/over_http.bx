@@ -85,7 +85,7 @@ extend Target {
       }
       // A write that fails shows up as no answer.
       let _ = c.write_bytes_within(request, exporter.left(deadline)) ?? false
-      let a = answer_of(fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
+      let a = answer_of(fn(ms: Int) => c.read_bytes_within(ms) catch _ { none }, deadline)
       c.close()
       return a
     }
@@ -93,7 +93,7 @@ extend Target {
       return Answer(0, "can't connect", -1, pb_empty(), false)
     }
     let _ = c.write_bytes_within(request, exporter.left(deadline)) ?? false
-    let a = answer_of(fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
+    let a = answer_of(fn(ms: Int) => c.read_bytes_within(ms) catch _ { none }, deadline)
     c.close()
     a
   }

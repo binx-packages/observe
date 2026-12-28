@@ -484,7 +484,8 @@ fn h2_collector(port: Int, got: Channel[Bytes], ready: Channel[Bool]) {
     let c = l.accept() ?? panic("accept failed")
     var data = "".to_bytes()
     while not stream_ended(data) {
-      match c.read_bytes_within(5000) ?? none {
+      let read = c.read_bytes_within(5000) catch _ { none }
+      match read {
         some(part) -> data = data + part
         none -> break
       }
@@ -547,7 +548,8 @@ fn h2_tls_collector(port: Int, alpn: Bool, got: Channel[Bytes], ready: Channel[B
     let c = l.accept() ?? panic("accept failed")
     var data = "".to_bytes()
     while not stream_ended(data) {
-      match c.read_bytes_within(5000) ?? none {
+      let read = c.read_bytes_within(5000) catch _ { none }
+      match read {
         some(part) -> data = data + part
         none -> break
       }
