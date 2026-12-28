@@ -1,6 +1,6 @@
 // Native histograms and Prometheus's protobuf format. The cases in
-// testdata/native-vectors.txt were made by Go's own client (v1.25.0, with
-// testdata/nativegen): the same values recorded here must give the same
+// tests/data/native-vectors.txt were made by Go's own client (v1.25.0, with
+// tests/data/nativegen): the same values recorded here must give the same
 // schema, zero bucket, spans and deltas, number for number.
 
 import fs
@@ -102,7 +102,7 @@ fn nan_sum(d: String) -> String {
 // ---------------------------------------------------------------- Go's cases
 
 fn test_native_histograms_match_go_s_client() -> ! {
-  let lines = fs.read("testdata/native-vectors.txt")?
+  let lines = fs.read("tests/data/native-vectors.txt")?
   var n = 0
   for line in lines.split("\n") {
     if line == "" {

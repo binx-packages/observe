@@ -2,16 +2,16 @@
 
 ## Certificates
 
-Made for BinX's TLS tests only, and copied from the [postgres package's](https://github.com/binx-packages/postgres/tree/main/testdata). **They protect nothing**: the private key here is public on purpose, and the certificate is trusted only by `ca.pem`, a test certificate authority whose own private key was deleted after signing, so nothing else can ever be signed with it. Never trust `ca.pem` outside these tests.
+Made for BinX's TLS tests only, and copied from the [postgres package's](https://github.com/binx-packages/postgres/tree/main/tests/data). **They protect nothing**: the private key here is public on purpose, and the certificate is trusted only by `ca.pem`, a test certificate authority whose own private key was deleted after signing, so nothing else can ever be signed with it. Never trust `ca.pem` outside these tests.
 
 | File | What it is |
 |---|---|
 | `ca.pem` | "BinX Test CA" (valid until 2126) |
-| `server.pem`, `server.key` | ECDSA P-256 certificate for `localhost` and `127.0.0.1`: the pretend collector in `export_test.bx` serves HTTPS with it |
+| `server.pem`, `server.key` | ECDSA P-256 certificate for `localhost` and `127.0.0.1`: the pretend collector in `tests/export_test.bx` serves HTTPS with it |
 
 ## HPACK vectors
 
-`hpack-vectors.txt` holds header blocks made by **Go's own HPACK encoder** (`golang.org/x/net/http2/hpack`, the one Go's HTTP/2 and gRPC use), so `grpc_test.bx` checks this package's decoder against an independent implementation, not against itself. One vector a line, `name hex`:
+`hpack-vectors.txt` holds header blocks made by **Go's own HPACK encoder** (`golang.org/x/net/http2/hpack`, the one Go's HTTP/2 and gRPC use), so `tests/grpc_test.bx` checks this package's decoder against an independent implementation, not against itself. One vector a line, `name hex`:
 
 | Name | What it is |
 |---|---|
@@ -24,7 +24,7 @@ Made for BinX's TLS tests only, and copied from the [postgres package's](https:/
 
 ## Native histogram vectors
 
-`native-vectors.txt` holds native histograms built by **Go's own Prometheus client** (`client_golang` v1.25.0), so `native_test.bx` checks this package against the reference implementation, number for number: schema, zero bucket, spans, deltas, count and sum. One case a line:
+`native-vectors.txt` holds native histograms built by **Go's own Prometheus client** (`client_golang` v1.25.0), so `tests/native_test.bx` checks this package against the reference implementation, number for number: schema, zero bucket, spans, deltas, count and sum. One case a line:
 
 ```
 name|factor|zero_threshold|max_buckets|max_zero_threshold|values|what Go built
@@ -35,7 +35,7 @@ Floats are written as their bits (as a signed 64-bit number), so nothing is lost
 `nativegen/` made them. It has its own `go.mod` pinning the client:
 
 ```sh
-cd testdata/nativegen && go run . > ../native-vectors.txt
+cd tests/data/nativegen && go run . > ../native-vectors.txt
 ```
 
 ## Prometheus
@@ -44,7 +44,7 @@ cd testdata/nativegen && go run . > ../native-vectors.txt
 
 ## OTLP vectors
 
-`otlp-vectors.txt` holds whole OTLP requests as **OpenTelemetry's official Go types** (`go.opentelemetry.io/proto/otlp` v1.12.0, marshalled by `google.golang.org/protobuf`) write them. `otlp_bytes_test.bx` builds the same requests with observe and requires the very same bytes. One request a line, `name|hex`:
+`otlp-vectors.txt` holds whole OTLP requests as **OpenTelemetry's official Go types** (`go.opentelemetry.io/proto/otlp` v1.12.0, marshalled by `google.golang.org/protobuf`) write them. `tests/otlp_bytes_test.bx` builds the same requests with observe and requires the very same bytes. One request a line, `name|hex`:
 
 | Name | What it is |
 |---|---|
@@ -53,4 +53,4 @@ cd testdata/nativegen && go run . > ../native-vectors.txt
 | `metrics` | A sum with an exemplar, a gauge at 0, a histogram, an exponential histogram and a summary |
 | `metrics_zeros` | The same kinds holding nothing, -0.0 and empty buckets: every field proto3 leaves out at 0, and the ones it still writes |
 
-`otlpgen/main.go` made them: `cd testdata/otlpgen && go run . > ../otlp-vectors.txt`.
+`otlpgen/main.go` made them: `cd tests/data/otlpgen && go run . > ../otlp-vectors.txt`.

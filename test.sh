@@ -35,8 +35,8 @@ name=binx-observe-collector
 docker rm -f "$name" >/dev/null 2>&1 || true
 docker run -d --name "$name" -p 127.0.0.1:54318:4318 -p 127.0.0.1:54317:4317 \
   -p 127.0.0.1:54319:4319 -p 127.0.0.1:54320:4320 \
-  -v "$PWD/testdata/collector.yaml:/etc/otelcol/config.yaml:ro" \
-  -v "$PWD/testdata:/etc/otelcol/testdata:ro" \
+  -v "$PWD/tests/data/collector.yaml:/etc/otelcol/config.yaml:ro" \
+  -v "$PWD/tests/data:/etc/otelcol/testdata:ro" \
   "otel/opentelemetry-collector:$collector_version" >/dev/null
 prom=binx-observe-prometheus
 gateway=binx-observe-pushgateway
@@ -73,9 +73,9 @@ echo "integration/check.bx (OpenTelemetry Collector $collector_version)"
 (cd integration && OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:54317 OTEL_SERVICE_NAME=shop-grpc-gzip \
   OTEL_EXPORTER_OTLP_PROTOCOL=grpc OTEL_EXPORTER_OTLP_COMPRESSION=gzip binx run check.bx) | sed 's/^/  /'
 (cd integration && OTEL_EXPORTER_OTLP_ENDPOINT=https://localhost:54320 OTEL_SERVICE_NAME=shop-https \
-  OTEL_EXPORTER_OTLP_CERTIFICATE=../testdata/ca.pem binx run check.bx) | sed 's/^/  /'
+  OTEL_EXPORTER_OTLP_CERTIFICATE=../tests/data/ca.pem binx run check.bx) | sed 's/^/  /'
 (cd integration && OTEL_EXPORTER_OTLP_ENDPOINT=https://localhost:54319 OTEL_SERVICE_NAME=shop-grpc-tls \
-  OTEL_EXPORTER_OTLP_PROTOCOL=grpc OTEL_EXPORTER_OTLP_CERTIFICATE=../testdata/ca.pem binx run check.bx) | sed 's/^/  /'
+  OTEL_EXPORTER_OTLP_PROTOCOL=grpc OTEL_EXPORTER_OTLP_CERTIFICATE=../tests/data/ca.pem binx run check.bx) | sed 's/^/  /'
 
 # What the collector received, span by span.
 sleep 1
@@ -222,7 +222,7 @@ echo "  ok: the metrics page is valid, with no lint problem"
 docker rm -f "$prom" "$gateway" >/dev/null 2>&1 || true
 docker run -d --name "$gateway" -p 127.0.0.1:54391:9091 "prom/pushgateway:$pushgateway_version" >/dev/null
 docker run -d --name "$prom" -p 127.0.0.1:54392:9090 --add-host=host.docker.internal:host-gateway \
-  -v "$PWD/testdata/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
+  -v "$PWD/tests/data/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
   "prom/prometheus:$prometheus_version" --config.file=/etc/prometheus/prometheus.yml \
   --enable-feature=exemplar-storage,native-histograms >/dev/null
 i=0

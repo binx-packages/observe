@@ -1,9 +1,9 @@
 // OTLP requests byte for byte: the same spans, log records and metrics
 // built here and by OpenTelemetry's official Go types (go.opentelemetry.io/
-// proto/otlp), which wrote testdata/otlp-vectors.txt. observe must write
+// proto/otlp), which wrote tests/data/otlp-vectors.txt. observe must write
 // exactly those bytes. To make the file again:
 //
-//   cd testdata/otlpgen && go run . > ../otlp-vectors.txt
+//   cd tests/data/otlpgen && go run . > ../otlp-vectors.txt
 
 import fs
 import observe
@@ -11,7 +11,7 @@ import observe
 // ---------------------------------------------------------------- the reference bytes
 
 fn want(name: String) -> String {
-  let lines = (fs.read("testdata/otlp-vectors.txt") ?? panic("testdata/otlp-vectors.txt is missing")).split("\n")
+  let lines = (fs.read("tests/data/otlp-vectors.txt") ?? panic("tests/data/otlp-vectors.txt is missing")).split("\n")
   for line in lines {
     if line.starts_with(name + "|") {
       return line.slice(name.len() + 1, line.len())

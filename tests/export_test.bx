@@ -83,7 +83,7 @@ fn complete(data: String) -> Bool {
 // The same over TLS, with the test certificate; `quiet`: it reads the
 // request and closes without answering.
 fn tls_collector(port: Int, got: Channel[String], quiet: Bool, ready: Channel[Bool]) {
-  let l = tls.listen(port, "testdata/server.pem", "testdata/server.key") catch e {
+  let l = tls.listen(port, "tests/data/server.pem", "tests/data/server.key") catch e {
     panic("can't listen with TLS: {e.message}")
   }
   ready.send(true)
@@ -754,7 +754,7 @@ fn test_spans_go_over_https_with_the_given_certificate_authority() -> ! {
   started(ready)
   env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
   env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "https://localhost:54329")?
-  env.set("OTEL_EXPORTER_OTLP_CERTIFICATE", "testdata/ca.pem")?
+  env.set("OTEL_EXPORTER_OTLP_CERTIFICATE", "tests/data/ca.pem")?
   env.set("OTEL_SERVICE_NAME", "billing")?
   assert(observe.trace_from_env())
   let s = observe.span("encrypted")
@@ -774,7 +774,7 @@ fn test_an_https_collector_that_says_nothing() -> ! {
   started(ready)
   env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
   env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "https://localhost:54333")?
-  env.set("OTEL_EXPORTER_OTLP_CERTIFICATE", "testdata/ca.pem")?
+  env.set("OTEL_EXPORTER_OTLP_CERTIFICATE", "tests/data/ca.pem")?
   // Give up after half a second, not the default 30.
   env.set("OTEL_BSP_EXPORT_TIMEOUT", "500")?
   assert(observe.trace_from_env())

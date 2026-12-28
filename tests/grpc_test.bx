@@ -1,4 +1,4 @@
-// OTLP over gRPC: HPACK checked against Go's own encoder (testdata), and
+// OTLP over gRPC: HPACK checked against Go's own encoder (tests/data), and
 // whole HTTP/2 conversations scripted frame by frame: settings, flow
 // control, pings, padding, continuation, resets, goaway, every kind of
 // answer. The real Collector takes these calls in ./test.sh.
@@ -25,9 +25,9 @@ fn bytes(h: String) -> Bytes {
   Bytes.from_list(out) ?? panic("bytes")
 }
 
-// A vector from testdata/hpack-vectors.txt, by name.
+// A vector from tests/data/hpack-vectors.txt, by name.
 fn vector(name: String) -> Bytes {
-  let text = fs.read("testdata/hpack-vectors.txt") ?? panic("no vectors")
+  let text = fs.read("tests/data/hpack-vectors.txt") ?? panic("no vectors")
   for line in text.split("\n") {
     if line.starts_with(name + " ") {
       return bytes(line.slice(name.len() + 1, line.len()))
@@ -534,9 +534,9 @@ fn test_spans_go_over_grpc_through_the_exporter() {
 // The same over TLS, agreeing on h2 with ALPN (or not, with `alpn` false).
 fn h2_tls_collector(port: Int, alpn: Bool, got: Channel[Bytes], ready: Channel[Bool]) {
   let attempt = if alpn {
-    tls.listen_alpn(port, "testdata/server.pem", "testdata/server.key", ["h2"])
+    tls.listen_alpn(port, "tests/data/server.pem", "tests/data/server.key", ["h2"])
   } else {
-    tls.listen(port, "testdata/server.pem", "testdata/server.key")
+    tls.listen(port, "tests/data/server.pem", "tests/data/server.key")
   }
   let l = attempt catch e {
     panic("can't listen with TLS: {e.message}")
@@ -562,7 +562,7 @@ fn h2_tls_collector(port: Int, alpn: Bool, got: Channel[Bytes], ready: Channel[B
 fn tls_target(port: Int) -> observe.Target {
   var o = observe.options("orders")
   o.protocol = "grpc"
-  o.ca_file = "testdata/ca.pem"
+  o.ca_file = "tests/data/ca.pem"
   o.timeout_ms = 2000
   observe.target_of("https://localhost:{port}", o) ?? panic("target")
 }
