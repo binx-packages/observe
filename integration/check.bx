@@ -3,7 +3,7 @@
 // traceparent), starts work in other processes, and sends its spans; then
 // its /metrics page is saved for promtool to check.
 //
-//   OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:54318 OTEL_SERVICE_NAME=shop binx run check.bx
+//   OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:30318 OTEL_SERVICE_NAME=shop binx run check.bx
 
 import fs
 import http
@@ -85,12 +85,12 @@ fn main() -> ! {
   observe.objectives("lookup_seconds", [0.5], [0.05])
   observe.summarize("lookup_seconds", 0.25)
 
-  spawn http.serve(54361, observe.wrap(shop))
-  observe.serve_metrics(54362)
+  spawn http.serve(30361, observe.wrap(shop))
+  observe.serve_metrics(30362)
 
-  let first = call(54361, "/orders/1001", "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n")
+  let first = call(30361, "/orders/1001", "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n")
   assert(first.starts_with("HTTP/1.1 200"))
-  let second = call(54361, "/broken", "")
+  let second = call(30361, "/broken", "")
   assert(second.starts_with("HTTP/1.1 503"))
   let s = observe.span("nightly close")
   observe.log_with(observe.LogWarn, "card retried", [observe.text("city", "montreal"), observe.int("tries", 2)])
@@ -99,7 +99,7 @@ fn main() -> ! {
     panic("the collector didn't take the spans, metrics or log records")
   }
 
-  let page = call(54362, "/metrics", "")
+  let page = call(30362, "/metrics", "")
   let body = page.slice((page.find("\r\n\r\n") ?? 0) + 4, page.len())
   fs.write("metrics.txt", body)?
   print("trace 4bf92f3577b34da6a3ce929d0e0e4736 sent; {process.stats().processes} processes; metrics saved")

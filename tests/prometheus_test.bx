@@ -489,9 +489,9 @@ fn start_gateway(port: Int, code: Int, said: String) -> Channel[String] {
 }
 
 fn test_push_sends_every_metric_to_the_group_s_address() {
-  let asked = start_gateway(54360, 200, "")
+  let asked = start_gateway(30360, 200, "")
   observe.count("p_push_rows_total")
-  observe.push("http://127.0.0.1:54360", "nightly backup", ["city", "Montréal", "path", "a/b", "empty", ""]) catch e {
+  observe.push("http://127.0.0.1:30360", "nightly backup", ["city", "Montréal", "path", "a/b", "empty", ""]) catch e {
     if (env_faults()) { return }
     panic(e.message)
   }
@@ -500,13 +500,13 @@ fn test_push_sends_every_metric_to_the_group_s_address() {
   assert(got.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"))
   assert(got.contains("\np_push_rows_total 1\n"))
 
-  observe.push_add("http://127.0.0.1:54360/", "import", []) catch e {
+  observe.push_add("http://127.0.0.1:30360/", "import", []) catch e {
     if (env_faults()) { return }
     panic(e.message)
   }
   assert((asked.receive_within(5000).value() ?? "").starts_with("POST /metrics/job/import HTTP/1.1\r\n"))
 
-  observe.push_delete("http://127.0.0.1:54360", "import", ["instance", "a/b"]) catch e {
+  observe.push_delete("http://127.0.0.1:30360", "import", ["instance", "a/b"]) catch e {
     if (env_faults()) { return }
     panic(e.message)
   }
@@ -531,11 +531,11 @@ fn times(s: String, n: Int) -> String {
 }
 
 fn test_push_failures_say_why() {
-  let _ = start_gateway(54361, 400, "pushed metrics are invalid")
-  let _ = start_gateway(54362, 500, "")
-  says(observe.push("http://127.0.0.1:54361", "j", []), "the Pushgateway answered HTTP 400: pushed metrics are invalid")
-  says(observe.push("http://127.0.0.1:54362", "j", []), "the Pushgateway answered HTTP 500")
-  says(observe.push("http://127.0.0.1:54399", "j", []), "no answer from the Pushgateway at http://127.0.0.1:54399")
+  let _ = start_gateway(30361, 400, "pushed metrics are invalid")
+  let _ = start_gateway(30362, 500, "")
+  says(observe.push("http://127.0.0.1:30361", "j", []), "the Pushgateway answered HTTP 400: pushed metrics are invalid")
+  says(observe.push("http://127.0.0.1:30362", "j", []), "the Pushgateway answered HTTP 500")
+  says(observe.push("http://127.0.0.1:30399", "j", []), "no answer from the Pushgateway at http://127.0.0.1:30399")
   says(observe.push("ftp://x", "j", []), "not an http:// or https:// address: \"ftp://x\"")
   says(observe.push("http://x", "", []), "the Pushgateway needs a job name")
   says(observe.push("http://x", "j", ["city"]), "the grouping is name and value pairs: \"city\" has no value")

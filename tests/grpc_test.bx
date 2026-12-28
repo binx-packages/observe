@@ -460,7 +460,7 @@ fn test_no_collector_means_no_connection() {
   var o = observe.options("orders")
   o.protocol = observe.Grpc
   o.timeout_ms = 500
-  let t = observe.target_of("http://127.0.0.1:54399", o) ?? panic("target")
+  let t = observe.target_of("http://127.0.0.1:30399", o) ?? panic("target")
   assert_eq(t.grpc_post("x".to_bytes()).why, "can't connect")
 }
 
@@ -515,11 +515,11 @@ fn stream_ended(data: Bytes) -> Bool {
 fn test_spans_go_over_grpc_through_the_exporter() {
   let got: Channel[Bytes] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn h2_collector(54353, got, ready)
+  spawn h2_collector(30353, got, ready)
   let _ = ready.receive_within(5000).value() ?? panic("the collector didn't start")
   var o = observe.options("orders")
   o.protocol = observe.Grpc
-  assert(observe.trace_with("http://127.0.0.1:54353", o))
+  assert(observe.trace_with("http://127.0.0.1:30353", o))
   let s = observe.span("sent over grpc")
   s.end()
   if not observe.flush() {
@@ -570,9 +570,9 @@ fn tls_target(port: Int) -> observe.Target {
 fn test_grpc_goes_over_tls_with_alpn() {
   let got: Channel[Bytes] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn h2_tls_collector(54354, true, got, ready)
+  spawn h2_tls_collector(30354, true, got, ready)
   let _ = ready.receive_within(5000).value() ?? panic("the collector didn't start")
-  let a = tls_target(54354).grpc_post("over tls".to_bytes())
+  let a = tls_target(30354).grpc_post("over tls".to_bytes())
   if a.code != 200 {
     assert((env.get("BINX_FAULTS") ?? "") != "")
     return
@@ -583,13 +583,13 @@ fn test_grpc_goes_over_tls_with_alpn() {
 fn test_a_tls_collector_without_http2_is_named() {
   let got: Channel[Bytes] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn h2_tls_collector(54355, false, got, ready)
+  spawn h2_tls_collector(30355, false, got, ready)
   let _ = ready.receive_within(5000).value() ?? panic("the collector didn't start")
-  let a = tls_target(54355).grpc_post("x".to_bytes())
+  let a = tls_target(30355).grpc_post("x".to_bytes())
   if (env.get("BINX_FAULTS") ?? "") != "" and a.why == "can't connect with TLS" {
     return
   }
   assert_eq(a.why, "the collector doesn't offer HTTP/2 over TLS")
   // And no TLS server at all.
-  assert_eq(tls_target(54398).grpc_post("x".to_bytes()).why, "can't connect with TLS")
+  assert_eq(tls_target(30398).grpc_post("x".to_bytes()).why, "can't connect with TLS")
 }

@@ -630,7 +630,7 @@ fn test_an_unnamed_service_is_named_after_the_program() {
 // ---------------------------------------------------------------- from the environment
 
 fn test_limits_sampler_and_propagators_come_from_the_environment() -> ! {
-  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54399")?
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:30399")?
   env.set("OTEL_RESOURCE_ATTRIBUTES", "service.name=from%20attributes,team=pay%2Cments")?
   env.set("OTEL_ATTRIBUTE_COUNT_LIMIT", "5")?
   env.set("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "7")?
@@ -676,7 +676,7 @@ fn test_the_options_read_from_the_environment() -> ! {
 }
 
 fn test_a_sampler_argument_alone_sets_the_ratio() -> ! {
-  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54399")?
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:30399")?
   env.set("OTEL_TRACES_SAMPLER_ARG", "0")?
   assert(observe.trace_from_env())
   let s = observe.span("x")

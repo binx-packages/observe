@@ -195,9 +195,9 @@ fn metric(line: String) -> Bool {
 fn test_spans_reach_the_collector_on_flush() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn collector(54321, 200, got, ready)
+  spawn collector(30321, 200, got, ready)
   started(ready)
-  assert(observe.trace_with("http://127.0.0.1:54321", json("orders")))
+  assert(observe.trace_with("http://127.0.0.1:30321", json("orders")))
   let outer = observe.span("checkout").attr("city", "montreal")
   let inner = observe.span("charge card").attr_int("cents", 4599)
   inner.end()
@@ -207,7 +207,7 @@ fn test_spans_reach_the_collector_on_flush() {
   }
   let request = got.receive_within(patience(5000)).value() ?? panic("nothing arrived")
   assert(request.starts_with("POST /v1/traces HTTP/1.1\r\n"))
-  assert(request.contains("\r\nHost: 127.0.0.1:54321\r\n"))
+  assert(request.contains("\r\nHost: 127.0.0.1:30321\r\n"))
   assert(request.contains("\r\nContent-Type: application/json\r\n"))
   assert(request.contains('"service.name","value":{"stringValue":"orders"}'))
   assert(request.contains('"spanId":"' + inner.span_id + '","parentSpanId":"' + outer.span_id + '","flags":257,"name":"charge card"'))
@@ -226,11 +226,11 @@ fn test_spans_reach_the_collector_on_flush() {
 fn test_spans_go_after_the_delay_without_flush() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn collector(54322, 200, got, ready)
+  spawn collector(30322, 200, got, ready)
   started(ready)
   var o = json("orders")
   o.delay_ms = 200
-  assert(observe.trace_with("http://127.0.0.1:54322", o))
+  assert(observe.trace_with("http://127.0.0.1:30322", o))
   let s = observe.span("alone")
   s.end()
   let request = got.receive_within(patience(3000)).value() ?? panic("nothing arrived after the delay")
@@ -245,9 +245,9 @@ fn test_spans_go_after_the_delay_without_flush() {
 fn test_a_full_batch_goes_at_once() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn collector(54323, 200, got, ready)
+  spawn collector(30323, 200, got, ready)
   started(ready)
-  assert(observe.trace_with("http://127.0.0.1:54323", json("orders")))
+  assert(observe.trace_with("http://127.0.0.1:30323", json("orders")))
   for i in 0..600 {
     let s = observe.span("span {i}")
     s.end()
@@ -283,9 +283,9 @@ fn test_a_full_batch_goes_at_once() {
 fn test_unsampled_spans_are_not_sent() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn collector(54324, 200, got, ready)
+  spawn collector(30324, 200, got, ready)
   started(ready)
-  assert(observe.trace_with("http://127.0.0.1:54324", json("orders")))
+  assert(observe.trace_with("http://127.0.0.1:30324", json("orders")))
   observe.sample(0.0)
   let s = observe.span("skipped")
   s.end()
@@ -298,10 +298,10 @@ fn test_unsampled_spans_are_not_sent() {
 fn test_a_second_trace_to_keeps_the_first_exporter() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn collector(54325, 200, got, ready)
+  spawn collector(30325, 200, got, ready)
   started(ready)
-  assert(observe.trace_with("http://127.0.0.1:54325", json("orders")))
-  assert(observe.trace_with("http://127.0.0.1:54399", json("other")))
+  assert(observe.trace_with("http://127.0.0.1:30325", json("orders")))
+  assert(observe.trace_with("http://127.0.0.1:30399", json("other")))
   let s = observe.span("first wins")
   s.end()
   if not delivered() {
@@ -315,9 +315,9 @@ fn test_a_second_trace_to_keeps_the_first_exporter() {
 fn test_an_error_that_wont_change_isnt_retried() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn collector(54326, 400, got, ready)
+  spawn collector(30326, 400, got, ready)
   started(ready)
-  assert(observe.trace_with("http://127.0.0.1:54326", quick("orders")))
+  assert(observe.trace_with("http://127.0.0.1:30326", quick("orders")))
   let s = observe.span("lost")
   s.end()
   assert(not observe.flush())
@@ -335,9 +335,9 @@ fn test_an_error_that_wont_change_isnt_retried() {
 fn test_a_server_error_is_dropped_at_once_too() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn collector(54334, 500, got, ready)
+  spawn collector(30334, 500, got, ready)
   started(ready)
-  assert(observe.trace_with("http://127.0.0.1:54334", quick("orders")))
+  assert(observe.trace_with("http://127.0.0.1:30334", quick("orders")))
   let s = observe.span("lost")
   s.end()
   assert(not observe.flush())
@@ -352,9 +352,9 @@ fn test_a_server_error_is_dropped_at_once_too() {
 fn test_a_busy_collector_is_tried_again() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn scripted(54335, [answer(503, "", ""), answer(502, "", ""), answer(200, "", "\{}")], got, ready, none)
+  spawn scripted(30335, [answer(503, "", ""), answer(502, "", ""), answer(200, "", "\{}")], got, ready, none)
   started(ready)
-  assert(observe.trace_with("http://127.0.0.1:54335", quick("orders")))
+  assert(observe.trace_with("http://127.0.0.1:30335", quick("orders")))
   let s = observe.span("third time lucky")
   s.end()
   if not delivered() {
@@ -370,11 +370,11 @@ fn test_a_busy_collector_is_tried_again() {
 fn test_retry_after_is_honored() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn scripted(54336, [answer(429, "Retry-After: 1\r\n", ""), answer(200, "", "\{}")], got, ready, none)
+  spawn scripted(30336, [answer(429, "Retry-After: 1\r\n", ""), answer(200, "", "\{}")], got, ready, none)
   started(ready)
   var o = quick("orders")
   o.export_timeout_ms = 10000
-  assert(observe.trace_with("http://127.0.0.1:54336", o))
+  assert(observe.trace_with("http://127.0.0.1:30336", o))
   let s = observe.span("slow down")
   s.end()
   let before = time.now_ms()
@@ -390,11 +390,11 @@ fn test_retry_after_is_honored() {
 fn test_retries_stop_at_the_export_timeout() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn collector(54337, 503, got, ready)
+  spawn collector(30337, 503, got, ready)
   started(ready)
   var o = quick("orders")
   o.export_timeout_ms = 300
-  assert(observe.trace_with("http://127.0.0.1:54337", o))
+  assert(observe.trace_with("http://127.0.0.1:30337", o))
   let s = observe.span("never")
   s.end()
   let before = time.now_ms()
@@ -407,9 +407,9 @@ fn test_a_partial_success_counts_the_rejected_spans() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
   let partial = '{"partialSuccess":{"rejectedSpans":"1","errorMessage":"too big"}}'
-  spawn scripted(54338, [answer(200, "", partial)], got, ready, none)
+  spawn scripted(30338, [answer(200, "", partial)], got, ready, none)
   started(ready)
-  assert(observe.trace_with("http://127.0.0.1:54338", quick("orders")))
+  assert(observe.trace_with("http://127.0.0.1:30338", quick("orders")))
   let a = observe.span("kept")
   a.end()
   let b = observe.span("refused")
@@ -440,12 +440,12 @@ fn test_a_full_queue_drops_new_spans_and_counts_them() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
   let hold: Channel[Bool] = channel()
-  spawn scripted(54339, [answer(200, "", "\{}")], got, ready, hold)
+  spawn scripted(30339, [answer(200, "", "\{}")], got, ready, hold)
   started(ready)
   var o = quick("orders")
   o.max_queue = 10
   o.export_timeout_ms = 60000
-  assert(observe.trace_with("http://127.0.0.1:54339", o))
+  assert(observe.trace_with("http://127.0.0.1:30339", o))
   // 10 fill the queue and go as one batch (the collector holds its answer,
   // so the sender stays busy); 10 more wait in the queue; 30 are dropped.
   for i in 0..10 {
@@ -487,9 +487,9 @@ fn test_flush_within_gives_up_on_time() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
   let hold: Channel[Bool] = channel()
-  spawn scripted(54340, [answer(200, "", "\{}")], got, ready, hold)
+  spawn scripted(30340, [answer(200, "", "\{}")], got, ready, hold)
   started(ready)
-  assert(observe.trace_with("http://127.0.0.1:54340", quick("orders")))
+  assert(observe.trace_with("http://127.0.0.1:30340", quick("orders")))
   let s = observe.span("held")
   s.end()
   let before = time.now_ms()
@@ -501,9 +501,9 @@ fn test_flush_within_gives_up_on_time() {
 fn test_shutdown_sends_what_is_left_then_stops() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn collector(54343, 200, got, ready)
+  spawn collector(30343, 200, got, ready)
   started(ready)
-  assert(observe.trace_with("http://127.0.0.1:54343", quick("orders")))
+  assert(observe.trace_with("http://127.0.0.1:30343", quick("orders")))
   let a = observe.span("before")
   a.end()
   let sent = observe.shutdown()
@@ -524,9 +524,9 @@ fn test_a_shutdown_drops_spans_that_come_meanwhile() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
   let hold: Channel[Bool] = channel()
-  spawn scripted(54344, [answer(200, "", "\{}")], got, ready, hold)
+  spawn scripted(30344, [answer(200, "", "\{}")], got, ready, hold)
   started(ready)
-  assert(observe.trace_with("http://127.0.0.1:54344", quick("orders")))
+  assert(observe.trace_with("http://127.0.0.1:30344", quick("orders")))
   let a = observe.span("first")
   a.end()
   let done: Channel[Bool] = channel(1)
@@ -564,12 +564,12 @@ fn test_a_collector_that_never_answers_times_out() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
   let hold: Channel[Bool] = channel()
-  spawn scripted(54345, [answer(200, "", "\{}")], got, ready, hold)
+  spawn scripted(30345, [answer(200, "", "\{}")], got, ready, hold)
   started(ready)
   var o = quick("orders")
   o.timeout_ms = 100
   o.export_timeout_ms = 50
-  assert(observe.trace_with("http://127.0.0.1:54345", o))
+  assert(observe.trace_with("http://127.0.0.1:30345", o))
   let s = observe.span("unanswered")
   s.end()
   let before = time.now_ms()
@@ -646,12 +646,12 @@ fn dripping(port: Int, ready: Channel[Bool]) {
 
 fn test_an_answer_that_never_finishes_is_no_answer() {
   let ready: Channel[Bool] = channel(1)
-  spawn dripping(54347, ready)
+  spawn dripping(30347, ready)
   started(ready)
   var o = quick("orders")
   o.timeout_ms = 100
   o.export_timeout_ms = 50
-  assert(observe.trace_with("http://127.0.0.1:54347", o))
+  assert(observe.trace_with("http://127.0.0.1:30347", o))
   let s = observe.span("drip")
   s.end()
   assert(not observe.flush())
@@ -661,9 +661,9 @@ fn test_an_answer_that_never_finishes_is_no_answer() {
 fn test_an_answer_ended_by_closing_is_whole() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn scripted(54348, ["HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n\{}"], got, ready, none)
+  spawn scripted(30348, ["HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n\{}"], got, ready, none)
   started(ready)
-  assert(observe.trace_with("http://127.0.0.1:54348", quick("orders")))
+  assert(observe.trace_with("http://127.0.0.1:30348", quick("orders")))
   let s = observe.span("no length")
   s.end()
   if not delivered() {
@@ -716,7 +716,7 @@ fn test_temporary_failures_are_retried_and_others_not() {
 }
 
 fn test_an_absent_collector_never_stops_the_program() {
-  assert(observe.trace_with("http://127.0.0.1:54398", quick("orders")))
+  assert(observe.trace_with("http://127.0.0.1:30398", quick("orders")))
   let s = observe.span("nobody listens")
   s.end()
   assert(not observe.flush())
@@ -725,9 +725,9 @@ fn test_an_absent_collector_never_stops_the_program() {
 
 fn test_a_collector_that_says_nothing() {
   let ready: Channel[Bool] = channel(1)
-  spawn rude_collector(54327, "", ready)
+  spawn rude_collector(30327, "", ready)
   started(ready)
-  assert(observe.trace_with("http://127.0.0.1:54327", quick("orders")))
+  assert(observe.trace_with("http://127.0.0.1:30327", quick("orders")))
   let s = observe.span("silence")
   s.end()
   assert(not observe.flush())
@@ -736,9 +736,9 @@ fn test_a_collector_that_says_nothing() {
 
 fn test_a_collector_that_isnt_http() {
   let ready: Channel[Bool] = channel(1)
-  spawn rude_collector(54328, "SSH-2.0-OpenSSH\r\n", ready)
+  spawn rude_collector(30328, "SSH-2.0-OpenSSH\r\n", ready)
   started(ready)
-  assert(observe.trace_with("http://127.0.0.1:54328", quick("orders")))
+  assert(observe.trace_with("http://127.0.0.1:30328", quick("orders")))
   let s = observe.span("wrong server")
   s.end()
   assert(not observe.flush())
@@ -750,10 +750,10 @@ fn test_a_collector_that_isnt_http() {
 fn test_spans_go_over_https_with_the_given_certificate_authority() -> ! {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn tls_collector(54329, got, false, ready)
+  spawn tls_collector(30329, got, false, ready)
   started(ready)
   env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
-  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "https://localhost:54329")?
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "https://localhost:30329")?
   env.set("OTEL_EXPORTER_OTLP_CERTIFICATE", "tests/data/ca.pem")?
   env.set("OTEL_SERVICE_NAME", "billing")?
   assert(observe.trace_from_env())
@@ -770,10 +770,10 @@ fn test_spans_go_over_https_with_the_given_certificate_authority() -> ! {
 fn test_an_https_collector_that_says_nothing() -> ! {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn tls_collector(54333, got, true, ready)
+  spawn tls_collector(30333, got, true, ready)
   started(ready)
   env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
-  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "https://localhost:54333")?
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "https://localhost:30333")?
   env.set("OTEL_EXPORTER_OTLP_CERTIFICATE", "tests/data/ca.pem")?
   // Give up after half a second, not the default 30.
   env.set("OTEL_BSP_EXPORT_TIMEOUT", "500")?
@@ -787,9 +787,9 @@ fn test_an_https_collector_that_says_nothing() -> ! {
 fn test_https_refuses_a_certificate_it_doesnt_trust() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn tls_collector(54330, got, false, ready)
+  spawn tls_collector(30330, got, false, ready)
   started(ready)
-  assert(observe.trace_with("https://localhost:54330", quick("orders")))
+  assert(observe.trace_with("https://localhost:30330", quick("orders")))
   let s = observe.span("untrusted")
   s.end()
   assert(not observe.flush())
@@ -801,10 +801,10 @@ fn test_https_refuses_a_certificate_it_doesnt_trust() {
 fn test_the_environment_sets_headers_and_resource_attributes() -> ! {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn collector(54331, 200, got, ready)
+  spawn collector(30331, 200, got, ready)
   started(ready)
   env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
-  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54331/")?
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:30331/")?
   env.set("OTEL_EXPORTER_OTLP_HEADERS", "x-api-key=secret, x-team=payments")?
   env.set("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment=test,service.version=1.2.0")?
   assert(observe.trace_from_env())
@@ -829,11 +829,11 @@ fn test_the_environment_sets_headers_and_resource_attributes() -> ! {
 fn test_the_traces_endpoint_is_used_as_it_is() -> ! {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn collector(54332, 200, got, ready)
+  spawn collector(30332, 200, got, ready)
   started(ready)
   env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
-  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54399")?
-  env.set("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:54332/v1/traces")?
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:30399")?
+  env.set("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:30332/v1/traces")?
   env.set("OTEL_TRACES_SAMPLER_ARG", "1.0")?
   assert(observe.trace_from_env())
   let s = observe.span("traces endpoint")
@@ -846,7 +846,7 @@ fn test_the_traces_endpoint_is_used_as_it_is() -> ! {
 
 fn test_the_environment_can_sample() -> ! {
   env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
-  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54399")?
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:30399")?
   env.set("OTEL_TRACES_SAMPLER_ARG", "0")?
   assert(observe.trace_from_env())
   let s = observe.span("not kept")
@@ -870,10 +870,10 @@ fn test_a_bad_endpoint_in_the_environment_means_no_tracing() -> ! {
 fn test_the_environment_sets_the_batches() -> ! {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn collector(54346, 200, got, ready)
+  spawn collector(30346, 200, got, ready)
   started(ready)
   env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
-  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54346")?
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:30346")?
   env.set("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "3")?
   env.set("OTEL_BSP_SCHEDULE_DELAY", "100")?
   assert(observe.trace_from_env())
@@ -919,7 +919,7 @@ fn test_times_and_sizes_are_read_from_the_environment() -> ! {
 
 fn test_the_environment_sets_every_option() -> ! {
   env.set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")?
-  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:54399")?
+  env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:30399")?
   env.set("OTEL_EXPORTER_OTLP_TIMEOUT", "1234")?
   env.set("OTEL_BSP_EXPORT_TIMEOUT", "4321")?
   env.set("OTEL_BSP_MAX_QUEUE_SIZE", "99")?
@@ -947,9 +947,9 @@ fn select_attrs() -> List[String] {
 fn test_a_database_statement_becomes_a_client_span() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn collector(54363, 200, got, ready)
+  spawn collector(30363, 200, got, ready)
   started(ready)
-  assert(observe.trace_with("http://127.0.0.1:54363", json("shop")))
+  assert(observe.trace_with("http://127.0.0.1:30363", json("shop")))
 
   let outer = observe.span("checkout")
   let token = observe.db_start(select_attrs())
@@ -981,9 +981,9 @@ fn test_a_database_statement_becomes_a_client_span() {
 fn test_a_failed_statement_is_an_error_with_its_code() {
   let got: Channel[String] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn collector(54364, 200, got, ready)
+  spawn collector(30364, 200, got, ready)
   started(ready)
-  assert(observe.trace_with("http://127.0.0.1:54364", json("shop")))
+  assert(observe.trace_with("http://127.0.0.1:30364", json("shop")))
 
   let token = observe.db_start(["db.system.name", "postgresql", "db.namespace", "shop", "db.operation.name", "INSERT", "server.port", "not a port"])
   observe.db_end(token, ["error.type", "23505", "db.response.status_code", "23505", "error.message", "postgres: duplicate key [23505]"])

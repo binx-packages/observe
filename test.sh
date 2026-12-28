@@ -33,8 +33,8 @@ binx test --seeds 50 --faults all
 
 name=binx-observe-collector
 docker rm -f "$name" >/dev/null 2>&1 || true
-docker run -d --name "$name" -p 127.0.0.1:54318:4318 -p 127.0.0.1:54317:4317 \
-  -p 127.0.0.1:54319:4319 -p 127.0.0.1:54320:4320 \
+docker run -d --name "$name" -p 127.0.0.1:30318:4318 -p 127.0.0.1:30317:4317 \
+  -p 127.0.0.1:30319:4319 -p 127.0.0.1:30320:4320 \
   -v "$PWD/tests/data/collector.yaml:/etc/otelcol/config.yaml:ro" \
   -v "$PWD/tests/data:/etc/otelcol/testdata:ro" \
   "otel/opentelemetry-collector:$collector_version" >/dev/null
@@ -52,7 +52,7 @@ cleanup() {
 }
 trap cleanup EXIT
 i=0
-until curl -s -o /dev/null -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:54318/v1/traces; do
+until curl -s -o /dev/null -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:30318/v1/traces; do
   i=$((i + 1)); [ "$i" -gt 120 ] && { docker logs "$name"; exit 1; }
   sleep 0.5
 done
@@ -62,19 +62,19 @@ done
 # gRPC with ALPN). Each names its service after it. The TLS runs connect
 # to "localhost", trusting the test authority.
 echo "integration/check.bx (OpenTelemetry Collector $collector_version)"
-(cd integration && OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:54318 OTEL_SERVICE_NAME=shop \
+(cd integration && OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:30318 OTEL_SERVICE_NAME=shop \
   OTEL_RESOURCE_ATTRIBUTES=deployment.environment=test binx run check.bx) | sed 's/^/  /'
-(cd integration && OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:54318 OTEL_SERVICE_NAME=shop-gzip \
+(cd integration && OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:30318 OTEL_SERVICE_NAME=shop-gzip \
   OTEL_EXPORTER_OTLP_COMPRESSION=gzip binx run check.bx) | sed 's/^/  /'
-(cd integration && OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:54318 OTEL_SERVICE_NAME=shop-json \
+(cd integration && OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:30318 OTEL_SERVICE_NAME=shop-json \
   OTEL_EXPORTER_OTLP_PROTOCOL=http/json OTEL_EXPORTER_OTLP_COMPRESSION=gzip binx run check.bx) | sed 's/^/  /'
-(cd integration && OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:54317 OTEL_SERVICE_NAME=shop-grpc \
+(cd integration && OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:30317 OTEL_SERVICE_NAME=shop-grpc \
   OTEL_EXPORTER_OTLP_PROTOCOL=grpc binx run check.bx) | sed 's/^/  /'
-(cd integration && OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:54317 OTEL_SERVICE_NAME=shop-grpc-gzip \
+(cd integration && OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:30317 OTEL_SERVICE_NAME=shop-grpc-gzip \
   OTEL_EXPORTER_OTLP_PROTOCOL=grpc OTEL_EXPORTER_OTLP_COMPRESSION=gzip binx run check.bx) | sed 's/^/  /'
-(cd integration && OTEL_EXPORTER_OTLP_ENDPOINT=https://localhost:54320 OTEL_SERVICE_NAME=shop-https \
+(cd integration && OTEL_EXPORTER_OTLP_ENDPOINT=https://localhost:30320 OTEL_SERVICE_NAME=shop-https \
   OTEL_EXPORTER_OTLP_CERTIFICATE=../tests/data/ca.pem binx run check.bx) | sed 's/^/  /'
-(cd integration && OTEL_EXPORTER_OTLP_ENDPOINT=https://localhost:54319 OTEL_SERVICE_NAME=shop-grpc-tls \
+(cd integration && OTEL_EXPORTER_OTLP_ENDPOINT=https://localhost:30319 OTEL_SERVICE_NAME=shop-grpc-tls \
   OTEL_EXPORTER_OTLP_PROTOCOL=grpc OTEL_EXPORTER_OTLP_CERTIFICATE=../tests/data/ca.pem binx run check.bx) | sed 's/^/  /'
 
 # What the collector received, span by span.
@@ -167,15 +167,15 @@ echo "  ok: metrics and log records arrived all 7 ways"
 # the collector as a client span in the program's trace, and be measured.
 echo "integration/db/db.bx (PostgreSQL $postgres_version)"
 docker rm -f "$pg" >/dev/null 2>&1 || true
-docker run -d --name "$pg" -p 127.0.0.1:54432:5432 -e POSTGRES_PASSWORD=montreal \
+docker run -d --name "$pg" -p 127.0.0.1:30432:5432 -e POSTGRES_PASSWORD=montreal \
   -e POSTGRES_DB=shop "postgres:$postgres_version-alpine" >/dev/null
 i=0
 until docker exec "$pg" psql -qtA -h 127.0.0.1 -U postgres -d shop -c 'select 1' >/dev/null 2>&1; do
   i=$((i + 1)); [ "$i" -gt 120 ] && { docker logs "$pg"; exit 1; }
   sleep 0.5
 done
-out=$(cd integration/db && DATABASE_URL='postgres://postgres:montreal@127.0.0.1:54432/shop?sslmode=disable' \
-  OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:54318 OTEL_SERVICE_NAME=shop-db binx run db.bx)
+out=$(cd integration/db && DATABASE_URL='postgres://postgres:montreal@127.0.0.1:30432/shop?sslmode=disable' \
+  OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:30318 OTEL_SERVICE_NAME=shop-db binx run db.bx)
 echo "  $out" | tail -1
 trace=$(printf '%s\n' "$out" | sed -n 's/^trace \([0-9a-f]*\):.*/\1/p')
 sleep 1
@@ -189,7 +189,7 @@ expect 'db.system.name: Str(postgresql)'
 expect 'db.namespace: Str(shop)'
 expect 'db.query.text: Str(select city, sales from stores order by city)'
 expect 'db.query.text: Str(select city from stores where sales > $1)'
-expect 'server.port: Int(54432)'
+expect 'server.port: Int(30432)'
 expect 'db.response.returned_rows: Int(2)'
 expect 'error.type: Str(23505)'
 expect 'db.response.status_code: Str(23505)'
@@ -206,7 +206,7 @@ if [ "$(printf '%s\n' "$logs" | grep -c "Str(1000)\|Montreal")" -gt 0 ]; then
   echo "  a value reached the collector"; exit 1
 fi
 echo "  ok: no value in any span, not even in an error"
-grep -q 'db_client_operation_duration_seconds_count{db_system_name="postgresql",db_namespace="shop",db_operation_name="INSERT",server_address="127.0.0.1",server_port="54432",db_response_status_code="23505",error_type="23505"} 1' integration/db/metrics-db.txt
+grep -q 'db_client_operation_duration_seconds_count{db_system_name="postgresql",db_namespace="shop",db_operation_name="INSERT",server_address="127.0.0.1",server_port="30432",db_response_status_code="23505",error_type="23505"} 1' integration/db/metrics-db.txt
 echo "  ok: db_client_operation_duration_seconds, the failure by its SQLSTATE"
 
 # ---------------------------------------------------------------- promtool
@@ -218,15 +218,15 @@ echo "  ok: the metrics page is valid, with no lint problem"
 # ---------------------------------------------------------------- a real Prometheus and Pushgateway
 
 # integration/scrape.bx pushes to the Pushgateway, then serves /metrics on
-# :54390, which Prometheus (in Docker) scrapes every second.
+# :30390, which Prometheus (in Docker) scrapes every second.
 docker rm -f "$prom" "$gateway" >/dev/null 2>&1 || true
-docker run -d --name "$gateway" -p 127.0.0.1:54391:9091 "prom/pushgateway:$pushgateway_version" >/dev/null
-docker run -d --name "$prom" -p 127.0.0.1:54392:9090 --add-host=host.docker.internal:host-gateway \
+docker run -d --name "$gateway" -p 127.0.0.1:30391:9091 "prom/pushgateway:$pushgateway_version" >/dev/null
+docker run -d --name "$prom" -p 127.0.0.1:30392:9090 --add-host=host.docker.internal:host-gateway \
   -v "$PWD/tests/data/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
   "prom/prometheus:$prometheus_version" --config.file=/etc/prometheus/prometheus.yml \
   --enable-feature=exemplar-storage,native-histograms >/dev/null
 i=0
-until curl -sf -o /dev/null http://127.0.0.1:54391/-/ready && curl -sf -o /dev/null http://127.0.0.1:54392/-/ready; do
+until curl -sf -o /dev/null http://127.0.0.1:30391/-/ready && curl -sf -o /dev/null http://127.0.0.1:30392/-/ready; do
   i=$((i + 1)); [ "$i" -gt 120 ] && { docker logs "$gateway"; docker logs "$prom"; exit 1; }
   sleep 0.5
 done
@@ -234,15 +234,15 @@ done
 echo "integration/scrape.bx (Prometheus $prometheus_version, Pushgateway $pushgateway_version)"
 # Another program on the port would be scraped instead, and every check
 # would read its numbers.
-if curl -s -o /dev/null --max-time 2 http://127.0.0.1:54390/; then
-  echo "  port 54390 is already in use: stop what listens there first"
+if curl -s -o /dev/null --max-time 2 http://127.0.0.1:30390/; then
+  echo "  port 30390 is already in use: stop what listens there first"
   exit 1
 fi
 # exec: $! is binx itself, which passes the TERM of cleanup on to the program.
-(cd integration && PUSHGATEWAY=http://127.0.0.1:54391 exec binx run scrape.bx > shop.log 2>&1) &
+(cd integration && PUSHGATEWAY=http://127.0.0.1:30391 exec binx run scrape.bx > shop.log 2>&1) &
 shop=$!
 i=0
-until grep -q pushed integration/shop.log 2>/dev/null && curl -sf -o /dev/null http://127.0.0.1:54390/metrics; do
+until grep -q pushed integration/shop.log 2>/dev/null && curl -sf -o /dev/null http://127.0.0.1:30390/metrics; do
   i=$((i + 1)); [ "$i" -gt 240 ] && { cat integration/shop.log; exit 1; }
   sleep 0.5
 done
@@ -253,31 +253,31 @@ check() {
 }
 
 # The page, gzipped when asked.
-head=$(curl -s -o /dev/null -D - -H 'Accept-Encoding: gzip' http://127.0.0.1:54390/metrics)
+head=$(curl -s -o /dev/null -D - -H 'Accept-Encoding: gzip' http://127.0.0.1:30390/metrics)
 check "gzip when accepted" "$head" "Content-Encoding: gzip"
-page=$(curl -s -H 'Accept-Encoding: gzip' http://127.0.0.1:54390/metrics | gunzip)
+page=$(curl -s -H 'Accept-Encoding: gzip' http://127.0.0.1:30390/metrics | gunzip)
 check "the gzipped page reads back" "$page" "shop_orders_total{city=\"montreal\"} 100"
 
 # The Pushgateway kept the group, its path read back from base64.
-pushed=$(curl -s http://127.0.0.1:54391/metrics)
+pushed=$(curl -s http://127.0.0.1:30391/metrics)
 check "pushed to the Pushgateway" "$pushed" 'shop_orders_total{city="montreal",instance="montreal-1",job="nightly_backup",path="/var/backups"} 100'
 
 # Prometheus scraped it in each format: protobuf (with the native
 # histogram), OpenMetrics and plain text. Exemplars come with the first two.
 query() {
-  curl -s --get http://127.0.0.1:54392/api/v1/query --data-urlencode "query=$1"
+  curl -s --get http://127.0.0.1:30392/api/v1/query --data-urlencode "query=$1"
 }
 exemplars() {
   now=$(date +%s)
-  curl -s --get http://127.0.0.1:54392/api/v1/query_exemplars --data-urlencode "query=$1" \
+  curl -s --get http://127.0.0.1:30392/api/v1/query_exemplars --data-urlencode "query=$1" \
     --data-urlencode "start=$((now - 600))" --data-urlencode "end=$((now + 60))"
 }
 i=0
 until [ "$(query 'count(shop_orders_total{city="quebec"})' | grep -o '"3"]')" = '"3"]' ]; do
-  i=$((i + 1)); [ "$i" -gt 60 ] && { curl -s http://127.0.0.1:54392/api/v1/targets; exit 1; }
+  i=$((i + 1)); [ "$i" -gt 60 ] && { curl -s http://127.0.0.1:30392/api/v1/targets; exit 1; }
   sleep 1
 done
-targets=$(curl -s http://127.0.0.1:54392/api/v1/targets)
+targets=$(curl -s http://127.0.0.1:30392/api/v1/targets)
 check "Prometheus scrapes it" "$targets" '"health":"up"'
 [ "$(printf '%s' "$targets" | grep -o '"health":"up"' | wc -l | tr -d ' ')" -eq 3 ] || { echo "  not every format scraped: $targets"; exit 1; }
 echo "  ok: in all three formats"

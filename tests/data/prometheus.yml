@@ -12,13 +12,13 @@ scrape_configs:
     scrape_protocols: [PrometheusProto]
     scrape_native_histograms: true
     static_configs:
-      - targets: ["host.docker.internal:54390"]
+      - targets: ["host.docker.internal:30390"]
   # Exemplars, in text.
   - job_name: openmetrics
     scrape_protocols: [OpenMetricsText1.0.0]
     static_configs:
-      - targets: ["host.docker.internal:54390"]
+      - targets: ["host.docker.internal:30390"]
   - job_name: text
     scrape_protocols: [PrometheusText0.0.4]
     static_configs:
-      - targets: ["host.docker.internal:54390"]
+      - targets: ["host.docker.internal:30390"]

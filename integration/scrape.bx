@@ -4,7 +4,7 @@
 // saves its text page for promtool, and then serves /metrics for
 // Prometheus to scrape, until it is stopped.
 //
-//   PUSHGATEWAY=http://127.0.0.1:54391 binx run scrape.bx
+//   PUSHGATEWAY=http://127.0.0.1:30391 binx run scrape.bx
 
 import env
 import fs
@@ -43,5 +43,5 @@ fn main() -> ! {
   fs.write("metrics-prometheus.txt", observe.metrics_text())?
   observe.push(env.get("PUSHGATEWAY") ?? "", "nightly_backup", ["instance", "montreal-1", "path", "/var/backups"])?
   print("pushed")
-  observe.serve_metrics_on(54390)
+  observe.serve_metrics_on(30390)
 }

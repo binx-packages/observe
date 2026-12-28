@@ -288,11 +288,11 @@ fn head_and_body(request: Bytes) -> List[Bytes] {
 fn test_spans_go_as_gzipped_protobuf() {
   let got: Channel[Bytes] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn collector(54350, reply("application/x-protobuf", "".to_bytes()), got, ready)
+  spawn collector(30350, reply("application/x-protobuf", "".to_bytes()), got, ready)
   let _ = ready.receive_within(5000).value() ?? panic("the collector didn't start")
   var o = observe.options("orders")
   o.compression = observe.Gzip
-  assert(observe.trace_with("http://127.0.0.1:54350", o))
+  assert(observe.trace_with("http://127.0.0.1:30350", o))
   let s = observe.span("packed")
   s.end()
   if not observe.flush() {
@@ -312,9 +312,9 @@ fn test_protobuf_without_gzip_is_the_default() {
   let got: Channel[Bytes] = channel()
   let ready: Channel[Bool] = channel(1)
   // The collector refuses one span, in protobuf.
-  spawn collector(54351, reply("application/x-protobuf", bytes("0a020801")), got, ready)
+  spawn collector(30351, reply("application/x-protobuf", bytes("0a020801")), got, ready)
   let _ = ready.receive_within(5000).value() ?? panic("the collector didn't start")
-  assert(observe.trace_to("http://127.0.0.1:54351", "orders"))
+  assert(observe.trace_to("http://127.0.0.1:30351", "orders"))
   let a = observe.span("first")
   a.end()
   let b = observe.span("second")
@@ -335,12 +335,12 @@ fn test_protobuf_without_gzip_is_the_default() {
 fn test_json_can_be_gzipped_too() {
   let got: Channel[Bytes] = channel()
   let ready: Channel[Bool] = channel(1)
-  spawn collector(54352, reply("application/json", '{"partialSuccess":{"rejectedSpans":"0"}}'.to_bytes()), got, ready)
+  spawn collector(30352, reply("application/json", '{"partialSuccess":{"rejectedSpans":"0"}}'.to_bytes()), got, ready)
   let _ = ready.receive_within(5000).value() ?? panic("the collector didn't start")
   var o = observe.options("orders")
   o.protocol = observe.HttpJson
   o.compression = observe.Gzip
-  assert(observe.trace_with("http://127.0.0.1:54352", o))
+  assert(observe.trace_with("http://127.0.0.1:30352", o))
   let s = observe.span("as json")
   s.end()
   if not observe.flush() {
