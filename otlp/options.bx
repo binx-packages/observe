@@ -1,0 +1,261 @@
+/*
+  The settings of what's sent, from the program or from OpenTelemetry's
+  environment variables.
+*/
+
+import env
+import os
+import traces.attributes.{Attribute, int}
+import traces.baggage_items.{percent_decode}
+import otlp.{metric_format}
+
+// OTLP's encodings.
+enum Protocol {
+  // Protobuf over HTTP/1.1, port 4318: what OpenTelemetry's SDKs do.
+  HttpProtobuf = "http/protobuf"
+  HttpJson = "http/json"
+  // Protobuf over HTTP/2, port 4317.
+  Grpc = "grpc"
+}
+
+enum Compression {
+  NoCompression = "none"
+  Gzip = "gzip"
+}
+
+/*
+  How spans are sent. observe.options(service) gives the defaults (those of
+  OpenTelemetry's own SDKs); change what you need, then pass it to
+  observe.trace_with:
+
+    var o = observe.options("orders")
+    o.max_queue = 10000
+    observe.trace_with("http://collector:4318", o)
+*/
+type Options {
+  service: String
+  // name, value, name, value: extra request headers (an API key).
+  headers: List[String]
+  // name, value: resource attributes beyond service.name.
+  resource: List[String]
+  // A CA certificate file for https ("": the system's).
+  ca_file: String
+  // The longest one request to the collector may take.
+  timeout_ms: Int
+  // The longest a span waits before its batch goes.
+  delay_ms: Int
+  // The longest one batch may take, its retries included.
+  export_timeout_ms: Int
+  // Spans waiting to be sent, at most: past it, new ones are dropped
+  // (and counted), so a collector that's away can't fill the memory.
+  max_queue: Int
+  // Spans in one request, at most.
+  max_batch: Int
+  // A retry waits this long first, then half as long again each time, up
+  // to retry_max_ms (each time 50% more or less, at random, so many
+  // programs don't all retry at once).
+  retry_first_ms: Int
+  retry_max_ms: Int
+  // OpenTelemetry's limits, applied when a span is sent: attributes per
+  // span, and the longest text (-1: no limit); past them, attributes are
+  // dropped (and counted in the span) and text is cut.
+  attr_count: Int
+  attr_length: Int
+  // Events and links per span (past them, the oldest are dropped), and
+  // attributes per event and per link.
+  event_count: Int
+  link_count: Int
+  event_attr_count: Int
+  link_attr_count: Int
+  // Find and send host.name, os.type, process.pid and the rest about this
+  // program (true by default).
+  detect: Bool
+  protocol: Protocol
+  compression: Compression
+
+  /*
+    What the collector is told about the service: its name, this package,
+    then (unless detect is off) where it runs, as OpenTelemetry's resource
+    detectors name it, then your attributes (which win over detected ones).
+  */
+  fn resource_of(self) -> List[Attribute] {
+    var out = [attributes.text("service.name", self.service_name()), attributes.text("telemetry.sdk.name", "observe"), attributes.text("telemetry.sdk.language", "binx"), attributes.text("telemetry.sdk.version", "0.1.0")]
+    if self.detect {
+      let exe = os.executable()
+      out.push(attributes.text("host.name", os.hostname()))
+      out.push(attributes.text("host.arch", if os.arch() == "aarch64" { "arm64" } else { "amd64" }))
+      out.push(attributes.text("os.type", if os.system() == "macos" { "darwin" } else { "linux" }))
+      out.push(int("process.pid", os.pid()))
+      out.push(attributes.text("process.executable.name", base_name(exe)))
+      out.push(attributes.text("process.executable.path", exe))
+      out.push(attributes.text("process.runtime.name", "binx"))
+      out.push(attributes.text("process.runtime.version", os.binx_version()))
+    }
+    var i = 0
+    while i + 1 < self.resource.len() {
+      if self.resource[i] != "service.name" {
+        out.push(attributes.text(self.resource[i], self.resource[i + 1]))
+      }
+      i += 2
+    }
+    out
+  }
+
+  // The service's name; unnamed, "unknown_service:<program>", as the SDKs say.
+  fn service_name(self) -> String {
+    if self.service != "" {
+      return self.service
+    }
+    if self.detect { "unknown_service:" + base_name(os.executable()) } else { "unknown_service" }
+  }
+}
+
+// The defaults, as OpenTelemetry's SDKs have them.
+fn options(service: String) -> Options {
+  Options(service, [], [], "", 10000, 5000, 30000, 2048, 512, 5000, 30000, 128, -1, 128, 128, 128, 128, true, HttpProtobuf, NoCompression)
+}
+
+/*
+  The options OpenTelemetry's environment variables set (the service, the
+  headers and resource, the certificate, times, sizes and limits), over
+  the defaults: change some, then trace_with.
+*/
+fn options_from_env() -> Options {
+  var o = options(env.get("OTEL_SERVICE_NAME") ?? "")
+  o.headers = pairs(env.get("OTEL_EXPORTER_OTLP_TRACES_HEADERS") ?? env.get("OTEL_EXPORTER_OTLP_HEADERS") ?? "")
+  o.resource = pairs(env.get("OTEL_RESOURCE_ATTRIBUTES") ?? "")
+  // OTEL_SERVICE_NAME wins; then service.name from the attributes.
+  if o.service == "" {
+    o.service = value_of(o.resource, "service.name") ?? ""
+  }
+  o.ca_file = env.get("OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE") ?? env.get("OTEL_EXPORTER_OTLP_CERTIFICATE") ?? ""
+  o.timeout_ms = env_ms("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", env_ms("OTEL_EXPORTER_OTLP_TIMEOUT", o.timeout_ms))
+  o.delay_ms = env_ms("OTEL_BSP_SCHEDULE_DELAY", o.delay_ms)
+  o.export_timeout_ms = env_ms("OTEL_BSP_EXPORT_TIMEOUT", o.export_timeout_ms)
+  o.max_queue = env_count("OTEL_BSP_MAX_QUEUE_SIZE", o.max_queue)
+  o.max_batch = env_count("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", o.max_batch)
+  // Limits: the general ones, then the ones for spans, which win.
+  let count = env_ms("OTEL_ATTRIBUTE_COUNT_LIMIT", o.attr_count)
+  o.attr_count = env_ms("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", count)
+  let length = env_count("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", o.attr_length)
+  o.attr_length = env_count("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", length)
+  o.event_count = env_ms("OTEL_SPAN_EVENT_COUNT_LIMIT", o.event_count)
+  o.link_count = env_ms("OTEL_SPAN_LINK_COUNT_LIMIT", o.link_count)
+  o.event_attr_count = env_ms("OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT", count)
+  o.link_attr_count = env_ms("OTEL_LINK_ATTRIBUTE_COUNT_LIMIT", count)
+  let protocol = (env.get("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL") ?? env.get("OTEL_EXPORTER_OTLP_PROTOCOL") ?? "").trim().lower()
+  o.protocol = Protocol.from(protocol) catch HttpProtobuf
+  let compression = (env.get("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION") ?? env.get("OTEL_EXPORTER_OTLP_COMPRESSION") ?? "").trim().lower()
+  o.compression = Compression.from(compression) catch NoCompression
+  o
+}
+
+// The value after `key` in a name, value, name, value list.
+fn value_of(pairs: List[String], key: String) -> String? {
+  var i = 0
+  while i + 1 < pairs.len() {
+    if pairs[i] == key {
+      return pairs[i + 1]
+    }
+    i += 2
+  }
+  none
+}
+
+// A time in milliseconds from the environment, or `fallback` when it's
+// unset or not a number of 0 or more (as OpenTelemetry's SDKs do).
+fn env_ms(name: String, fallback: Int) -> Int {
+  match (env.get(name) ?? "").trim().to_int() {
+    some(n) -> if n >= 0 { n } else { fallback }
+    none -> fallback
+  }
+}
+
+// A count from the environment, or `fallback` unless it's 1 or more.
+fn env_count(name: String, fallback: Int) -> Int {
+  match (env.get(name) ?? "").trim().to_int() {
+    some(n) -> if n >= 1 { n } else { fallback }
+    none -> fallback
+  }
+}
+
+// The endpoint's /v1/traces, unless it already ends there.
+fn with_traces_path(base: String) -> String {
+  with_signal_path(base, "traces")
+}
+
+// The endpoint's /v1/<signal> (OTEL_EXPORTER_OTLP_ENDPOINT's rule), unless
+// it already ends there.
+fn with_signal_path(base: String, signal: String) -> String {
+  if base.ends_with("/v1/{signal}") {
+    return base
+  }
+  if base.ends_with("/") {
+    return base + "v1/{signal}"
+  }
+  base + "/v1/{signal}"
+}
+
+// "a=1, b=two" -> ["a", "1", "b", "two"] (OpenTelemetry's lists of pairs).
+private fn pairs(text: String) -> List[String] {
+  var out: List[String] = []
+  for part in text.split(",") {
+    match part.find("=") {
+      some(i) -> {
+        let k = part.slice(0, i).trim()
+        if k != "" {
+          out.push(percent_decode(k))
+          out.push(percent_decode(part.slice(i + 1, part.len()).trim()))
+        }
+      }
+      none -> {}
+    }
+  }
+  out
+}
+
+private fn base_name(path: String) -> String {
+  let parts = path.split("/")
+  parts[parts.len() - 1]
+}
+
+/*
+  The endpoint for one signal from the environment: its own variable, or
+  the general one with /v1/<signal>. none when neither is set, the
+  signal's exporter is "none", or the SDK is disabled.
+*/
+fn signal_endpoint(signal: String) -> String? {
+  if (env.get("OTEL_SDK_DISABLED") ?? "").lower() == "true" {
+    return none
+  }
+  let upper = signal.upper()
+  if (env.get("OTEL_{upper}_EXPORTER") ?? "").trim().lower() == "none" {
+    return none
+  }
+  let own = env.get("OTEL_EXPORTER_OTLP_{upper}_ENDPOINT") ?? ""
+  if own != "" {
+    return own
+  }
+  let base = env.get("OTEL_EXPORTER_OTLP_ENDPOINT") ?? ""
+  if base == "" {
+    return none
+  }
+  with_signal_path(base, signal)
+}
+
+/*
+  The options the environment sets for one signal ("LOGS", "METRICS"):
+  its own headers, certificate, timeout, protocol and compression, or
+  the general ones.
+*/
+fn signal_options_from_env(upper: String) -> Options {
+  var o = options_from_env()
+  o.headers = pairs(env.get("OTEL_EXPORTER_OTLP_{upper}_HEADERS") ?? env.get("OTEL_EXPORTER_OTLP_HEADERS") ?? "")
+  o.ca_file = env.get("OTEL_EXPORTER_OTLP_{upper}_CERTIFICATE") ?? env.get("OTEL_EXPORTER_OTLP_CERTIFICATE") ?? ""
+  o.timeout_ms = env_ms("OTEL_EXPORTER_OTLP_{upper}_TIMEOUT", env_ms("OTEL_EXPORTER_OTLP_TIMEOUT", 10000))
+  let protocol = (env.get("OTEL_EXPORTER_OTLP_{upper}_PROTOCOL") ?? env.get("OTEL_EXPORTER_OTLP_PROTOCOL") ?? "").trim().lower()
+  o.protocol = Protocol.from(protocol) catch HttpProtobuf
+  let compression = (env.get("OTEL_EXPORTER_OTLP_{upper}_COMPRESSION") ?? env.get("OTEL_EXPORTER_OTLP_COMPRESSION") ?? "").trim().lower()
+  o.compression = Compression.from(compression) catch NoCompression
+  o
+}

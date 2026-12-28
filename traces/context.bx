@@ -1,0 +1,290 @@
+/*
+  The trace a process belongs to: read from a request's headers, written
+  in the next one's.
+*/
+
+import http
+import math
+import process
+import traces.baggage_items.{parse_baggage}
+import traces.propagating.{chosen_propagators, parse_b3, parse_b3_multi}
+
+// W3C trace context, as it comes in a `traceparent` header.
+type Context {
+  trace_id: String
+  span_id: String
+  sampled: Bool
+
+  // Makes a caller's span the current one.
+  fn join(self) {
+    process.put(key_trace(), self.trace_id)
+    process.put(key_span(), self.span_id)
+    process.put(key_remote(), self.span_id)
+    process.put(key_sampled(), if self.sampled { "1" } else { "0" })
+    process.remove(key_state())
+  }
+}
+
+// The process values this package uses (see process.put).
+fn key_trace() -> String {
+  "observe.trace"
+}
+
+fn key_span() -> String {
+  "observe.span"
+}
+
+fn key_sampled() -> String {
+  "observe.sampled"
+}
+
+fn key_state() -> String {
+  "observe.tracestate"
+}
+
+fn key_ratio() -> String {
+  "observe.ratio"
+}
+
+fn key_sampler() -> String {
+  "observe.sampler"
+}
+
+// The current span's id, when it came from another service.
+fn key_remote() -> String {
+  "observe.remote"
+}
+
+fn key_baggage() -> String {
+  "observe.baggage"
+}
+
+fn key_propagators() -> String {
+  "observe.propagators"
+}
+
+fn from_hex(h: String) -> Int {
+  var n = 0
+  var i = 0
+  while i < h.len() {
+    let b = h.byte(i)
+    let d = if b >= 97 { b - 87 } else { b - 48 }
+    n = n * 16 + d
+    i += 1
+  }
+  n
+}
+
+// A random id of 8 or 16 bytes, in lower-case hex, never all zeros. From
+// math.random, as OpenTelemetry's SDKs use a fast generator: ids must be
+// unique, not secret. Under a seed they're the same in every run, so a
+// replayed test samples the same traces.
+fn new_id(bytes: Int) -> String {
+  var id = hex64(math.random_int(-9223372036854775807 - 1, 9223372036854775807))
+  if bytes == 16 {
+    id = id + hex64(math.random_int(-9223372036854775807 - 1, 9223372036854775807))
+  }
+  if all_zeros(id) { new_id(bytes) } else { id }
+}
+
+// The 64 bits of `x` as 16 lower-case hex digits.
+private fn hex64(x: Int) -> String {
+  let digits = "0123456789abcdef"
+  var out = ""
+  var shift = 60
+  while shift >= 0 {
+    let d = (x >> shift) & 15
+    out = out + digits.slice(d, d + 1)
+    shift -= 4
+  }
+  out
+}
+
+// The id of the trace the running process works for, if any: put it in
+// log lines to find them from the trace.
+fn trace_id() -> String? {
+  process.get(key_trace())
+}
+
+// The `traceparent` header for the current span, if any (W3C trace context).
+fn traceparent() -> String? {
+  let t = process.get(key_trace()) ?? ""
+  let s = process.get(key_span()) ?? ""
+  if t == "" or s == "" {
+    return none
+  }
+  let flags = if (process.get(key_sampled()) ?? "1") == "1" { "01" } else { "00" }
+  "00-{t}-{s}-{flags}"
+}
+
+/*
+  The headers to send with a call to another service (or with a message
+  for a queue), so its spans join this trace: by default traceparent,
+  tracestate and baggage (W3C), or as observe.propagators chose. Empty
+  with no current span and no baggage.
+*/
+fn headers() -> List[http.Header] {
+  var out: List[http.Header] = []
+  let t = process.get(key_trace()) ?? ""
+  let s = process.get(key_span()) ?? ""
+  let sampled = (process.get(key_sampled()) ?? "1") == "1"
+  for p in chosen_propagators() {
+    if p == "baggage" {
+      let b = process.get(key_baggage()) ?? ""
+      if b != "" {
+        out.push(http.Header("baggage", b))
+      }
+    } else if t != "" and s != "" {
+      if p == "tracecontext" {
+        out.push(http.Header("traceparent", "00-{t}-{s}-" + if sampled { "01" } else { "00" }))
+        match process.get(key_state()) {
+          some(state) -> out.push(http.Header("tracestate", state))
+          none -> {}
+        }
+      } else if p == "b3" {
+        out.push(http.Header("b3", "{t}-{s}-" + if sampled { "1" } else { "0" }))
+      } else {
+        out.push(http.Header("X-B3-TraceId", t))
+        out.push(http.Header("X-B3-SpanId", s))
+        out.push(http.Header("X-B3-Sampled", if sampled { "1" } else { "0" }))
+      }
+    }
+  }
+  out
+}
+
+/*
+  Continues a trace that came from elsewhere (a message from a queue, a
+  job): the next span is its child. false, and nothing changes, if the
+  text isn't a valid traceparent.
+*/
+fn continue_trace(traceparent: String) -> Bool {
+  match parse_traceparent(traceparent) {
+    some(c) -> {
+      c.join()
+      true
+    }
+    none -> false
+  }
+}
+
+/*
+  Continues the trace a message's headers carry (as observe.headers() made
+  them, in any of the chosen formats), and takes its baggage: for a queue
+  consumer. true if they held a trace.
+*/
+fn continue_from(headers: List[http.Header]) -> Bool {
+  extract(fn(name: String) => header_in(headers, name))
+}
+
+// A header's value, the name in any case.
+private fn header_in(headers: List[http.Header], name: String) -> String? {
+  let want = name.lower()
+  for h in headers {
+    if h.name.lower() == want {
+      return h.value
+    }
+  }
+  none
+}
+
+// Takes the trace (and baggage) from headers read with `get`, in each
+// chosen format; a later one wins, as in OpenTelemetry's SDKs.
+fn extract(get: fn(String) -> String?) -> Bool {
+  var found = false
+  for p in chosen_propagators() {
+    if p == "tracecontext" {
+      match parse_traceparent(get("traceparent") ?? "") {
+        some(c) -> {
+          c.join()
+          match get("tracestate") {
+            some(state) -> process.put(key_state(), state)
+            none -> {}
+          }
+          found = true
+        }
+        none -> {}
+      }
+    } else if p == "b3" {
+      match parse_b3(get("b3") ?? "") {
+        some(c) -> {
+          c.join_b3()
+          found = true
+        }
+        none -> {}
+      }
+    } else if p == "b3multi" {
+      match parse_b3_multi(get("X-B3-TraceId") ?? "", get("X-B3-SpanId") ?? "", get("X-B3-Sampled") ?? "", get("X-B3-Flags") ?? "") {
+        some(c) -> {
+          c.join_b3()
+          found = true
+        }
+        none -> {}
+      }
+    } else {
+      match parse_baggage(get("baggage") ?? "") {
+        some(members) -> process.put(key_baggage(), members.join(","))
+        none -> {}
+      }
+    }
+  }
+  found
+}
+
+// Lower-case hex of this length, not all zeros.
+fn valid_id(s: String, len: Int) -> Bool {
+  s.len() == len and is_hex(s) and not all_zeros(s)
+}
+
+/*
+  Reads a W3C traceparent: "00-<32 hex>-<16 hex>-<2 hex>". A later
+  version's longer header is read by its first four fields, as the
+  standard asks; version ff, upper-case hex and all-zero ids are refused.
+*/
+fn parse_traceparent(text: String) -> Context? {
+  let h = text.trim()
+  if h.len() < 55 {
+    return none
+  }
+  let version = h.slice(0, 2)
+  if not is_hex(version) or version == "ff" {
+    return none
+  }
+  if version == "00" and h.len() != 55 {
+    return none
+  }
+  if h.len() > 55 and h.slice(55, 56) != "-" {
+    return none
+  }
+  if h.slice(2, 3) != "-" or h.slice(35, 36) != "-" or h.slice(52, 53) != "-" {
+    return none
+  }
+  let trace = h.slice(3, 35)
+  let span = h.slice(36, 52)
+  let flags = h.slice(53, 55)
+  if not is_hex(trace) or not is_hex(span) or not is_hex(flags) {
+    return none
+  }
+  if all_zeros(trace) or all_zeros(span) {
+    return none
+  }
+  Context(trace, span, from_hex(flags) % 2 == 1)
+}
+
+// Only "0"s (an invalid trace or span id).
+private fn all_zeros(s: String) -> Bool {
+  s.replace("0", "") == ""
+}
+
+// Lower-case hex digits only (W3C trace context's rule).
+private fn is_hex(s: String) -> Bool {
+  var i = 0
+  while i < s.len() {
+    let b = s.byte(i)
+    if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)) {
+      return false
+    }
+    i += 1
+  }
+  s.len() > 0
+}

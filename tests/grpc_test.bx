@@ -9,6 +9,7 @@ import fs
 import gzip
 import net
 import observe
+import otlp.{exporter, hpack_tables, over_grpc, over_http, protobuf_wire}
 import time
 import tls
 
@@ -36,8 +37,8 @@ fn vector(name: String) -> Bytes {
   panic("no vector {name}")
 }
 
-fn decode(t: observe.Hpack, block: Bytes) -> observe.Decoded {
-  observe.huffman().hpack_decode(t, block)
+fn decode(t: hpack_tables.Hpack, block: Bytes) -> hpack_tables.Decoded {
+  hpack_tables.huffman().hpack_decode(t, block)
 }
 
 fn joined(headers: List[String]) -> String {
@@ -47,7 +48,7 @@ fn joined(headers: List[String]) -> String {
 // ---------------------------------------------------------------- HPACK
 
 fn test_a_grpc_answer_from_gos_encoder_decodes() {
-  let first = decode(observe.hpack(), vector("answer"))
+  let first = decode(hpack_tables.hpack(), vector("answer"))
   assert(first.ok)
   assert_eq(joined(first.headers), ":status|200|content-type|application/grpc|grpc-encoding|gzip")
   // The trailers reuse the first block's table entries.
@@ -57,7 +58,7 @@ fn test_a_grpc_answer_from_gos_encoder_decodes() {
 }
 
 fn test_a_small_table_evicts_its_oldest_entries() {
-  let d = decode(observe.hpack(), vector("small"))
+  let d = decode(hpack_tables.hpack(), vector("small"))
   assert(d.ok)
   assert_eq(d.headers.len(), 12)
   for i in 0..6 {
@@ -69,7 +70,7 @@ fn test_a_small_table_evicts_its_oldest_entries() {
 }
 
 fn test_300_random_headers_decode_exactly() {
-  let d = decode(observe.hpack(), vector("random"))
+  let d = decode(hpack_tables.hpack(), vector("random"))
   assert(d.ok)
   let want = (vector("random-want").to_string() ?? "").split("\n")
   assert_eq(d.headers.len(), 600)
@@ -79,7 +80,7 @@ fn test_300_random_headers_decode_exactly() {
 }
 
 fn test_huffman_decodes_every_byte() {
-  let out = observe.huffman().huffman_decode(vector("allbytes")) ?? panic("not decoded")
+  let out = hpack_tables.huffman().huffman_decode(vector("allbytes")) ?? panic("not decoded")
   assert_eq(out.len(), 256)
   for b in 0..256 {
     assert_eq(out.byte(b), b)
@@ -87,7 +88,7 @@ fn test_huffman_decodes_every_byte() {
 }
 
 fn test_bad_huffman_is_refused() {
-  let h = observe.huffman()
+  let h = hpack_tables.huffman()
   // "0" is 00000: the 3 bits left must be ones.
   assert(gone(h.huffman_decode(bytes("00"))))
   assert_eq((h.huffman_decode(bytes("07")) ?? panic("x")).to_string() ?? "", "0")
@@ -112,17 +113,17 @@ fn gone(b: Bytes?) -> Bool {
 }
 
 fn test_integers_and_strings_read_as_hpack_writes_them() {
-  assert_eq(observe.hp_int(10, 5, 0).hex(), "0a")
-  assert_eq(observe.hp_int(1337, 5, 0).hex(), "1f9a0a")
-  assert_eq(observe.hp_int(42, 8, 0).hex(), "2a")
-  let r = observe.hp_read_int(bytes("1f9a0a"), 0, 5)
+  assert_eq(over_grpc.hp_int(10, 5, 0).hex(), "0a")
+  assert_eq(over_grpc.hp_int(1337, 5, 0).hex(), "1f9a0a")
+  assert_eq(over_grpc.hp_int(42, 8, 0).hex(), "2a")
+  let r = hpack_tables.hp_read_int(bytes("1f9a0a"), 0, 5)
   assert_eq(r.value, 1337)
   assert_eq(r.next, 3)
-  assert_eq(observe.hp_read_int(bytes(""), 0, 5).next, -1)
-  assert_eq(observe.hp_read_int(bytes("1f9a"), 0, 5).next, -1)
-  assert_eq(observe.hp_read_int(bytes("1fffffffffffffffffff"), 0, 5).next, -1)
-  let h = observe.huffman()
-  assert_eq(h.hp_read_str(observe.hp_str("Montréal"), 0).text, "Montréal")
+  assert_eq(hpack_tables.hp_read_int(bytes(""), 0, 5).next, -1)
+  assert_eq(hpack_tables.hp_read_int(bytes("1f9a"), 0, 5).next, -1)
+  assert_eq(hpack_tables.hp_read_int(bytes("1fffffffffffffffffff"), 0, 5).next, -1)
+  let h = hpack_tables.huffman()
+  assert_eq(h.hp_read_str(over_grpc.hp_str("Montréal"), 0).text, "Montréal")
   assert_eq(h.hp_read_str(bytes(""), 0).next, -1)
   assert_eq(h.hp_read_str(bytes("05616263"), 0).next, -1)
   // Bytes that aren't UTF-8, and Huffman that isn't valid.
@@ -131,7 +132,7 @@ fn test_integers_and_strings_read_as_hpack_writes_them() {
 }
 
 fn test_broken_blocks_are_refused() {
-  let t = observe.hpack()
+  let t = hpack_tables.hpack()
   // An index past both tables; a literal naming one; a table bigger than
   // allowed; a size update cut short; a literal's name or value cut short.
   for block in ["be", "7e0161", "3fe21f", "3f", "4005", "400161", "1f", "0f"] {
@@ -155,8 +156,8 @@ fn test_our_headers_read_back() {
   o.protocol = observe.Grpc
   o.compression = observe.Gzip
   o.headers = ["X-API-Key", "secret"]
-  let t = observe.target_of("https://collector.example.com:4317", o) ?? panic("target")
-  let d = decode(observe.hpack(), t.grpc_headers())
+  let t = exporter.target_of("https://collector.example.com:4317", o) ?? panic("target")
+  let d = decode(hpack_tables.hpack(), t.grpc_headers())
   assert(d.ok)
   let h = joined(d.headers)
   assert(h.starts_with(":method|POST|:scheme|https|:path|/opentelemetry.proto.collector.trace.v1.TraceService/Export|:authority|collector.example.com:4317|content-type|application/grpc|te|trailers|"))
@@ -164,27 +165,27 @@ fn test_our_headers_read_back() {
   assert(h.contains("|grpc-encoding|gzip|"))
   assert(h.ends_with("|x-api-key|secret"))
   o.compression = observe.NoCompression
-  let plain = observe.target_of("http://collector:4317", o) ?? panic("target")
-  let p = joined(decode(observe.hpack(), plain.grpc_headers()).headers)
+  let plain = exporter.target_of("http://collector:4317", o) ?? panic("target")
+  let p = joined(decode(hpack_tables.hpack(), plain.grpc_headers()).headers)
   assert(p.contains(":scheme|http|"))
   assert(not p.contains("grpc-encoding"))
   // A huge timeout is capped at gRPC's 8 digits.
   o.timeout_ms = 1000000000
-  let long = observe.target_of("http://collector:4317", o) ?? panic("target")
-  assert(joined(decode(observe.hpack(), long.grpc_headers()).headers).contains("|grpc-timeout|99999999m|"))
+  let long = exporter.target_of("http://collector:4317", o) ?? panic("target")
+  assert(joined(decode(hpack_tables.hpack(), long.grpc_headers()).headers).contains("|grpc-timeout|99999999m|"))
 }
 
 // ---------------------------------------------------------------- scripted conversations
 
 fn frame(kind: Int, flags: Int, stream: Int, payload: Bytes) -> Bytes {
-  observe.h2_frame(kind, flags, stream, payload)
+  over_grpc.h2_frame(kind, flags, stream, payload)
 }
 
 fn block(pairs: List[String]) -> Bytes {
   var out = "".to_bytes()
   var i = 0
   while i + 1 < pairs.len() {
-    out = out + observe.hp_new(pairs[i], pairs[i + 1])
+    out = out + over_grpc.hp_new(pairs[i], pairs[i + 1])
     i += 2
   }
   out
@@ -197,14 +198,14 @@ fn headers(pairs: List[String], end: Bool) -> Bytes {
 }
 
 fn message(body: Bytes) -> Bytes {
-  observe.pb_list([0]) + observe.be32(body.len()) + body
+  protobuf_wire.pb_list([0]) + over_grpc.be32(body.len()) + body
 }
 
-fn target(compression: observe.Compression) -> observe.Target {
+fn target(compression: observe.Compression) -> exporter.Target {
   var o = observe.options("orders")
   o.protocol = observe.Grpc
   o.compression = compression
-  observe.target_of("http://127.0.0.1:4317", o) ?? panic("target")
+  exporter.target_of("http://127.0.0.1:4317", o) ?? panic("target")
 }
 
 /*
@@ -212,7 +213,7 @@ fn target(compression: observe.Compression) -> observe.Target {
   reads find nothing. Writes go to `sent`; after `writes` of them, they
   fail (-1: never).
 */
-fn call(body: Bytes, script: List[Bytes], writes: Int, sent: Channel[Bytes]) -> observe.Answer {
+fn call(body: Bytes, script: List[Bytes], writes: Int, sent: Channel[Bytes]) -> over_http.Answer {
   let reads: Channel[Bytes] = channel(script.len() + 1)
   for s in script {
     reads.send(s)
@@ -261,11 +262,11 @@ fn everything(sent: Channel[Bytes]) -> Bytes {
 
 fn test_a_call_that_succeeds() {
   let sent: Channel[Bytes] = channel(1000)
-  let partial = observe.pb_message(1, observe.pb_uint(1, 2))
+  let partial = protobuf_wire.pb_message(1, protobuf_wire.pb_uint(1, 2))
   let a = call("request".to_bytes(), ok_answer(frame(0, 0, 1, message(partial))), -1, sent)
   assert_eq(a.code, 200)
   assert_eq(a.why, "")
-  assert_eq(observe.rejected_of_proto(a.body), 2)
+  assert_eq(protobuf_wire.rejected_of_proto(a.body), 2)
   let out = everything(sent)
   // The preface, our settings, the headers, the message ending the stream.
   assert_eq(out.slice(0, 24).to_string() ?? "", "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
@@ -282,10 +283,10 @@ fn test_settings_pings_and_flow_control_are_followed() {
   while big.len() < 70000 {
     big = big + "Montreal, Quebec, Laval, Gatineau. ".to_bytes()
   }
-  let settings = frame(4, 0, 0, observe.pb_list([0, 4, 0, 0, 234, 96, 0, 5, 0, 0, 64, 0, 0, 99, 0, 0, 0, 1]))
+  let settings = frame(4, 0, 0, protobuf_wire.pb_list([0, 4, 0, 0, 234, 96, 0, 5, 0, 0, 64, 0, 0, 99, 0, 0, 0, 1]))
   let ping = frame(6, 0, 0, bytes("0102030405060708"))
   let ping_ack = frame(6, 1, 0, bytes("0102030405060708"))
-  let open = frame(8, 0, 0, observe.be32(100000)) + frame(8, 0, 1, observe.be32(100000)) + frame(8, 0, 3, observe.be32(5))
+  let open = frame(8, 0, 0, over_grpc.be32(100000)) + frame(8, 0, 1, over_grpc.be32(100000)) + frame(8, 0, 3, over_grpc.be32(5))
   let script = [settings, frame(4, 1, 0, "".to_bytes()), ping, ping_ack, open, chunks(ok_answer(frame(0, 0, 1, message("".to_bytes()))))]
   let a = call(big, script, -1, sent)
   assert_eq(a.code, 200)
@@ -316,14 +317,14 @@ fn test_padding_priority_and_continuation_are_read() {
   // unknown types skipped.
   let first = block([":status", "200"])
   let rest = block(["grpc-status", "0"])
-  let padded_headers = frame(1, 8 + 32, 1, observe.pb_list([2]) + bytes("0000000010") + first + bytes("0000"))
+  let padded_headers = frame(1, 8 + 32, 1, protobuf_wire.pb_list([2]) + bytes("0000000010") + first + bytes("0000"))
   let trailers = frame(1, 1, 1, rest.slice(0, 3)) + frame(9, 4, 1, rest.slice(3, rest.len()))
-  let reply = observe.pb_message(1, observe.pb_uint(1, 4))
-  let padded_data = frame(0, 8, 1, observe.pb_list([3]) + message(reply) + bytes("000000"))
+  let reply = protobuf_wire.pb_message(1, protobuf_wire.pb_uint(1, 4))
+  let padded_data = frame(0, 8, 1, protobuf_wire.pb_list([3]) + message(reply) + bytes("000000"))
   let noise = frame(0, 0, 3, bytes("ff")) + frame(200, 0, 0, bytes("ff")) + frame(8, 0, 0, bytes("00"))
   let a = call("x".to_bytes(), [padded_headers, noise, padded_data, trailers], -1, sent)
   assert_eq(a.code, 200)
-  assert_eq(observe.rejected_of_proto(a.body), 4)
+  assert_eq(protobuf_wire.rejected_of_proto(a.body), 4)
 }
 
 fn test_grpc_errors_are_named_and_sorted_for_retries() {
@@ -336,24 +337,24 @@ fn test_grpc_errors_are_named_and_sorted_for_retries() {
   assert_eq(bad.why, "gRPC INVALID_ARGUMENT")
   assert(not bad.retryable())
   for code in [1, 4, 10, 11, 14, 15] {
-    assert(observe.grpc_retryable(1000 + code, -1))
+    assert(over_grpc.grpc_retryable(1000 + code, -1))
   }
   for code in [2, 3, 5, 6, 7, 8, 9, 12, 13, 16] {
-    assert(not observe.grpc_retryable(1000 + code, -1))
+    assert(not over_grpc.grpc_retryable(1000 + code, -1))
   }
-  assert_eq(observe.grpc_code_name(16), "UNAUTHENTICATED")
-  assert_eq(observe.grpc_code_name(99), "99")
-  assert_eq(observe.grpc_code_name(-1), "-1")
+  assert_eq(over_grpc.grpc_code_name(16), "UNAUTHENTICATED")
+  assert_eq(over_grpc.grpc_code_name(99), "99")
+  assert_eq(over_grpc.grpc_code_name(-1), "-1")
 }
 
 // google.rpc.Status { details: [Any { type_url, value: RetryInfo }] },
 // base64 without padding, as grpc-status-details-bin is sent.
 fn retry_details(seconds: Int, nanos: Int) -> String {
-  let duration = observe.pb_uint(1, seconds) + observe.pb_uint(2, nanos)
-  let info = observe.pb_message(1, duration)
-  let other = observe.pb_message(3, observe.pb_string(1, "type.googleapis.com/google.rpc.ErrorInfo"))
-  let any = observe.pb_message(3, observe.pb_string(1, "type.googleapis.com/google.rpc.RetryInfo") + observe.pb_message(2, info))
-  let status = observe.pb_uint(1, 8) + other + any
+  let duration = protobuf_wire.pb_uint(1, seconds) + protobuf_wire.pb_uint(2, nanos)
+  let info = protobuf_wire.pb_message(1, duration)
+  let other = protobuf_wire.pb_message(3, protobuf_wire.pb_string(1, "type.googleapis.com/google.rpc.ErrorInfo"))
+  let any = protobuf_wire.pb_message(3, protobuf_wire.pb_string(1, "type.googleapis.com/google.rpc.RetryInfo") + protobuf_wire.pb_message(2, info))
+  let status = protobuf_wire.pb_uint(1, 8) + other + any
   var text = base64.encode(status)
   while text.ends_with("=") {
     text = text.slice(0, text.len() - 1)
@@ -370,11 +371,11 @@ fn test_resource_exhausted_is_retried_only_when_the_server_says_when() {
   let untold = call("x".to_bytes(), [headers([":status", "200", "grpc-status", "8"], true)], -1, sent)
   assert_eq(untold.retry_after_ms, -1)
   assert(not untold.retryable())
-  assert_eq(observe.retry_info("not base64!"), -1)
-  assert_eq(observe.retry_info(""), -1)
+  assert_eq(over_grpc.retry_info("not base64!"), -1)
+  assert_eq(over_grpc.retry_info(""), -1)
   // A RetryInfo with no delay: retry at once.
-  let empty = observe.pb_message(3, observe.pb_string(1, "type.googleapis.com/google.rpc.RetryInfo"))
-  assert_eq(observe.retry_info(base64.encode(empty)), 0)
+  let empty = protobuf_wire.pb_message(3, protobuf_wire.pb_string(1, "type.googleapis.com/google.rpc.RetryInfo"))
+  assert_eq(over_grpc.retry_info(base64.encode(empty)), 0)
 }
 
 fn test_answers_that_arent_grpcs() {
@@ -397,24 +398,24 @@ fn test_answers_that_arent_grpcs() {
 
 fn test_a_gzipped_answer_is_unpacked() {
   let sent: Channel[Bytes] = channel(1000)
-  let reply = observe.pb_message(1, observe.pb_uint(1, 6))
+  let reply = protobuf_wire.pb_message(1, protobuf_wire.pb_uint(1, 6))
   let packed = gzip.compress(reply)
-  let data = frame(0, 0, 1, observe.pb_list([1]) + observe.be32(packed.len()) + packed)
+  let data = frame(0, 0, 1, protobuf_wire.pb_list([1]) + over_grpc.be32(packed.len()) + packed)
   let a = call("x".to_bytes(), ok_answer(data), -1, sent)
-  assert_eq(observe.rejected_of_proto(a.body), 6)
+  assert_eq(protobuf_wire.rejected_of_proto(a.body), 6)
   // Marked gzip but not gzip: no partial success to read.
-  let fake = frame(0, 0, 1, observe.pb_list([1]) + observe.be32(3) + "abc".to_bytes())
+  let fake = frame(0, 0, 1, protobuf_wire.pb_list([1]) + over_grpc.be32(3) + "abc".to_bytes())
   assert_eq(call("x".to_bytes(), ok_answer(fake), -1, sent).body.len(), 0)
 }
 
 fn test_resets_goaway_and_broken_frames_mean_no_answer() {
   let sent: Channel[Bytes] = channel(1000)
   let none_cases = [
-    frame(3, 0, 1, observe.be32(7)),
-    frame(7, 0, 0, observe.be32(0) + observe.be32(0)),
+    frame(3, 0, 1, over_grpc.be32(7)),
+    frame(7, 0, 0, over_grpc.be32(0) + over_grpc.be32(0)),
     frame(7, 0, 0, bytes("00")),
     // Padding longer than the frame; a priority with too few bytes.
-    frame(1, 8, 1, observe.pb_list([9]) + bytes("00")),
+    frame(1, 8, 1, protobuf_wire.pb_list([9]) + bytes("00")),
     frame(1, 8, 1, "".to_bytes()),
     frame(1, 32 + 4, 1, bytes("0000")),
     // A header block HPACK can't read.
@@ -429,7 +430,7 @@ fn test_resets_goaway_and_broken_frames_mean_no_answer() {
     assert_eq(a.why, "no answer")
   }
   // A goaway after our stream: the call still finishes.
-  let later = frame(7, 0, 0, observe.be32(1) + observe.be32(0))
+  let later = frame(7, 0, 0, over_grpc.be32(1) + over_grpc.be32(0))
   assert_eq(call("x".to_bytes(), [later, chunks(ok_answer("".to_bytes()))], -1, sent).code, 200)
 }
 
@@ -451,7 +452,7 @@ fn test_the_deadline_ends_a_call() {
     "".to_bytes()
   }, time.now_ms() + 20)
   assert_eq(a.why, "no answer")
-  assert(gone(observe.fill("".to_bytes(), 1, fn(ms: Int) -> Bytes? {
+  assert(gone(over_grpc.fill("".to_bytes(), 1, fn(ms: Int) -> Bytes? {
     none
   }, time.now_ms() - 1)))
 }
@@ -460,7 +461,7 @@ fn test_no_collector_means_no_connection() {
   var o = observe.options("orders")
   o.protocol = observe.Grpc
   o.timeout_ms = 500
-  let t = observe.target_of("http://127.0.0.1:30399", o) ?? panic("target")
+  let t = exporter.target_of("http://127.0.0.1:30399", o) ?? panic("target")
   assert_eq(t.grpc_post("x".to_bytes()).why, "can't connect")
 }
 
@@ -559,12 +560,12 @@ fn h2_tls_collector(port: Int, alpn: Bool, got: Channel[Bytes], ready: Channel[B
   }
 }
 
-fn tls_target(port: Int) -> observe.Target {
+fn tls_target(port: Int) -> exporter.Target {
   var o = observe.options("orders")
   o.protocol = observe.Grpc
   o.ca_file = "tests/data/ca.pem"
   o.timeout_ms = 2000
-  observe.target_of("https://localhost:{port}", o) ?? panic("target")
+  exporter.target_of("https://localhost:{port}", o) ?? panic("target")
 }
 
 fn test_grpc_goes_over_tls_with_alpn() {

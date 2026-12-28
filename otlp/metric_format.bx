@@ -1,0 +1,228 @@
+/*
+  Metrics as OTLP writes them, in protobuf and in JSON.
+*/
+
+import json
+import metrics.native_histograms.{sort_ints}
+import metrics.otlp_points.{OtlpMetric, OtlpPoint}
+import metrics.protobuf_format.{pb_double, pb_sint}
+import otlp.attribute_format.{attributes_json, limit_attrs, pb_attrs}
+import otlp.options.{Options}
+import otlp.protobuf_wire.{float_bits, pb_empty, pb_fixed64, pb_le, pb_message, pb_string, pb_uint, pb_varint}
+import traces.attributes.{Attribute, text}
+
+// Native buckets as OTLP's: one count per index from the first to the
+// last, empty ones included, less what `before` had.
+type Dense {
+  offset: Int
+  counts: List[Int]
+}
+
+extend Options {
+  /*
+    The metrics as OTLP's protobuf (ExportMetricsServiceRequest): field
+    numbers from opentelemetry/proto/metrics/v1/metrics.proto.
+  */
+  fn metrics_proto_otlp(self, metrics: List[OtlpMetric]) -> Bytes {
+    let resource = pb_message(1, pb_attrs(1, limit_attrs(self.resource_of(), -1).kept, -1))
+    let scope = pb_message(1, pb_string(1, "observe") + pb_string(2, "0.1.0"))
+    var all = pb_empty()
+    for m in metrics {
+      var points = pb_empty()
+      for p in m.points {
+        points = points + pb_message(1, point_proto(m.data, p))
+      }
+      let temporality = if m.temporality > 0 { pb_uint(2, m.temporality) } else { pb_empty() }
+      let data = match m.data {
+        "sum" -> pb_message(7, points + temporality + pb_uint(3, if m.monotonic { 1 } else { 0 }))
+        "histogram" -> pb_message(9, points + temporality)
+        "exponential_histogram" -> pb_message(10, points + temporality)
+        "summary" -> pb_message(11, points)
+        _ -> pb_message(5, points)
+      }
+      all = all + pb_message(2, pb_string(1, m.name) + pb_string(2, m.description) + pb_string(3, m.unit) + data)
+    }
+    pb_message(1, resource + pb_message(2, scope + all))
+  }
+
+  // The same, as OTLP's JSON.
+  fn metrics_json(self, metrics: List[OtlpMetric]) -> String {
+    let resource = attributes_json(self.resource_of(), -1, -1)
+    var all = ""
+    for m in metrics {
+      var points = ""
+      for p in m.points {
+        points = points + (if points == "" { "" } else { "," }) + point_json(m.data, p)
+      }
+      let key = match m.data {
+        "exponential_histogram" -> "exponentialHistogram"
+        _ -> m.data
+      }
+      var data = '{"dataPoints":[' + points + "]"
+      if m.temporality > 0 {
+        data = data + ',"aggregationTemporality":' + "{m.temporality}"
+      }
+      if m.data == "sum" {
+        data = data + ',"isMonotonic":' + (if m.monotonic { "true" } else { "false" })
+      }
+      let one = '{"name":' + json.encode(m.name) + ',"description":' + json.encode(m.description) + ',"unit":' + json.encode(m.unit) + ',"' + key + '":' + data + "}}"
+      all = all + (if all == "" { "" } else { "," }) + one
+    }
+    '{"resourceMetrics":[{"resource":{"attributes":[' + resource.json + ']},"scopeMetrics":[{"scope":{"name":"observe","version":"0.1.0"},"metrics":[' + all + ']}]}]}'
+  }
+}
+
+fn dense(m: Map[Int, Int], before: Map[Int, Int]) -> Dense {
+  let keys = sort_ints(m.keys())
+  if keys.len() == 0 {
+    return Dense(0, [])
+  }
+  var counts: List[Int] = []
+  var k = keys[0]
+  while k <= keys[keys.len() - 1] {
+    counts.push((m[k] ?? 0) - (before[k] ?? 0))
+    k += 1
+  }
+  Dense(keys[0] - 1, counts)
+}
+
+/*
+  A point, as Go's protobuf library writes it: fields in the order of
+  their numbers, and a oneof (the value of a gauge or sum) after all the
+  others. A field holding 0 (or an empty list) is left out, except a
+  oneof's value and a histogram's sum, which is optional: those are always
+  written.
+*/
+private fn point_proto(data: String, p: OtlpPoint) -> Bytes {
+  let attrs = labels_as_attrs(p.labels)
+  let times = pb_fixed64_set(2, p.start_ns) + pb_fixed64_set(3, p.time_ns)
+  var exemplars = pb_empty()
+  for ex in p.exemplars {
+    exemplars = exemplars + pb_message(if data == "histogram" { 8 } else if data == "exponential_histogram" { 11 } else { 5 }, ex.otlp_exemplar_proto())
+  }
+  match data {
+    "histogram" -> {
+      var counts = pb_empty()
+      for c in p.counts {
+        counts = counts + pb_le(c, 8)
+      }
+      var bounds = pb_empty()
+      for b in p.bounds {
+        bounds = bounds + pb_le(float_bits(b), 8)
+      }
+      times + pb_fixed64_set(4, p.count) + pb_double(5, p.sum) + pb_packed(6, counts) + pb_packed(7, bounds) + exemplars + pb_attrs(9, attrs, -1)
+    }
+    "exponential_histogram" -> {
+      pb_attrs(1, attrs, -1) + times + pb_fixed64_set(4, p.count) + pb_double(5, p.sum) + pb_sint_set(6, p.scale) + pb_fixed64_set(7, p.zero_count) + pb_message(8, buckets_proto(p.positive_offset, p.positive)) + pb_message(9, buckets_proto(p.negative_offset, p.negative)) + exemplars + pb_double_set(14, p.zero_threshold)
+    }
+    "summary" -> {
+      var quantiles = pb_empty()
+      var i = 0
+      while i < p.quantiles.len() {
+        quantiles = quantiles + pb_message(6, pb_double_set(1, p.quantiles[i]) + pb_double_set(2, p.values[i]))
+        i += 1
+      }
+      times + pb_fixed64_set(4, p.count) + pb_double_set(5, p.sum) + quantiles + pb_attrs(7, attrs, -1)
+    }
+    _ -> times + exemplars + pb_attrs(7, attrs, -1) + pb_double(4, p.value)
+  }
+}
+
+private fn buckets_proto(offset: Int, counts: List[Int]) -> Bytes {
+  var packed = pb_empty()
+  for c in counts {
+    packed = packed + pb_varint(c)
+  }
+  pb_sint_set(1, offset) + pb_packed(2, packed)
+}
+
+// proto3's rule for a plain field: written only when it isn't 0.
+fn pb_fixed64_set(field: Int, n: Int) -> Bytes {
+  if n == 0 { pb_empty() } else { pb_fixed64(field, n) }
+}
+
+private fn pb_double_set(field: Int, x: Float) -> Bytes {
+  // Only +0.0 is left out: -0.0 has other bits, and proto3 writes it.
+  if float_bits(x) == 0 { pb_empty() } else { pb_double(field, x) }
+}
+
+private fn pb_sint_set(field: Int, n: Int) -> Bytes {
+  if n == 0 { pb_empty() } else { pb_sint(field, n) }
+}
+
+// A packed repeated field: left out when the list is empty.
+private fn pb_packed(field: Int, data: Bytes) -> Bytes {
+  if data.len() == 0 { pb_empty() } else { pb_message(field, data) }
+}
+
+private fn labels_as_attrs(labels: List[String]) -> List[Attribute] {
+  var out: List[Attribute] = []
+  var i = 0
+  while i + 1 < labels.len() {
+    out.push(text(labels[i], labels[i + 1]))
+    i += 2
+  }
+  out
+}
+
+private fn point_json(data: String, p: OtlpPoint) -> String {
+  var out = '{"attributes":[' + attributes_json(labels_as_attrs(p.labels), -1, -1).json + '],"startTimeUnixNano":"' + "{p.start_ns}" + '","timeUnixNano":"' + "{p.time_ns}" + '"'
+  match data {
+    "histogram" -> {
+      out = out + ',"count":"' + "{p.count}" + '","sum":' + double_json(p.sum) + ',"bucketCounts":[' + ints_json(p.counts) + '],"explicitBounds":[' + doubles_json(p.bounds) + "]"
+    }
+    "exponential_histogram" -> {
+      out = out + ',"count":"' + "{p.count}" + '","sum":' + double_json(p.sum) + ',"scale":' + "{p.scale}" + ',"zeroCount":"' + "{p.zero_count}" + '"'
+      out = out + ',"positive":{"offset":' + "{p.positive_offset}" + ',"bucketCounts":[' + ints_json(p.positive) + ']},"negative":{"offset":' + "{p.negative_offset}" + ',"bucketCounts":[' + ints_json(p.negative) + ']},"zeroThreshold":' + double_json(p.zero_threshold)
+    }
+    "summary" -> {
+      var q = ""
+      var i = 0
+      while i < p.quantiles.len() {
+        q = q + (if q == "" { "" } else { "," }) + '{"quantile":' + double_json(p.quantiles[i]) + ',"value":' + double_json(p.values[i]) + "}"
+        i += 1
+      }
+      out = out + ',"count":"' + "{p.count}" + '","sum":' + double_json(p.sum) + ',"quantileValues":[' + q + "]"
+    }
+    _ -> out = out + ',"asDouble":' + double_json(p.value)
+  }
+  if p.exemplars.len() > 0 {
+    var e = ""
+    for ex in p.exemplars {
+      e = e + (if e == "" { "" } else { "," }) + '{"timeUnixNano":"' + "{ex.at_ms * 1000000}" + '","asDouble":' + double_json(ex.value) + ',"spanId":"' + ex.span_id + '","traceId":"' + ex.trace_id + '"}'
+    }
+    out = out + ',"exemplars":[' + e + "]"
+  }
+  out + "}"
+}
+
+// A double in OTLP's JSON: infinity and NaN as text.
+private fn double_json(x: Float) -> String {
+  if x.is_nan() {
+    return '"NaN"'
+  }
+  if x > 1.7976931348623157e308 {
+    return '"Infinity"'
+  }
+  if x < -1.7976931348623157e308 {
+    return '"-Infinity"'
+  }
+  "{x}"
+}
+
+private fn doubles_json(xs: List[Float]) -> String {
+  var out: List[String] = []
+  for x in xs {
+    out.push(double_json(x))
+  }
+  out.join(",")
+}
+
+// 64-bit counts, as OTLP's JSON writes them: as text.
+private fn ints_json(xs: List[Int]) -> String {
+  var out: List[String] = []
+  for x in xs {
+    out.push('"' + "{x}" + '"')
+  }
+  out.join(",")
+}

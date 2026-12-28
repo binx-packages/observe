@@ -1,0 +1,64 @@
+/*
+  Sampling: which traces are sent.
+*/
+
+import process
+import traces.context.{key_ratio, key_sampler}
+import traces.spans.{keep}
+
+/*
+  Keeps only this share of new traces (0.0 to 1.0; 1.0, every one, is the
+  default): `observe.sample(0.1)` keeps one in ten. A trace that comes in
+  with a request keeps the caller's choice. Like trace_to, call it in
+  `main` before starting other processes: processes inherit it.
+*/
+fn sample(ratio: Float) {
+  sampler(ParentBasedTraceIdRatio, ratio)
+}
+
+// Which traces are kept, with OpenTelemetry's names (OTEL_TRACES_SAMPLER).
+enum Sampler {
+  // Every trace, or none, whatever the caller chose.
+  AlwaysOn = "always_on"
+  AlwaysOff = "always_off"
+  // A share of them, whatever the caller chose.
+  TraceIdRatio = "traceidratio"
+  // The caller's choice, and every new trace: the default.
+  ParentBasedAlwaysOn = "parentbased_always_on"
+  // The caller's choice, and no new trace.
+  ParentBasedAlwaysOff = "parentbased_always_off"
+  // The caller's choice, and a share of new traces.
+  ParentBasedTraceIdRatio = "parentbased_traceidratio"
+}
+
+/*
+  Chooses how traces are sampled; `ratio` is the share the two *Ratio ones
+  keep (0.0 to 1.0). The decision comes from the trace id, so every service
+  decides the same way.
+*/
+fn sampler(which: Sampler, ratio: Float) {
+  process.put(key_sampler(), which.text())
+  process.put(key_ratio(), "{ratio}")
+}
+
+/*
+  Should a span be kept? `parent` is the parent's choice (none for a new
+  trace, or a caller that left it open, as B3 can).
+*/
+fn decide(trace_id: String, parent: Bool?) -> Bool {
+  let name = process.get(key_sampler()) ?? "parentbased_always_on"
+  if name.starts_with("parentbased_") {
+    match parent {
+      some(p) -> return p
+      none -> {}
+    }
+  }
+  let root = name.replace("parentbased_", "")
+  if root == "always_on" {
+    return true
+  }
+  if root == "always_off" {
+    return false
+  }
+  keep(trace_id)
+}

@@ -1,0 +1,72 @@
+/*
+  Metrics of the program itself: memory, processes, CPU.
+*/
+
+import os
+import process
+import metrics.names.{label_text}
+import metrics.protobuf_format.{family_head, label_pairs_proto, simple_value}
+import metrics.text_format.{head_lines, value_text}
+import otlp.protobuf_wire.{pb_message}
+
+// One of the program's own metrics.
+type Plain {
+  name: String
+  help: String
+  kind: String
+  labels: List[String]
+  value: Float
+
+  // One metric with one value, in a text format.
+  fn plain_text(self, open: Bool) -> String {
+    let counter = open and self.kind == "counter"
+    let family = if counter and self.name.ends_with("_total") { self.name.slice(0, self.name.len() - 6) } else { self.name }
+    let sample = if counter { "{family}_total" } else { self.name }
+    head_lines(family, self.help, self.kind, open) + "{sample}{label_text(self.labels, "")} {value_text(self.value, open)}\n"
+  }
+
+  fn plain_proto(self) -> Bytes {
+    family_head(self.name, self.help, self.kind) + pb_message(4, label_pairs_proto(self.labels) + simple_value(self.kind, self.value))
+  }
+}
+
+/*
+  The program's own metrics: its processes, from process.stats(), and the
+  operating system's view of it, from os.usage(), named as Go's and
+  Rust's clients name them.
+*/
+fn runtime_list() -> List[Plain] {
+  let s = process.stats()
+  let u = os.usage()
+  var out: List[Plain] = []
+  out.push(Plain("binx_processes", "Processes alive now, main included.", "gauge", [], s.processes.to_float()))
+  out.push(Plain("binx_processes_started_total", "Processes started since the program began.", "counter", [], s.started.to_float()))
+  out.push(Plain("binx_processes_crashed_total", "Processes that ended on a panic or a failure nothing handled.", "counter", [], s.crashed.to_float()))
+  out.push(Plain("binx_processes_stopped_total", "Processes stopped by stop, a link or a memory limit.", "counter", [], s.stopped.to_float()))
+  out.push(Plain("binx_processes_ready", "Processes ready to run, waiting for a turn.", "gauge", [], s.ready.to_float()))
+  out.push(Plain("binx_waits", "Waits on the network, files or the clock.", "gauge", [], s.waiting.to_float()))
+  out.push(Plain("binx_workers", "Worker threads: processes that can run at the same time.", "gauge", [], s.workers.to_float()))
+  out.push(Plain("binx_info", "Information about the BinX that built the program.", "gauge", ["version", os.binx_version()], 1.0))
+  out.push(Plain("process_cpu_seconds_total", "Total user and system CPU time spent in seconds.", "counter", [], (u.cpu_user_ns + u.cpu_system_ns).to_float() / 1_000_000_000.0))
+  if u.open_files >= 0 {
+    out.push(Plain("process_open_fds", "Number of open file descriptors.", "gauge", [], u.open_files.to_float()))
+  }
+  if u.max_files >= 0 {
+    out.push(Plain("process_max_fds", "Maximum number of open file descriptors.", "gauge", [], u.max_files.to_float()))
+  }
+  if u.virtual >= 0 {
+    out.push(Plain("process_virtual_memory_bytes", "Virtual memory size in bytes.", "gauge", [], u.virtual.to_float()))
+  }
+  let resident = if u.resident >= 0 { u.resident } else { s.memory }
+  out.push(Plain("process_resident_memory_bytes", "Resident memory size in bytes.", "gauge", [], resident.to_float()))
+  out.push(Plain("process_start_time_seconds", "Start time of the process since unix epoch in seconds.", "gauge", [], u.started_ms.to_float() / 1000.0))
+  out
+}
+
+fn runtime_metrics(open: Bool) -> String {
+  var out = ""
+  for p in runtime_list() {
+    out = out + p.plain_text(open)
+  }
+  out
+}

@@ -5,6 +5,8 @@
 import env
 import http
 import observe
+import otlp.{attribute_format, exporter, options, span_format}
+import traces.{baggage_items, context, propagating, spans}
 
 // ---------------------------------------------------------------- helpers
 
@@ -16,7 +18,7 @@ fn plain(service: String) -> observe.Options {
 }
 
 fn json_of(s: observe.Span, o: observe.Options) -> String {
-  observe.Done(s, s.start_ns + 10, 0, "").span_json(o)
+  span_format.Done(s, s.start_ns + 10, 0, "").span_json(o)
 }
 
 fn missing(v: String?) -> Bool {
@@ -27,7 +29,7 @@ fn missing(v: String?) -> Bool {
 }
 
 fn value(h: List[http.Header], name: String) -> String {
-  observe.header_in(h, name) ?? "(none)"
+  context.header_in(h, name) ?? "(none)"
 }
 
 // ---------------------------------------------------------------- kinds
@@ -105,14 +107,14 @@ fn test_attributes_past_the_limit_are_dropped_and_counted() {
 }
 
 fn test_long_text_is_cut_by_characters_never_in_the_middle_of_one() {
-  assert_eq(observe.cut("Montréal", 5), "Montr")
-  assert_eq(observe.cut("Montréal", 6), "Montré")
-  assert_eq(observe.cut("Montréal", -1), "Montréal")
-  assert_eq(observe.cut("Montréal", 50), "Montréal")
-  assert_eq(observe.cut("été", 1), "é")
-  assert_eq(observe.cut("abc", 0), "")
+  assert_eq(attribute_format.cut("Montréal", 5), "Montr")
+  assert_eq(attribute_format.cut("Montréal", 6), "Montré")
+  assert_eq(attribute_format.cut("Montréal", -1), "Montréal")
+  assert_eq(attribute_format.cut("Montréal", 50), "Montréal")
+  assert_eq(attribute_format.cut("été", 1), "é")
+  assert_eq(attribute_format.cut("abc", 0), "")
   // More bytes than the limit, but not more characters: kept whole.
-  assert_eq(observe.cut("été", 4), "été")
+  assert_eq(attribute_format.cut("été", 4), "été")
   var o = plain("shop")
   o.attr_length = 3
   let s = observe.span("x").attr("city", "Québec").with_attr(observe.texts("l", ["abcdef"])).attr_int("n", 123456)
@@ -211,7 +213,7 @@ fn test_every_kind_of_failure_has_its_name() {
   for n in 0..7 {
     match failing(n) {
       ok(_) -> panic("it fails")
-      err(e) -> assert_eq(observe.kind_name(e.kind), names[n])
+      err(e) -> assert_eq(spans.kind_name(e.kind), names[n])
     }
   }
 }
@@ -263,9 +265,9 @@ fn test_the_oldest_links_are_dropped_past_the_limit() {
 fn test_status_ok_error_and_unset() {
   let s = observe.span("x")
   let o = plain("shop")
-  assert(not observe.Done(s, 1, 0, "").span_json(o).contains("status"))
-  assert(observe.Done(s, 1, 1, "").span_json(o).contains(',"status":{"code":1}}'))
-  assert(observe.Done(s, 1, 2, "declined").span_json(o).contains(',"status":{"code":2,"message":"declined"}}'))
+  assert(not span_format.Done(s, 1, 0, "").span_json(o).contains("status"))
+  assert(span_format.Done(s, 1, 1, "").span_json(o).contains(',"status":{"code":1}}'))
+  assert(span_format.Done(s, 1, 2, "declined").span_json(o).contains(',"status":{"code":2,"message":"declined"}}'))
   s.ok()
 }
 
@@ -391,10 +393,10 @@ fn test_b3_headers_are_written() {
 }
 
 fn test_none_and_unknown_propagators() {
-  observe.propagators(observe.propagators_in("jaeger, TraceContext ,"))
+  observe.propagators(propagating.propagators_in("jaeger, TraceContext ,"))
   let s = observe.span("x")
   assert_eq(observe.headers().len(), 1)
-  observe.propagators(observe.propagators_in("none"))
+  observe.propagators(propagating.propagators_in("none"))
   assert_eq(observe.headers().len(), 0)
   observe.propagators([])
   assert_eq(observe.headers().len(), 0)
@@ -405,7 +407,7 @@ fn test_none_and_unknown_propagators() {
 // ---------------------------------------------------------------- reading B3
 
 fn test_b3_single_headers_are_read() {
-  match observe.parse_b3("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-1-05e3ac9a4f6e3b90") {
+  match propagating.parse_b3("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-1-05e3ac9a4f6e3b90") {
     some(c) -> {
       assert_eq(c.trace_id, "80f198ee56343ba864fe8b2a57d3eff7")
       assert_eq(c.span_id, "e457b5a2e4d86bd1")
@@ -413,23 +415,23 @@ fn test_b3_single_headers_are_read() {
     }
     none -> panic("should be read")
   }
-  match observe.parse_b3("64fe8b2a57d3eff7-e457b5a2e4d86bd1-d") {
+  match propagating.parse_b3("64fe8b2a57d3eff7-e457b5a2e4d86bd1-d") {
     some(c) -> {
       assert_eq(c.trace_id, "000000000000000064fe8b2a57d3eff7")
       assert_eq(c.sampled, "1")
     }
     none -> panic("a 64-bit trace id should be read")
   }
-  match observe.parse_b3("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-0") {
+  match propagating.parse_b3("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-0") {
     some(c) -> assert_eq(c.sampled, "0")
     none -> panic("should be read")
   }
-  match observe.parse_b3(" 80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1 ") {
+  match propagating.parse_b3(" 80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1 ") {
     some(c) -> assert_eq(c.sampled, "")
     none -> panic("should be read")
   }
   for bad in ["", "0", "1", "d", "80f198ee56343ba864fe8b2a57d3eff7", "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-x", "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-1-zz", "80F198EE56343BA864FE8B2A57D3EFF7-e457b5a2e4d86bd1-1", "00000000000000000000000000000000-e457b5a2e4d86bd1-1", "80f198ee56343ba864fe8b2a57d3eff7-0000000000000000-1", "80f198ee56343ba8-e457b5a2e4d86bd1-1-05e3ac9a4f6e3b90-x", "abc-e457b5a2e4d86bd1"] {
-    match observe.parse_b3(bad) {
+    match propagating.parse_b3(bad) {
       some(_) -> panic("should be refused: {bad}")
       none -> {}
     }
@@ -440,16 +442,16 @@ fn test_b3_multi_headers_are_read() {
   let t = "80f198ee56343ba864fe8b2a57d3eff7"
   let s = "e457b5a2e4d86bd1"
   for pair in [["1", "", "1"], ["true", "", "1"], ["0", "", "0"], ["false", "", "0"], ["", "", ""], ["", "1", "1"], ["0", "1", "1"]] {
-    match observe.parse_b3_multi(t, s, pair[0], pair[1]) {
+    match propagating.parse_b3_multi(t, s, pair[0], pair[1]) {
       some(c) -> assert_eq(c.sampled, pair[2])
       none -> panic("should be read: {pair[0]} {pair[1]}")
     }
   }
-  match observe.parse_b3_multi(t, s, "maybe", "") {
+  match propagating.parse_b3_multi(t, s, "maybe", "") {
     some(_) -> panic("an unknown sampled value is refused")
     none -> {}
   }
-  match observe.parse_b3_multi("", s, "1", "") {
+  match propagating.parse_b3_multi("", s, "1", "") {
     some(_) -> panic("no trace id is refused")
     none -> {}
   }
@@ -529,21 +531,21 @@ fn test_bad_baggage_keys_and_sizes_are_refused() {
 }
 
 fn test_baggage_is_read_from_a_header() {
-  match observe.parse_baggage(" tenant = acme ; ttl=60 , city=Montr%C3%A9al,empty=") {
+  match baggage_items.parse_baggage(" tenant = acme ; ttl=60 , city=Montr%C3%A9al,empty=") {
     some(m) -> {
       assert_eq(m.len(), 3)
       assert_eq(m[0], "tenant=acme;ttl=60")
-      assert_eq(observe.member_value(m[1]), "Montréal")
-      assert_eq(observe.member_value(m[2]), "")
+      assert_eq(baggage_items.member_value(m[1]), "Montréal")
+      assert_eq(baggage_items.member_value(m[2]), "")
     }
     none -> panic("should be read")
   }
-  match observe.parse_baggage("") {
+  match baggage_items.parse_baggage("") {
     some(m) -> assert_eq(m.len(), 0)
     none -> panic("empty is fine")
   }
   for bad in ["novalue", "=x", "bad key=x", "k=has space", "k=a\"b", "k=v;", "k=a\\b"] {
-    match observe.parse_baggage(bad) {
+    match baggage_items.parse_baggage(bad) {
       some(_) -> panic("should be refused: {bad}")
       none -> {}
     }
@@ -552,7 +554,7 @@ fn test_baggage_is_read_from_a_header() {
   for i in 0..181 {
     many = many + (if many == "" { "" } else { "," }) + "k{i}=v"
   }
-  match observe.parse_baggage(many) {
+  match baggage_items.parse_baggage(many) {
     some(_) -> panic("181 entries is past the limit")
     none -> {}
   }
@@ -586,14 +588,14 @@ fn test_baggage_outlives_the_spans() {
 
 fn test_percent_encoding_round_trips() {
   for t in ["plain", "a b", "100%", "é,;\\\"", "日本"] {
-    assert_eq(observe.percent_decode(observe.percent_encode(t)), t)
+    assert_eq(baggage_items.percent_decode(baggage_items.percent_encode(t)), t)
   }
-  assert_eq(observe.percent_decode("%4a%4A"), "JJ")
+  assert_eq(baggage_items.percent_decode("%4a%4A"), "JJ")
   // Broken escapes and bytes that aren't text are kept as they came.
-  assert_eq(observe.percent_decode("100%"), "100%")
-  assert_eq(observe.percent_decode("%zz"), "%zz")
-  assert_eq(observe.percent_decode("%FF"), "%FF")
-  assert_eq(observe.hex_digit(71), -1)
+  assert_eq(baggage_items.percent_decode("100%"), "100%")
+  assert_eq(baggage_items.percent_decode("%zz"), "%zz")
+  assert_eq(baggage_items.percent_decode("%FF"), "%FF")
+  assert_eq(baggage_items.hex_digit(71), -1)
 }
 
 // ---------------------------------------------------------------- the resource
@@ -601,7 +603,7 @@ fn test_percent_encoding_round_trips() {
 fn test_the_resource_says_where_the_program_runs() {
   var o = observe.options("shop")
   o.resource = ["host.name", "set-by-me", "region", "qc"]
-  let t = observe.Target(false, "localhost", 4318, "/v1/traces", o, "traces")
+  let t = exporter.Target(false, "localhost", 4318, "/v1/traces", o, "traces")
   let j = t.otlp_json([])
   assert(j.contains('{"key":"service.name","value":{"stringValue":"shop"}}'))
   assert(j.contains('{"key":"process.runtime.name","value":{"stringValue":"binx"}}'))
@@ -614,7 +616,7 @@ fn test_the_resource_says_where_the_program_runs() {
   assert(j.contains('{"key":"region","value":{"stringValue":"qc"}}'))
   o.detect = false
   o.service = ""
-  let plain_json = observe.Target(false, "localhost", 4318, "/v1/traces", o, "traces").otlp_json([])
+  let plain_json = exporter.Target(false, "localhost", 4318, "/v1/traces", o, "traces").otlp_json([])
   assert(plain_json.contains('"stringValue":"unknown_service"}'))
   assert(not plain_json.contains("process.pid"))
 }
@@ -623,8 +625,8 @@ fn test_an_unnamed_service_is_named_after_the_program() {
   let o = observe.options("")
   assert(o.service_name().starts_with("unknown_service:"))
   assert(o.service_name().len() > 16)
-  assert_eq(observe.base_name("/usr/bin/shop"), "shop")
-  assert_eq(observe.base_name("shop"), "shop")
+  assert_eq(options.base_name("/usr/bin/shop"), "shop")
+  assert_eq(options.base_name("shop"), "shop")
 }
 
 // ---------------------------------------------------------------- from the environment
@@ -645,7 +647,7 @@ fn test_limits_sampler_and_propagators_come_from_the_environment() -> ! {
   assert(not s.sampled)
   s.end()
   let c = observe.client_span("call")
-  assert(not missing(observe.header_in(observe.headers(), "b3")))
+  assert(not missing(context.header_in(observe.headers(), "b3")))
   c.end()
   assert(observe.flush())
 }
@@ -659,7 +661,7 @@ fn test_the_options_read_from_the_environment() -> ! {
   env.set("OTEL_LINK_ATTRIBUTE_COUNT_LIMIT", "2")?
   let o = observe.options_from_env()
   assert_eq(o.service, "from attributes")
-  assert_eq(observe.value_of(o.resource, "team") ?? "", "pay,ments")
+  assert_eq(options.value_of(o.resource, "team") ?? "", "pay,ments")
   assert_eq(o.attr_count, 5)
   assert_eq(o.attr_length, 10)
   assert_eq(o.event_count, 3)
@@ -693,6 +695,6 @@ fn test_a_sampler_argument_alone_sets_the_ratio() -> ! {
 }
 
 fn test_the_value_of_a_name_in_pairs() {
-  assert_eq(observe.value_of(["a", "1", "b", "2"], "b") ?? "", "2")
-  assert(missing(observe.value_of(["a"], "a")))
+  assert_eq(options.value_of(["a", "1", "b", "2"], "b") ?? "", "2")
+  assert(missing(options.value_of(["a"], "a")))
 }

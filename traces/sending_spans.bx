@@ -1,0 +1,65 @@
+/*
+  Sending spans to a collector.
+*/
+
+import env
+import otlp.exporter.{target_of}
+import otlp.options.{Options, options, options_from_env, with_traces_path}
+import traces.propagating.{propagators, propagators_in}
+import traces.sampling.{Sampler, sample, sampler}
+
+/*
+  Sends spans to an OpenTelemetry collector (or any OTLP/HTTP endpoint:
+  Jaeger, Grafana Tempo, Honeycomb...), as `service`. `endpoint` is the
+  collector's address, like http://localhost:4318: spans go to its
+  /v1/traces. Call it once, in `main`, before starting other processes.
+  false if the address isn't one.
+*/
+fn trace_to(endpoint: String, service: String) -> Bool {
+  trace_with(endpoint, options(service))
+}
+
+// The same, with your own options (see observe.options).
+fn trace_with(endpoint: String, o: Options) -> Bool {
+  match target_of(endpoint, o) {
+    some(t) -> {
+      t.start_exporter()
+      true
+    }
+    none -> false
+  }
+}
+
+/*
+  The same, from OpenTelemetry's standard environment variables (see the
+  README for the list). false (and no tracing) when no endpoint is set or
+  OTEL_SDK_DISABLED is true.
+*/
+@ignorable
+fn trace_from_env() -> Bool {
+  if (env.get("OTEL_SDK_DISABLED") ?? "").lower() == "true" {
+    return false
+  }
+  let traces = env.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") ?? ""
+  let base = env.get("OTEL_EXPORTER_OTLP_ENDPOINT") ?? ""
+  let endpoint = if traces != "" { traces } else if base != "" { with_traces_path(base) } else { "" }
+  if endpoint == "" {
+    return false
+  }
+  let o = options_from_env()
+  let name = (env.get("OTEL_TRACES_SAMPLER") ?? "").trim().lower()
+  let arg = (env.get("OTEL_TRACES_SAMPLER_ARG") ?? "").trim().to_float() ?? 1.0
+  if name != "" {
+    match Sampler.from(name) {
+      ok(which) -> sampler(which, arg)
+      err(_) -> {}
+    }
+  } else if (env.get("OTEL_TRACES_SAMPLER_ARG") ?? "") != "" {
+    sample(arg)
+  }
+  match env.get("OTEL_PROPAGATORS") {
+    some(list) -> propagators(propagators_in(list))
+    none -> {}
+  }
+  trace_with(endpoint, o)
+}

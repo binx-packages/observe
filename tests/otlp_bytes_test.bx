@@ -7,6 +7,9 @@
 
 import fs
 import observe
+import logs.{logging}
+import metrics.{exemplars, otlp_points}
+import otlp.{exporter, span_format}
 
 // ---------------------------------------------------------------- the reference bytes
 
@@ -57,7 +60,7 @@ fn span_id() -> String {
 fn test_spans_are_written_as_go_writes_them() {
   var o = options()
   o.attr_count = 5
-  let t = observe.Target(false, "localhost", 4318, "/v1/traces", o, "traces")
+  let t = exporter.Target(false, "localhost", 4318, "/v1/traces", o, "traces")
   let server = observe.Span("GET /orders/\{id}", trace_id(), span_id(), "b7ad6b7169203331", true, 2, 1797689225000000000,
     [observe.text("city", "Montréal"), observe.int("items", -4), observe.float("weight", 12.5), observe.bool("gift", true), observe.texts("tags", ["fragile", "express"])],
     [observe.Event("cache miss", 1797689225010000000, [observe.text("cache", "orders")])],
@@ -66,19 +69,19 @@ fn test_spans_are_written_as_go_writes_them() {
   let plain = observe.Span("load order", trace_id(), "1111111111111111", "", false, 1, 1797689225001000000, [], [], [], "", true, false)
   let ok = observe.Span("charge card", trace_id(), "3333333333333333", span_id(), false, 3, 1797689225003000000,
     [observe.int("cents", 4599), observe.int("a", 1), observe.int("b", 2), observe.int("c", 3), observe.int("d", 0), observe.int("e", 5)], [], [], "", true, false)
-  let batch = [observe.Done(server, 1797689225042000000, 2, "card declined"), observe.Done(plain, 1797689225002000000, 0, ""), observe.Done(ok, 1797689225004000000, 1, "")]
+  let batch = [span_format.Done(server, 1797689225042000000, 2, "card declined"), span_format.Done(plain, 1797689225002000000, 0, ""), span_format.Done(ok, 1797689225004000000, 1, "")]
   same("traces", t.otlp_proto(batch).hex())
 }
 
 // ---------------------------------------------------------------- log records
 
 fn test_log_records_are_written_as_go_writes_them() {
-  let t = observe.Target(false, "localhost", 4318, "/v1/logs", options(), "logs")
+  let t = exporter.Target(false, "localhost", 4318, "/v1/logs", options(), "logs")
   let records = [
-    observe.LogRecord(1797689225123000000, 13, "WARN", "card retried", [observe.text("city", "montreal"), observe.int("tries", 2)], trace_id(), span_id(), true),
-    observe.LogRecord(1797689225124000000, 9, "INFO", "order shipped", [], "", "", true),
+    logging.LogRecord(1797689225123000000, 13, "WARN", "card retried", [observe.text("city", "montreal"), observe.int("tries", 2)], trace_id(), span_id(), true),
+    logging.LogRecord(1797689225124000000, 9, "INFO", "order shipped", [], "", "", true),
     // A level by another name, and an empty message.
-    observe.LogRecord(1797689225125000000, 0, "NOTICE", "", [], "", "", true)
+    logging.LogRecord(1797689225125000000, 0, "NOTICE", "", [], "", "", true)
   ]
   same("logs", t.logs_proto(records).hex())
 }
@@ -88,15 +91,15 @@ fn test_log_records_are_written_as_go_writes_them() {
 fn test_metrics_are_written_as_go_writes_them() {
   let start = 1797689225000
   let now = 1797689285000
-  var sum = observe.point(["city", "montreal"], start, now, 3.0)
-  sum.exemplars = [observe.Exemplar(trace_id(), span_id(), 1.0, 1797689226000)]
-  let gauge = observe.point([], start, now, 0.0)
-  var hist = observe.point([], start, now, 0.0)
+  var sum = otlp_points.point(["city", "montreal"], start, now, 3.0)
+  sum.exemplars = [exemplars.Exemplar(trace_id(), span_id(), 1.0, 1797689226000)]
+  let gauge = otlp_points.point([], start, now, 0.0)
+  var hist = otlp_points.point([], start, now, 0.0)
   hist.count = 2
   hist.sum = 2.05
   hist.counts = [1, 0, 1]
   hist.bounds = [0.1, 1.0]
-  var expo = observe.point([], start, now, 0.0)
+  var expo = otlp_points.point([], start, now, 0.0)
   expo.count = 2
   expo.sum = 3.0
   expo.scale = -1
@@ -104,38 +107,38 @@ fn test_metrics_are_written_as_go_writes_them() {
   expo.zero_threshold = 0.001
   expo.positive_offset = -2
   expo.positive = [1, 0, 1]
-  var summary = observe.point([], start, now, 0.0)
+  var summary = otlp_points.point([], start, now, 0.0)
   summary.count = 1
   summary.sum = 0.25
   summary.quantiles = [0.5]
   summary.values = [0.25]
   let metrics = [
-    observe.OtlpMetric("orders", "Orders taken, by city.", "", "sum", true, 2, [sum]),
-    observe.OtlpMetric("queue_depth", "", "", "gauge", false, 0, [gauge]),
-    observe.OtlpMetric("payment_seconds", "", "s", "histogram", false, 1, [hist]),
-    observe.OtlpMetric("upload_bytes", "", "By", "exponential_histogram", false, 2, [expo]),
-    observe.OtlpMetric("lookup_seconds", "", "s", "summary", false, 0, [summary])
+    otlp_points.OtlpMetric("orders", "Orders taken, by city.", "", "sum", true, 2, [sum]),
+    otlp_points.OtlpMetric("queue_depth", "", "", "gauge", false, 0, [gauge]),
+    otlp_points.OtlpMetric("payment_seconds", "", "s", "histogram", false, 1, [hist]),
+    otlp_points.OtlpMetric("upload_bytes", "", "By", "exponential_histogram", false, 2, [expo]),
+    otlp_points.OtlpMetric("lookup_seconds", "", "s", "summary", false, 0, [summary])
   ]
   same("metrics", options().metrics_proto_otlp(metrics).hex())
 }
 
 fn test_zeros_are_left_out_as_go_leaves_them_out() {
   let neg_zero = -0.0
-  var sum = observe.point([], 0, 0, neg_zero)
-  sum.exemplars = [observe.Exemplar(trace_id(), span_id(), 0.0, 0)]
-  var hist = observe.point([], 0, 0, 0.0)
+  var sum = otlp_points.point([], 0, 0, neg_zero)
+  sum.exemplars = [exemplars.Exemplar(trace_id(), span_id(), 0.0, 0)]
+  var hist = otlp_points.point([], 0, 0, 0.0)
   hist.counts = [0]
-  var expo = observe.point([], 0, 0, 0.0)
+  var expo = otlp_points.point([], 0, 0, 0.0)
   expo.negative_offset = 3
   expo.negative = [0, 2]
-  var summary = observe.point([], 0, 0, 0.0)
+  var summary = otlp_points.point([], 0, 0, 0.0)
   summary.quantiles = [0.0, 1.0]
   summary.values = [0.0, neg_zero]
   let metrics = [
-    observe.OtlpMetric("hits", "", "", "sum", false, 1, [sum]),
-    observe.OtlpMetric("waits", "", "", "histogram", false, 2, [hist]),
-    observe.OtlpMetric("sizes", "", "", "exponential_histogram", false, 2, [expo]),
-    observe.OtlpMetric("lookups", "", "", "summary", false, 0, [summary])
+    otlp_points.OtlpMetric("hits", "", "", "sum", false, 1, [sum]),
+    otlp_points.OtlpMetric("waits", "", "", "histogram", false, 2, [hist]),
+    otlp_points.OtlpMetric("sizes", "", "", "exponential_histogram", false, 2, [expo]),
+    otlp_points.OtlpMetric("lookups", "", "", "summary", false, 0, [summary])
   ]
   same("metrics_zeros", options().metrics_proto_otlp(metrics).hex())
 }

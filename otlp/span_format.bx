@@ -1,0 +1,132 @@
+/*
+  Spans as OTLP writes them, in protobuf and in JSON.
+*/
+
+import json
+import otlp.attribute_format.{attributes_json, dropped_json, limit_attrs, pb_attrs}
+import otlp.exporter.{Target, max}
+import otlp.options.{Options}
+import otlp.protobuf_wire.{pb_empty, pb_fixed32, pb_fixed64, pb_id, pb_message, pb_string, pb_uint}
+import traces.spans.{Span}
+
+// A span once it has ended, as the exporter sends it.
+type Done {
+  span: Span
+  end_ns: Int
+  // OpenTelemetry's status: 0 unset, 1 ok, 2 error.
+  status: Int
+  message: String
+
+  fn span_json(self, o: Options) -> String {
+    let s = self.span
+    var out = '{"traceId":"' + s.trace_id + '","spanId":"' + s.span_id + '"'
+    if s.state != "" {
+      out = out + ',"traceState":' + json.encode(s.state)
+    }
+    if s.parent_id != "" {
+      out = out + ',"parentSpanId":"' + s.parent_id + '"'
+    }
+    // Sampled, and whether the parent was remote (OTLP's span flags).
+    out = out + ',"flags":' + "{257 + if s.remote_parent { 512 } else { 0 }}"
+    out = out + ',"name":' + json.encode(s.name) + ',"kind":' + "{s.kind}"
+    out = out + ',"startTimeUnixNano":"' + "{s.start_ns}" + '","endTimeUnixNano":"' + "{self.end_ns}" + '"'
+    let attrs = attributes_json(s.attrs, o.attr_count, o.attr_length)
+    out = out + ',"attributes":[' + attrs.json + "]" + dropped_json("droppedAttributesCount", attrs.dropped)
+    if s.events.len() > 0 {
+      let first = max(0, s.events.len() - o.event_count)
+      var events = ""
+      var i = first
+      while i < s.events.len() {
+        let e = s.events[i]
+        let a = attributes_json(e.attrs, o.event_attr_count, o.attr_length)
+        events = events + (if events == "" { "" } else { "," }) + '{"timeUnixNano":"' + "{e.time_ns}" + '","name":' + json.encode(e.name) + ',"attributes":[' + a.json + "]" + dropped_json("droppedAttributesCount", a.dropped) + "}"
+        i += 1
+      }
+      out = out + ',"events":[' + events + "]" + dropped_json("droppedEventsCount", first)
+    }
+    if s.links.len() > 0 {
+      let first = max(0, s.links.len() - o.link_count)
+      var links = ""
+      var i = first
+      while i < s.links.len() {
+        let l = s.links[i]
+        let a = attributes_json(l.attrs, o.link_attr_count, o.attr_length)
+        let flags = (if l.sampled { 1 } else { 0 }) + 256 + if l.remote { 512 } else { 0 }
+        links = links + (if links == "" { "" } else { "," }) + '{"traceId":"' + l.trace_id + '","spanId":"' + l.span_id + '","flags":' + "{flags}" + ',"attributes":[' + a.json + "]" + dropped_json("droppedAttributesCount", a.dropped) + "}"
+        i += 1
+      }
+      out = out + ',"links":[' + links + "]" + dropped_json("droppedLinksCount", first)
+    }
+    if self.status == 1 {
+      out = out + ',"status":{"code":1}'
+    } else if self.status == 2 {
+      out = out + ',"status":{"code":2,"message":' + json.encode(self.message) + "}"
+    }
+    out + "}"
+  }
+
+  fn span_proto(self, o: Options) -> Bytes {
+    let s = self.span
+    var out = pb_id(1, s.trace_id) + pb_id(2, s.span_id) + pb_string(3, s.state)
+    if s.parent_id != "" {
+      out = out + pb_id(4, s.parent_id)
+    }
+    out = out + pb_string(5, s.name) + pb_uint(6, s.kind) + pb_fixed64(7, s.start_ns) + pb_fixed64(8, self.end_ns)
+    let attrs = limit_attrs(s.attrs, o.attr_count)
+    out = out + pb_attrs(9, attrs.kept, o.attr_length) + pb_uint(10, attrs.dropped)
+    let first_event = max(0, s.events.len() - o.event_count)
+    var i = first_event
+    while i < s.events.len() {
+      let e = s.events[i]
+      let a = limit_attrs(e.attrs, o.event_attr_count)
+      out = out + pb_message(11, pb_fixed64(1, e.time_ns) + pb_string(2, e.name) + pb_attrs(3, a.kept, o.attr_length) + pb_uint(4, a.dropped))
+      i += 1
+    }
+    out = out + pb_uint(12, first_event)
+    let first_link = max(0, s.links.len() - o.link_count)
+    i = first_link
+    while i < s.links.len() {
+      let l = s.links[i]
+      let a = limit_attrs(l.attrs, o.link_attr_count)
+      let flags = (if l.sampled { 1 } else { 0 }) + 256 + if l.remote { 512 } else { 0 }
+      out = out + pb_message(13, pb_id(1, l.trace_id) + pb_id(2, l.span_id) + pb_attrs(4, a.kept, o.attr_length) + pb_uint(5, a.dropped) + pb_fixed32(6, flags))
+      i += 1
+    }
+    out = out + pb_uint(14, first_link)
+    if self.status != 0 {
+      out = out + pb_message(15, pb_string(2, if self.status == 2 { self.message } else { "" }) + pb_uint(3, self.status))
+    }
+    out + pb_fixed32(16, 257 + if s.remote_parent { 512 } else { 0 })
+  }
+}
+
+extend Target {
+  // A batch as OTLP/HTTP's JSON: one resource (the service and where it
+  // runs), one scope (this package), its spans.
+  fn otlp_json(self, batch: List[Done]) -> String {
+    let resource = attributes_json(self.o.resource_of(), -1, -1)
+    var spans = ""
+    for d in batch {
+      if spans != "" {
+        spans = spans + ","
+      }
+      spans = spans + d.span_json(self.o)
+    }
+    '{"resourceSpans":[{"resource":{"attributes":[' + resource.json + ']},"scopeSpans":[{"scope":{"name":"observe","version":"0.1.0"},"spans":[' + spans + ']}]}]}'
+  }
+
+  /*
+    A batch as OTLP's protobuf (ExportTraceServiceRequest), the encoding
+    OpenTelemetry's SDKs send by default: field numbers from
+    opentelemetry/proto/trace/v1/trace.proto and common/v1/common.proto.
+  */
+  fn otlp_proto(self, batch: List[Done]) -> Bytes {
+    let resource = pb_message(1, pb_attrs(1, limit_attrs(self.o.resource_of(), -1).kept, -1))
+    let scope = pb_message(1, pb_string(1, "observe") + pb_string(2, "0.1.0"))
+    var spans = pb_empty()
+    for d in batch {
+      spans = spans + pb_message(2, d.span_proto(self.o))
+    }
+    pb_message(1, resource + pb_message(2, scope + spans))
+  }
+}

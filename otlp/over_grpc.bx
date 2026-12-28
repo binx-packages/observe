@@ -1,0 +1,340 @@
+/*
+  OTLP over gRPC, its other transport (port 4317): the same protobuf, sent
+  as one call to TraceService/Export over HTTP/2. This is a small HTTP/2
+  client for exactly that call: one stream, flow control, settings, pings
+  and goaway, and HPACK to read the answer's headers.
+*/
+
+import base64
+import gzip
+import net
+import time
+import otlp.exporter.{Target, min}
+import otlp.hpack_tables.{hpack, huffman}
+import otlp.over_http.{Answer}
+import otlp.protobuf_wire.{pb_empty, pb_field, pb_fields, pb_list, pb_read_varint}
+import traces.baggage_items.{percent_decode}
+import otlp.{options}
+
+extend Target {
+  // The call's headers: POST, the path, the authority, gRPC's own.
+  fn grpc_headers(self) -> Bytes {
+    var out = pb_list([131, if self.https { 135 } else { 134 }])
+    out = out + hp_named(4, grpc_path(self.signal)) + hp_named(1, "{self.host}:{self.port}") + hp_named(31, "application/grpc")
+    out = out + hp_new("te", "trailers") + hp_named(58, "grpc-binx-observe/0.1.0")
+    out = out + hp_new("grpc-timeout", "{min(self.o.timeout_ms, 99999999)}m")
+    out = out + hp_new("grpc-accept-encoding", "gzip")
+    if self.o.compression == options.Gzip {
+      out = out + hp_new("grpc-encoding", "gzip")
+    }
+    var i = 0
+    while i + 1 < self.o.headers.len() {
+      out = out + hp_new(self.o.headers[i].lower(), self.o.headers[i + 1])
+      i += 2
+    }
+    out
+  }
+
+  // Connects and makes the call, over TLS (with ALPN's "h2") or not.
+  fn grpc_post(self, body: Bytes) -> Answer {
+    let deadline = time.now_ms() + self.o.timeout_ms
+    if self.https {
+      let c = self.connect_tls(["h2"]) catch e {
+        return Answer(0, "can't connect with TLS", -1, pb_empty(), false)
+      }
+      // gRPC needs HTTP/2, agreed inside TLS.
+      if c.alpn() != "h2" {
+        c.close()
+        return Answer(0, "the collector doesn't offer HTTP/2 over TLS", -1, pb_empty(), false)
+      }
+      let a = self.grpc_call(body, fn(b: Bytes) => c.write_bytes_within(b, exporter.left(deadline)) ?? false, fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
+      c.close()
+      return a
+    }
+    let c = net.connect_within(self.host, self.port, self.o.timeout_ms) catch e {
+      return Answer(0, "can't connect", -1, pb_empty(), false)
+    }
+    let a = self.grpc_call(body, fn(b: Bytes) => c.write_bytes_within(b, exporter.left(deadline)) ?? false, fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
+    c.close()
+    a
+  }
+
+  /*
+    Sends one Export call with `body` (a request, as otlp_proto makes it)
+    and reads its answer: writes go through `write`, reads through `read`
+    (which waits at most the ms it's given), until `deadline`.
+  */
+  fn grpc_call(self, body: Bytes, write: fn(Bytes) -> Bool, read: fn(Int) -> Bytes?, deadline: Int) -> Answer {
+    let none_answer = Answer(0, "no answer", -1, pb_empty(), false)
+    let gz = self.o.compression == options.Gzip
+    let message = if gz { gzip.compress(body) } else { body }
+    let framed = pb_list([if gz { 1 } else { 0 }]) + be32(message.len()) + message
+    // The preface, our settings (no server push), the headers.
+    let settings = h2_frame(4, 0, 0, pb_list([0, 2, 0, 0, 0, 0]))
+    if not write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_bytes() + settings + h2_frame(1, 4, 1, self.grpc_headers())) {
+      return none_answer
+    }
+    let h = huffman()
+    var table = hpack()
+    var conn_window = 65535
+    var stream_window = 65535
+    var initial_window = 65535
+    var max_frame = 16384
+    var sent = 0
+    var buf = pb_empty()
+    var status = -1
+    var grpc = -1
+    var message_text = ""
+    var details = ""
+    var data = pb_empty()
+    var ended = false
+    var block = pb_empty()
+    var block_ends = false
+    while not ended {
+      // Send what the windows allow.
+      while sent < framed.len() and conn_window > 0 and stream_window > 0 {
+        let n = min(min(framed.len() - sent, max_frame), min(conn_window, stream_window))
+        let last = if sent + n == framed.len() { 1 } else { 0 }
+        if not write(h2_frame(0, last, 1, framed.slice(sent, sent + n))) {
+          return none_answer
+        }
+        sent += n
+        conn_window -= n
+        stream_window -= n
+      }
+      // Read one frame.
+      match fill(buf, 9, read, deadline) {
+        some(b) -> buf = b
+        none -> return none_answer
+      }
+      let size = buf.byte(0) << 16 | buf.byte(1) << 8 | buf.byte(2)
+      let kind = buf.byte(3)
+      let flags = buf.byte(4)
+      let stream = buf.int32_be(5) & 2147483647
+      match fill(buf, 9 + size, read, deadline) {
+        some(b) -> buf = b
+        none -> return none_answer
+      }
+      var payload = buf.slice(9, 9 + size)
+      buf = buf.slice(9 + size, buf.len())
+      if (kind == 0 or kind == 1) and flags & 8 != 0 {
+        // Padding: its length first, the padding last.
+        if size < 1 or payload.byte(0) >= size {
+          return none_answer
+        }
+        payload = payload.slice(1, size - payload.byte(0))
+      }
+      if kind == 0 and stream == 1 {
+        data = data + payload
+        ended = flags & 1 != 0
+      } else if (kind == 1 or kind == 9) and stream == 1 {
+        // Headers, or more of them (CONTINUATION).
+        if kind == 1 {
+          if flags & 32 != 0 {
+            // A priority before the block.
+            if payload.len() < 5 {
+              return none_answer
+            }
+            payload = payload.slice(5, payload.len())
+          }
+          block_ends = flags & 1 != 0
+        }
+        block = block + payload
+        if flags & 4 != 0 {
+          let d = h.hpack_decode(table, block)
+          if not d.ok {
+            return none_answer
+          }
+          table = d.table
+          var i = 0
+          while i + 1 < d.headers.len() {
+            let name = d.headers[i]
+            let value = d.headers[i + 1]
+            if name == ":status" {
+              status = value.to_int() ?? -1
+            } else if name == "grpc-status" {
+              grpc = value.to_int() ?? -1
+            } else if name == "grpc-message" {
+              message_text = percent_decode(value)
+            } else if name == "grpc-status-details-bin" {
+              details = value
+            }
+            i += 2
+          }
+          block = pb_empty()
+          ended = block_ends
+        }
+      } else if kind == 3 and stream == 1 {
+        // The stream was reset.
+        return none_answer
+      } else if kind == 4 and flags & 1 == 0 {
+        // The server's settings: the window for streams, the largest frame.
+        var i = 0
+        while i + 6 <= payload.len() {
+          let id = payload.byte(i) << 8 | payload.byte(i + 1)
+          let value = payload.int32_be(i + 2) & 4294967295
+          if id == 4 {
+            stream_window += value - initial_window
+            initial_window = value
+          } else if id == 5 {
+            max_frame = value
+          }
+          i += 6
+        }
+        if not write(h2_frame(4, 1, 0, pb_empty())) {
+          return none_answer
+        }
+      } else if kind == 6 and flags & 1 == 0 {
+        if not write(h2_frame(6, 1, 0, payload)) {
+          return none_answer
+        }
+      } else if kind == 7 {
+        // Going away: if before our stream, it was never processed.
+        if payload.len() < 4 or payload.int32_be(0) & 2147483647 < 1 {
+          return none_answer
+        }
+      } else if kind == 8 and payload.len() >= 4 {
+        let more = payload.int32_be(0) & 2147483647
+        if stream == 0 {
+          conn_window += more
+        } else if stream == 1 {
+          stream_window += more
+        }
+      }
+    }
+    grpc_answer(status, grpc, message_text, details, data)
+  }
+}
+
+private fn grpc_path(signal: String) -> String {
+  match signal {
+    "metrics" -> "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export"
+    "logs" -> "/opentelemetry.proto.collector.logs.v1.LogsService/Export"
+    _ -> "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+  }
+}
+
+// gRPC's status codes, by number, for observe_spans_dropped_total.
+private fn grpc_code_name(n: Int) -> String {
+  let names = ["OK", "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED", "NOT_FOUND", "ALREADY_EXISTS",
+    "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION", "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED",
+    "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED"]
+  if n >= 0 and n < names.len() { names[n] } else { "{n}" }
+}
+
+// A gRPC failure becomes an Answer with code 1000 + its status, so the
+// retry rules can tell them from HTTP's.
+fn grpc_retryable(code: Int, retry_after_ms: Int) -> Bool {
+  // CANCELLED, DEADLINE_EXCEEDED, ABORTED, OUT_OF_RANGE, UNAVAILABLE,
+  // DATA_LOSS; RESOURCE_EXHAUSTED only when the server says when to retry.
+  code == 1001 or code == 1004 or code == 1010 or code == 1011 or code == 1014 or code == 1015 or code == 1008 and retry_after_ms >= 0
+}
+
+// One HTTP/2 frame: length, type, flags, stream, payload.
+private fn h2_frame(kind: Int, flags: Int, stream: Int, payload: Bytes) -> Bytes {
+  let n = payload.len()
+  pb_list([(n >> 16) & 255, (n >> 8) & 255, n & 255, kind, flags, (stream >> 24) & 127, (stream >> 16) & 255, (stream >> 8) & 255, stream & 255]) + payload
+}
+
+private fn be32(n: Int) -> Bytes {
+  pb_list([(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255])
+}
+
+// HPACK's integer with an n-bit prefix, after the `first` bits.
+private fn hp_int(value: Int, prefix: Int, first: Int) -> Bytes {
+  let top = (1 << prefix) - 1
+  if value < top {
+    return pb_list([first | value])
+  }
+  var out = [first | top]
+  var v = value - top
+  while v >= 128 {
+    out.push(v % 128 + 128)
+    v = v / 128
+  }
+  out.push(v)
+  pb_list(out)
+}
+
+// A string as HPACK sends it, without Huffman.
+private fn hp_str(s: String) -> Bytes {
+  let b = s.to_bytes()
+  hp_int(b.len(), 7, 0) + b
+}
+
+// A header by the static table's index for its name, not indexed.
+private fn hp_named(index: Int, value: String) -> Bytes {
+  hp_int(index, 4, 0) + hp_str(value)
+}
+
+// A header with a new name, not indexed.
+private fn hp_new(name: String, value: String) -> Bytes {
+  pb_list([0]) + hp_str(name) + hp_str(value)
+}
+
+// Reads until `buf` has `need` bytes; none if the connection ends first or
+// the deadline passes.
+private fn fill(buf: Bytes, need: Int, read: fn(Int) -> Bytes?, deadline: Int) -> Bytes? {
+  var out = buf
+  while out.len() < need {
+    let left = deadline - time.now_ms()
+    if left <= 0 {
+      return none
+    }
+    match read(left) {
+      some(part) -> out = out + part
+      none -> return none
+    }
+  }
+  out
+}
+
+// What the call's headers, trailers and data come to.
+private fn grpc_answer(status: Int, grpc: Int, message: String, details: String, data: Bytes) -> Answer {
+  if status != 200 {
+    // Not gRPC's answer: a proxy's, or none at all.
+    if status < 0 {
+      return Answer(0, "no answer", -1, pb_empty(), false)
+    }
+    return Answer(status, "HTTP {status}", -1, pb_empty(), false)
+  }
+  if grpc < 0 {
+    return Answer(0, "no answer", -1, pb_empty(), false)
+  }
+  if grpc > 0 {
+    let why = if message == "" { "gRPC {grpc_code_name(grpc)}" } else { "gRPC {grpc_code_name(grpc)}: {message}" }
+    return Answer(1000 + grpc, why, retry_info(details), pb_empty(), false)
+  }
+  // The answer's message, after its 5-byte prefix (gzipped if its flag
+  // says so).
+  if data.len() < 5 {
+    return Answer(200, "", -1, pb_empty(), false)
+  }
+  let body = data.slice(5, data.len())
+  let unpacked = if data.byte(0) == 1 { gzip.decompress(body) ?? pb_empty() } else { body }
+  Answer(200, "", -1, unpacked, false)
+}
+
+/*
+  The delay in a google.rpc.RetryInfo inside grpc-status-details-bin (a
+  google.rpc.Status, base64 without padding), in ms; -1 if there's none.
+*/
+private fn retry_info(details: String) -> Int {
+  var padded = details
+  while padded.len() % 4 != 0 {
+    padded = padded + "="
+  }
+  let status = base64.decode(padded) ?? pb_empty()
+  for any in pb_fields(status, 3) {
+    let url = (pb_field(any, 1) ?? pb_empty()).to_string() ?? ""
+    if url.ends_with("/google.rpc.RetryInfo") {
+      // RetryInfo { retry_delay: Duration { seconds, nanos } }; a missing
+      // field is 0.
+      let delay = pb_field(pb_field(any, 2) ?? pb_empty(), 1) ?? pb_empty()
+      let seconds = pb_read_varint(pb_field(delay, 1) ?? pb_list([0]), 0).value
+      let nanos = pb_read_varint(pb_field(delay, 2) ?? pb_list([0]), 0).value
+      return seconds * 1000 + nanos / 1000000
+    }
+  }
+  -1
+}

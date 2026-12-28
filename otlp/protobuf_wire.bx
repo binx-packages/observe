@@ -1,0 +1,203 @@
+/*
+  Protobuf's bytes, written and read.
+*/
+
+import traces.baggage_items.{hex_digit}
+
+/*
+  The 64 bits of an IEEE 754 double, as protobuf's `double` is sent.
+  Multiplying or dividing by 2 is exact, so finding the exponent this way
+  loses nothing.
+*/
+fn float_bits(x: Float) -> Int {
+  if x.is_nan() {
+    return 9221120237041090560
+  }
+  let sign = if x < 0.0 or x == 0.0 and 1.0 / x < 0.0 { 1 << 63 } else { 0 }
+  var m = x.abs()
+  if m == 0.0 {
+    return sign
+  }
+  if m * 0.5 == m {
+    // Infinity.
+    return sign | 2047 << 52
+  }
+  var e = 0
+  while m >= 2.0 {
+    m = m * 0.5
+    e += 1
+  }
+  while m < 1.0 and e > -1022 {
+    m = m * 2.0
+    e -= 1
+  }
+  if m < 1.0 {
+    // Subnormal: no hidden 1, exponent field 0.
+    return sign | ((m * 4503599627370496.0).to_int() ?? 0)
+  }
+  sign | (e + 1023) << 52 | (((m - 1.0) * 4503599627370496.0).to_int() ?? 0)
+}
+
+fn pb_empty() -> Bytes {
+  "".to_bytes()
+}
+
+fn pb_list(bytes: List[Int]) -> Bytes {
+  Bytes.from_list(bytes) ?? pb_empty()
+}
+
+// A varint: 7 bits a byte, lowest first; a negative Int takes ten bytes,
+// as protobuf's int64 does.
+fn pb_varint(n: Int) -> Bytes {
+  var out: List[Int] = []
+  var v = n
+  while true {
+    let low = v & 127
+    // Shift as unsigned: drop the sign bits an arithmetic shift copies.
+    v = (v >> 7) & 144115188075855871
+    if v == 0 {
+      out.push(low)
+      break
+    }
+    out.push(low | 128)
+  }
+  pb_list(out)
+}
+
+// A field's key: its number and wire type (0 varint, 1 64-bit, 2 length,
+// 5 32-bit).
+fn pb_key(field: Int, wire: Int) -> Bytes {
+  pb_varint(field << 3 | wire)
+}
+
+// `size` bytes of `n`, least significant first.
+fn pb_le(n: Int, size: Int) -> Bytes {
+  var out: List[Int] = []
+  for i in 0..size {
+    out.push((n >> (8 * i)) & 255)
+  }
+  pb_list(out)
+}
+
+// An embedded message (or bytes) in field `field`.
+fn pb_message(field: Int, data: Bytes) -> Bytes {
+  pb_key(field, 2) + pb_varint(data.len()) + data
+}
+
+// A text field; empty text is left out, as proto3 does.
+fn pb_string(field: Int, s: String) -> Bytes {
+  if s == "" { pb_empty() } else { pb_message(field, s.to_bytes()) }
+}
+
+// A whole-number field; 0 is left out.
+fn pb_uint(field: Int, n: Int) -> Bytes {
+  if n == 0 { pb_empty() } else { pb_key(field, 0) + pb_varint(n) }
+}
+
+fn pb_fixed64(field: Int, n: Int) -> Bytes {
+  pb_key(field, 1) + pb_le(n, 8)
+}
+
+fn pb_fixed32(field: Int, n: Int) -> Bytes {
+  pb_key(field, 5) + pb_le(n, 4)
+}
+
+// An id, from its hex, as bytes.
+fn pb_id(field: Int, hex: String) -> Bytes {
+  var out: List[Int] = []
+  var i = 0
+  while i + 1 < hex.len() {
+    out.push(hex_digit(hex.byte(i)) * 16 + hex_digit(hex.byte(i + 1)))
+    i += 2
+  }
+  pb_message(field, pb_list(out))
+}
+
+/*
+  Reads how many were refused from an Export...ServiceResponse: field 1
+  (partial_success), and in it field 1 (rejected_spans, rejected_data_points
+  or rejected_log_records). 0 for anything it can't read.
+*/
+fn rejected_of_proto(body: Bytes) -> Int {
+  match pb_field(body, 1) {
+    some(partial) -> {
+      match pb_field(partial, 1) {
+        some(n) -> pb_read_varint(n, 0).value
+        none -> 0
+      }
+    }
+    none -> 0
+  }
+}
+
+// A number read from protobuf, and where the next byte is (-1: broken).
+type PbRead {
+  value: Int
+  next: Int
+}
+
+fn pb_read_varint(b: Bytes, at: Int) -> PbRead {
+  var v = 0
+  var shift = 0
+  var i = at
+  while i < b.len() and shift < 64 {
+    let x = b.byte(i)
+    v = v | ((x & 127) << shift)
+    i += 1
+    if x < 128 {
+      return PbRead(v, i)
+    }
+    shift += 7
+  }
+  PbRead(0, -1)
+}
+
+/*
+  The contents of field `field` in a message: a varint's bytes, or a
+  length-delimited field's data (the last one, if it's there several
+  times). none if it isn't there or the message is broken.
+*/
+fn pb_field(msg: Bytes, field: Int) -> Bytes? {
+  let all = pb_fields(msg, field)
+  if all.len() == 0 { none } else { all[all.len() - 1] }
+}
+
+/*
+  Every occurrence of field `field` in a message, in order. None at all if
+  the message is broken.
+*/
+fn pb_fields(msg: Bytes, field: Int) -> List[Bytes] {
+  var found: List[Bytes] = []
+  var at = 0
+  while at < msg.len() {
+    let key = pb_read_varint(msg, at)
+    if key.next < 0 {
+      return []
+    }
+    let wire = key.value & 7
+    let start = key.next
+    var end = -1
+    var data_start = start
+    if wire == 0 {
+      end = pb_read_varint(msg, start).next
+    } else if wire == 1 {
+      end = start + 8
+    } else if wire == 5 {
+      end = start + 4
+    } else if wire == 2 {
+      let len = pb_read_varint(msg, start)
+      if len.next >= 0 and len.value >= 0 {
+        data_start = len.next
+        end = len.next + len.value
+      }
+    }
+    if end < 0 or end > msg.len() {
+      return []
+    }
+    if key.value >> 3 == field {
+      found.push(msg.slice(data_start, end))
+    }
+    at = end
+  }
+  found
+}

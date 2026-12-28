@@ -1,0 +1,71 @@
+/*
+  The text formats: Prometheus's own and OpenMetrics.
+*/
+
+import metrics.families.{Family, Series}
+import metrics.names.{escape_help, number, with_label}
+import metrics.registry.{Watcher}
+import metrics.runtime.{Plain}
+import metrics.summaries.{render_summary}
+
+fn render_family(name: String, f: Family, open: Bool, now: Int) -> String {
+  // OpenMetrics names a counter without `_total`, and its sample with it.
+  let family = if open and f.kind == "counter" and name.ends_with("_total") { name.slice(0, name.len() - 6) } else { name }
+  var out = head_lines(family, f.help, f.kind, open)
+  for key in f.series.keys() {
+    let s = f.series[key] ?? f.new_series()
+    match f.kind {
+      "histogram" -> out = out + render_histogram(name, key, f.bounds, s, open)
+      "summary" -> out = out + render_summary(name, key, f.goals, s, open, now)
+      "counter" -> {
+        let sample = if open { "{family}_total" } else { name }
+        out = out + "{sample}{key} {value_text(s.value, open)}{s.ex.exemplar_text(open)}\n"
+      }
+      _ -> out = out + "{name}{key} {value_text(s.value, open)}\n"
+    }
+  }
+  out
+}
+
+fn render_watcher(name: String, w: Watcher, open: Bool) -> String {
+  let read = w.read
+  Plain(name, w.help, w.kind, [], read()).plain_text(open)
+}
+
+// `# HELP` (when there's a text) and `# TYPE`.
+fn head_lines(name: String, help: String, kind: String, open: Bool) -> String {
+  var out = ""
+  if help != "" {
+    let text = if open { escape_help(help).replace("\"", "\\\"") } else { escape_help(help) }
+    out = out + "# HELP {name} {text}\n"
+  }
+  let shown = if open and kind == "untyped" { "unknown" } else { kind }
+  out + "# TYPE {name} {shown}\n"
+}
+
+// A histogram's buckets are cumulative: each counts the values up to its
+// limit, and +Inf counts them all. A bucket's exemplar is the latest
+// value that fell in it.
+private fn render_histogram(name: String, key: String, bounds: List[Float], s: Series, open: Bool) -> String {
+  var out = ""
+  var total = 0
+  var i = 0
+  while i < bounds.len() {
+    total += s.counts[i]
+    out = out + "{name}_bucket{with_label(key, "le", value_text(bounds[i], open))} {total}{s.bucket_ex[i].exemplar_text(open)}\n"
+    i += 1
+  }
+  out = out + "{name}_bucket{with_label(key, "le", "+Inf")} {s.count}{s.bucket_ex[bounds.len()].exemplar_text(open)}\n"
+  out = out + "{name}_sum{key} {value_text(s.sum, open)}\n"
+  out + "{name}_count{key} {s.count}\n"
+}
+
+// A number in the text format, or in OpenMetrics (where a whole number
+// is written with ".0", as Go does).
+fn value_text(x: Float, open: Bool) -> String {
+  let n = number(x)
+  if not open or n == "NaN" or n == "+Inf" or n == "-Inf" or n.contains(".") or n.contains("e") or n.contains("E") {
+    return n
+  }
+  n + ".0"
+}

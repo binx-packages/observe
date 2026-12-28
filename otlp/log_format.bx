@@ -1,0 +1,53 @@
+/*
+  Log records as OTLP writes them, in protobuf and in
+  JSON.
+*/
+
+import json
+import logs.logging.{LogRecord}
+import otlp.attribute_format.{attributes_json, cut, dropped_json, limit_attrs, pb_attrs, scalar_proto}
+import otlp.exporter.{Target}
+import otlp.protobuf_wire.{pb_empty, pb_fixed32, pb_fixed64, pb_id, pb_message, pb_string, pb_uint}
+
+extend Target {
+  /*
+    Log records as OTLP's protobuf (ExportLogsServiceRequest): field
+    numbers from opentelemetry/proto/logs/v1/logs.proto.
+  */
+  fn logs_proto(self, logs: List[LogRecord]) -> Bytes {
+    let resource = pb_message(1, pb_attrs(1, limit_attrs(self.o.resource_of(), -1).kept, -1))
+    let scope = pb_message(1, pb_string(1, "observe") + pb_string(2, "0.1.0"))
+    var records = pb_empty()
+    for r in logs {
+      let a = limit_attrs(r.attrs, self.o.attr_count)
+      var out = pb_fixed64(1, r.time_ns) + pb_uint(2, r.severity) + pb_string(3, r.severity_text)
+      // The body is an AnyValue: its one field is written even when empty.
+      out = out + pb_message(5, scalar_proto("s", r.body, self.o.attr_length))
+      out = out + pb_attrs(6, a.kept, self.o.attr_length) + pb_uint(7, a.dropped)
+      if r.trace_id != "" {
+        out = out + pb_fixed32(8, if r.sampled { 1 } else { 0 }) + pb_id(9, r.trace_id) + pb_id(10, r.span_id)
+      }
+      records = records + pb_message(2, out + pb_fixed64(11, r.time_ns))
+    }
+    pb_message(1, resource + pb_message(2, scope + records))
+  }
+
+  // The same, as OTLP's JSON.
+  fn logs_json(self, logs: List[LogRecord]) -> String {
+    let resource = attributes_json(self.o.resource_of(), -1, -1)
+    var records = ""
+    for r in logs {
+      let a = attributes_json(r.attrs, self.o.attr_count, self.o.attr_length)
+      var one = '{"timeUnixNano":"' + "{r.time_ns}" + '","observedTimeUnixNano":"' + "{r.time_ns}" + '"'
+      if r.severity > 0 {
+        one = one + ',"severityNumber":' + "{r.severity}"
+      }
+      one = one + ',"severityText":' + json.encode(r.severity_text) + ',"body":{"stringValue":' + json.encode(cut(r.body, self.o.attr_length)) + '},"attributes":[' + a.json + "]" + dropped_json("droppedAttributesCount", a.dropped)
+      if r.trace_id != "" {
+        one = one + ',"flags":' + (if r.sampled { "1" } else { "0" }) + ',"traceId":"' + r.trace_id + '","spanId":"' + r.span_id + '"'
+      }
+      records = records + (if records == "" { "" } else { "," }) + one + "}"
+    }
+    '{"resourceLogs":[{"resource":{"attributes":[' + resource.json + ']},"scopeLogs":[{"scope":{"name":"observe","version":"0.1.0"},"logRecords":[' + records + ']}]}]}'
+  }
+}

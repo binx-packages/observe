@@ -1,0 +1,253 @@
+/*
+  Counting: what a program calls, each call a message to the registry.
+*/
+
+import time
+import inside.processes.{running, start_once}
+import metrics.exemplars.{Exemplar, exemplar_now}
+import metrics.native_histograms.{NativeOpts}
+import metrics.otlp_points.{OtlpPage}
+import metrics.registry.{registry}
+import metrics.sending_metrics.{Temporality}
+import metrics.summaries.{Goals}
+import otlp.exporter.{max}
+import otlp.options.{Options}
+
+// What one call to count, set, record or summarize sends to the registry.
+enum Metric {
+  Count(name: String, labels: List[String], by: Float, ex: Exemplar)
+  Set(name: String, labels: List[String], value: Float)
+  Change(name: String, labels: List[String], by: Float)
+  Record(name: String, labels: List[String], value: Float, ex: Exemplar)
+  Summarize(name: String, labels: List[String], value: Float)
+  Describe(name: String, help: String)
+  Buckets(name: String, bounds: List[Float])
+  Objectives(name: String, goals: Goals)
+  Native(name: String, opts: NativeOpts)
+  Watch(name: String, kind: String, help: String, read: fn() -> Float)
+  Forget(name: String, labels: List[String])
+  Reset(name: String)
+  Unregister(name: String)
+  Scrape(reply: Channel[String], open: Bool)
+  ScrapeProto(reply: Channel[Bytes])
+  // Every metric as one OTLP request, for the metric exporter.
+  ScrapeOtlp(reply: Channel[OtlpPage], o: Options, as_json: Bool, temporality: Temporality)
+
+  // Sends to the registry, starting it if no process runs it yet.
+  fn send(self) {
+    let inbox: Channel[Metric] = channel_named("observe.metrics")
+    if not running("observe.registry") {
+      start_once("observe.registry", registry)
+    }
+    inbox.send(self)
+  }
+}
+
+// Adds 1 to the counter `name` (made the first time).
+//
+//   observe.count("orders_total")
+fn count(name: String) {
+  Count(name, [], 1.0, exemplar_now(1.0)).send()
+}
+
+/*
+  Adds `by` to the counter `name`, for these labels: name and value pairs.
+
+    observe.count_with("orders_total", ["city", "montreal", "plan", "pro"], 1)
+*/
+fn count_with(name: String, labels: List[String], by: Int) {
+  Count(name, labels, by.to_float(), exemplar_now(by.to_float())).send()
+}
+
+// Adds an amount with a fraction to the counter `name`: seconds of work
+// done, dollars sold.
+//
+//   observe.add("sales_dollars_total", 49.95)
+fn add(name: String, by: Float) {
+  Count(name, [], by, exemplar_now(by)).send()
+}
+
+// Adds an amount with a fraction to the counter `name`, for these labels.
+fn add_with(name: String, labels: List[String], by: Float) {
+  Count(name, labels, by, exemplar_now(by)).send()
+}
+
+// Sets the gauge `name` to `value`: a number that goes up and down (a queue
+// length, connections open, the temperature in the server room).
+fn set(name: String, value: Float) {
+  Set(name, [], value).send()
+}
+
+// Sets the gauge `name`, for these labels.
+fn set_with(name: String, labels: List[String], value: Float) {
+  Set(name, labels, value).send()
+}
+
+/*
+  Moves the gauge `name` up or down by `by`: +1 when a job starts and -1
+  when it ends, without knowing the total.
+
+    observe.change("jobs_running", 1.0)
+*/
+fn change(name: String, by: Float) {
+  Change(name, [], by).send()
+}
+
+// Moves the gauge `name` up or down, for these labels.
+fn change_with(name: String, labels: List[String], by: Float) {
+  Change(name, labels, by).send()
+}
+
+// Sets the gauge `name` to the time now, in seconds since 1970: when a
+// backup last finished, for an alert when it's too long ago.
+fn set_to_now(name: String) {
+  set_to_now_with(name, [])
+}
+
+fn set_to_now_with(name: String, labels: List[String]) {
+  Set(name, labels, time.now().ns.to_float() / 1_000_000_000.0).send()
+}
+
+/*
+  Records one value in the histogram `name`: how long something took (in
+  seconds, as Prometheus expects), a size, an amount. Prometheus then gives
+  percentiles and averages.
+
+    observe.record("payment_seconds", 0.042)
+*/
+fn record(name: String, value: Float) {
+  Record(name, [], value, exemplar_now(value)).send()
+}
+
+// Records one value in the histogram `name`, for these labels.
+fn record_with(name: String, labels: List[String], value: Float) {
+  Record(name, labels, value, exemplar_now(value)).send()
+}
+
+/*
+  Records one value in the summary `name`. A summary counts the values
+  and adds them up; with `objectives`, it also gives quantiles (the median,
+  the 99th percentile) computed in the program, over the last ten minutes.
+  Prefer histograms, which Prometheus can add up across servers.
+
+    observe.summarize("payment_seconds", 0.042)
+*/
+fn summarize(name: String, value: Float) {
+  Summarize(name, [], value).send()
+}
+
+// Records one value in the summary `name`, for these labels.
+fn summarize_with(name: String, labels: List[String], value: Float) {
+  Summarize(name, labels, value).send()
+}
+
+/*
+  The quantiles the summary `name` gives, each with the error it may have:
+
+    observe.objectives("payment_seconds", [0.5, 0.9, 0.99], [0.05, 0.01, 0.001])
+
+  over the values of the last 10 minutes, in 5 steps, as in Go. Call it
+  before the first `summarize` for that name. A quantile outside 0 to 1
+  (exclusive), or a negative error, is left out.
+*/
+fn objectives(name: String, quantiles: List[Float], errors: List[Float]) {
+  objectives_with(name, quantiles, errors, 600_000, 5)
+}
+
+// `objectives`, over the last `max_age_ms`, in `age_buckets` steps.
+fn objectives_with(name: String, quantiles: List[Float], errors: List[Float], max_age_ms: Int, age_buckets: Int) {
+  var qs: List[Float] = []
+  var es: List[Float] = []
+  var i = 0
+  while i < quantiles.len() and i < errors.len() {
+    if quantiles[i] > 0.0 and quantiles[i] < 1.0 and errors[i] >= 0.0 {
+      qs.push(quantiles[i])
+      es.push(errors[i])
+    }
+    i += 1
+  }
+  Objectives(name, Goals(qs, es, max(max_age_ms, 1), max(age_buckets, 1))).send()
+}
+
+// The HELP text Prometheus shows for `name`.
+fn describe(name: String, help: String) {
+  Describe(name, help).send()
+}
+
+/*
+  The histogram `name`'s bucket limits, smallest first, instead of the
+  default ones (5 ms to 10 s, made for request times). Call it before the
+  first `record` for that name. Limits not in increasing order are refused
+  (the call does nothing, and observe_metric_errors_total says why).
+
+    observe.buckets("order_total_dollars", [10.0, 50.0, 100.0, 500.0, 1000.0])
+*/
+fn buckets(name: String, bounds: List[Float]) {
+  Buckets(name, bounds).send()
+}
+
+// Prometheus's default histogram buckets, in seconds.
+fn default_buckets() -> List[Float] {
+  [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+}
+
+/*
+  `count` limits that grow by `factor`: `linear_buckets(0.0, 10.0, 5)` is
+  0, 10, 20, 30, 40 and `exponential_buckets(0.001, 2.0, 4)` is 0.001,
+  0.002, 0.004, 0.008, as Go's LinearBuckets and ExponentialBuckets.
+*/
+fn linear_buckets(start: Float, width: Float, count: Int) -> List[Float] {
+  var out: List[Float] = []
+  var i = 0
+  while i < count {
+    out.push(start + width * i.to_float())
+    i += 1
+  }
+  out
+}
+
+fn exponential_buckets(start: Float, factor: Float, count: Int) -> List[Float] {
+  var out: List[Float] = []
+  var v = start
+  var i = 0
+  while i < count {
+    out.push(v)
+    v = v * factor
+    i += 1
+  }
+  out
+}
+
+/*
+  A gauge whose value `read` gives at each scrape: the size of a cache,
+  the connections a pool holds. `read` runs in the registry's process, so
+  it must be quick and must not record metrics itself.
+
+    observe.watch_gauge("cache_entries", "Entries in the cache.", fn() => cache_size())
+*/
+fn watch_gauge(name: String, help: String, read: fn() -> Float) {
+  Watch(name, "gauge", help, read).send()
+}
+
+// A counter whose value `read` gives at each scrape: a total another
+// library keeps.
+fn watch_counter(name: String, help: String, read: fn() -> Float) {
+  Watch(name, "counter", help, read).send()
+}
+
+// Removes one set of labels from `name`: a city no longer served, a
+// worker gone. Its series stops being shown.
+fn forget_series(name: String, labels: List[String]) {
+  Forget(name, labels).send()
+}
+
+// Removes every set of labels from `name`, keeping the metric itself.
+fn reset(name: String) {
+  Reset(name).send()
+}
+
+// Removes the metric `name` entirely: it can then be made again, of
+// another kind.
+fn unregister(name: String) {
+  Unregister(name).send()
+}

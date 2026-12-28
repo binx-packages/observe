@@ -1,0 +1,62 @@
+/*
+  Sending log records to a collector.
+*/
+
+import otlp.exporter.{ask_signal, signal_target}
+import otlp.options.{Options, env_count, env_ms, options, signal_endpoint, signal_options_from_env}
+
+/*
+  Sends log records to an OpenTelemetry collector, at its /v1/logs, as
+  trace_to sends spans: batched, retried, and never in the program's way
+  (OpenTelemetry's batch log processor: a batch every second, at most 512
+  records in one, 2048 waiting). false if the address isn't one.
+*/
+fn logs_to(endpoint: String, service: String) -> Bool {
+  var o = options(service)
+  o.delay_ms = 1000
+  logs_with(endpoint, o)
+}
+
+private fn logs_with(endpoint: String, o: Options) -> Bool {
+  match signal_target(endpoint, o, "logs") {
+    some(t) -> {
+      t.start_exporter()
+      true
+    }
+    none -> false
+  }
+}
+
+/*
+  The same, from OpenTelemetry's environment variables:
+  OTEL_EXPORTER_OTLP_LOGS_ENDPOINT (or OTEL_EXPORTER_OTLP_ENDPOINT's
+  /v1/logs), the _LOGS_ forms of the headers, certificate, timeout,
+  protocol and compression, OTEL_BLRP_* for batches and
+  OTEL_LOGRECORD_ATTRIBUTE_*_LIMIT. false when no endpoint is set,
+  OTEL_LOGS_EXPORTER is "none", or OTEL_SDK_DISABLED is true.
+*/
+@ignorable
+fn logs_from_env() -> Bool {
+  match signal_endpoint("logs") {
+    some(endpoint) -> logs_with(endpoint, logs_options_from_env())
+    none -> false
+  }
+}
+
+private fn logs_options_from_env() -> Options {
+  var o = signal_options_from_env("LOGS")
+  o.delay_ms = env_ms("OTEL_BLRP_SCHEDULE_DELAY", 1000)
+  o.export_timeout_ms = env_ms("OTEL_BLRP_EXPORT_TIMEOUT", 30000)
+  o.max_queue = env_count("OTEL_BLRP_MAX_QUEUE_SIZE", 2048)
+  o.max_batch = env_count("OTEL_BLRP_MAX_EXPORT_BATCH_SIZE", 512)
+  let count = env_ms("OTEL_ATTRIBUTE_COUNT_LIMIT", 128)
+  o.attr_count = env_ms("OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT", count)
+  let length = env_count("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", -1)
+  o.attr_length = env_count("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", length)
+  o
+}
+
+// Sends every log record written so far now, and waits for the answer.
+fn flush_logs() -> Bool {
+  ask_signal(60000, false, "logs")
+}

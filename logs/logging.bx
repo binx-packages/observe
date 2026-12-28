@@ -1,0 +1,177 @@
+/*
+  Log records: written on the output, or sent to a collector.
+*/
+
+import json
+import process
+import time
+import inside.processes.{running}
+import otlp.exporter.{Export, exporter_name, inbox_name}
+import traces.attributes.{Attribute, text}
+import traces.context.{key_sampled, key_span, key_trace}
+import traces.spans.{kind_name}
+
+// One log record, as OpenTelemetry's logs carry it.
+type LogRecord {
+  time_ns: Int
+  // OpenTelemetry's severity: 1 trace, 5 debug, 9 info, 13 warn, 17
+  // error, 21 fatal (0: unknown).
+  severity: Int
+  severity_text: String
+  body: String
+  attrs: List[Attribute]
+  // The span current when it was written ("" outside a span): a log line
+  // links to its trace, and a trace shows its logs.
+  trace_id: String
+  span_id: String
+  sampled: Bool
+
+  // The record as one line, in the form of Go's slog text handler.
+  fn log_line(self) -> String {
+    let at = time.utc_moment(self.time_ns).format("YYYY-MM-DD[T]HH:mm:ss.SSS") + "Z"
+    var line = "time={at} level={self.severity_text} msg={logfmt(self.body)}"
+    for a in self.attrs {
+      line = line + " {logfmt_key(a.key)}={logfmt(a.values.join(","))}"
+    }
+    if self.trace_id != "" {
+      line = line + " trace_id={self.trace_id} span_id={self.span_id}"
+    }
+    line
+  }
+}
+
+// How much a log record matters, as OpenTelemetry (and Go's slog) name it.
+enum Level {
+  LogTrace
+  LogDebug
+  LogInfo
+  LogWarn
+  LogError
+  LogFatal
+  // One of your own ("notice"): always written, whatever log_level says.
+  OtherLevel(name: String)
+
+  // The level a text names, capitals or not: from a setting, say.
+  fn from(name: String) -> Level {
+    match name.lower() {
+      "trace" -> LogTrace
+      "debug" -> LogDebug
+      "info" -> LogInfo
+      "warn", "warning" -> LogWarn
+      "error" -> LogError
+      "fatal" -> LogFatal
+      _ -> OtherLevel(name)
+    }
+  }
+
+  // Its name, as records carry it: "WARN".
+  fn text(self) -> String {
+    match self {
+      LogTrace -> "TRACE"
+      LogDebug -> "DEBUG"
+      LogInfo -> "INFO"
+      LogWarn -> "WARN"
+      LogError -> "ERROR"
+      LogFatal -> "FATAL"
+      OtherLevel(name) -> name.upper()
+    }
+  }
+
+  // OpenTelemetry's number for it (0: none).
+  fn severity(self) -> Int {
+    match self {
+      LogTrace -> 1
+      LogDebug -> 5
+      LogInfo -> 9
+      LogWarn -> 13
+      LogError -> 17
+      LogFatal -> 21
+      OtherLevel(_) -> 0
+    }
+  }
+}
+
+/*
+  Writes a log record. It carries the current span, so the collector links
+  it to its trace.
+
+    observe.log_with(observe.LogWarn, "payment retried", [observe.text("city", "montreal"), observe.int("tries", 3)])
+
+  With logs_to (or logs_from_env), records go to the collector, in batches,
+  as spans do. Without, each is printed as a line, as Go's slog prints:
+  time=2026-12-19T14:07:05.123Z level=WARN msg="payment retried" city=montreal tries=3
+*/
+fn log_with(level: Level, message: String, attrs: List[Attribute]) {
+  let severity = level.severity()
+  // One of the program's own (severity 0) is always written.
+  if severity > 0 and severity < least_severity() {
+    return
+  }
+  let span = process.get(key_span()) ?? ""
+  let trace = if span == "" { "" } else { process.get(key_trace()) ?? "" }
+  let r = LogRecord(time.now().ns, severity, level.text(), message, attrs, trace, span, (process.get(key_sampled()) ?? "1") == "1")
+  if running(exporter_name("logs")) {
+    let inbox: Channel[Export] = channel_named(inbox_name("logs"))
+    inbox.send(exporter.Add(exporter.LogItem(r)))
+  } else {
+    print(r.log_line())
+  }
+}
+
+// Shortcuts: observe.info("order shipped").
+fn info(message: String) {
+  log_with(LogInfo, message, [])
+}
+
+fn warn(message: String) {
+  log_with(LogWarn, message, [])
+}
+
+fn debug(message: String) {
+  log_with(LogDebug, message, [])
+}
+
+// Logs a failure at "error", with its kind and message as OpenTelemetry's
+// exception attributes.
+fn log_failure(e: Error) {
+  log_with(LogError, e.message, [text("exception.type", kind_name(e.kind)), text("exception.message", e.message)])
+}
+
+/*
+  The least severe level written: LogInfo by default, so debug and trace
+  records are skipped (as Go's slog does). Like trace_to, call it in
+  `main`: processes started afterwards inherit it.
+*/
+fn log_level(level: Level) {
+  process.put(key_log_level(), "{level.severity()}")
+}
+
+// The severity number set with log_level.
+private fn least_severity() -> Int {
+  (process.get(key_log_level()) ?? "").to_int() ?? 9
+}
+
+private fn key_log_level() -> String {
+  "observe.log_level"
+}
+
+// A value as logfmt writes it: quoted (as JSON quotes) when it's empty or
+// holds a space, a quote, = or a control character.
+private fn logfmt(v: String) -> String {
+  if v == "" {
+    return '""'
+  }
+  var i = 0
+  while i < v.len() {
+    let b = v.byte(i)
+    if b <= 32 or b == 34 or b == 61 or b == 127 {
+      return json.encode(v)
+    }
+    i += 1
+  }
+  v
+}
+
+private fn logfmt_key(k: String) -> String {
+  logfmt(k)
+}

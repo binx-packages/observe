@@ -1,0 +1,119 @@
+/*
+  The headers a trace travels in: W3C's, and B3's.
+*/
+
+import process
+import traces.context.{Context, key_propagators, key_sampled, valid_id}
+
+// A header format, with OpenTelemetry's names (OTEL_PROPAGATORS).
+enum Propagator {
+  // traceparent and tracestate (W3C).
+  TraceContext = "tracecontext"
+  // baggage (W3C).
+  BaggageHeader = "baggage"
+  // b3, one header (Zipkin, Istio).
+  B3Single = "b3"
+  // X-B3-TraceId, X-B3-SpanId and X-B3-Sampled.
+  B3Multi = "b3multi"
+}
+
+/*
+  Chooses the header formats observe.headers() writes and observe.wrap /
+  continue_from read. The default is [observe.TraceContext,
+  observe.BaggageHeader]; [] writes and reads nothing.
+*/
+fn propagators(formats: List[Propagator]) {
+  var chosen: List[String] = []
+  for f in formats {
+    chosen.push(f.text())
+  }
+  process.put(key_propagators(), if chosen.len() == 0 { "none" } else { chosen.join(",") })
+}
+
+// The formats a list of names has ("b3,baggage"), without the ones this
+// package doesn't know.
+fn propagators_in(list: String) -> List[Propagator] {
+  var out: List[Propagator] = []
+  for name in list.split(",") {
+    match Propagator.from(name.trim().lower()) {
+      ok(f) -> out.push(f)
+      err(_) -> {}
+    }
+  }
+  out
+}
+
+fn chosen_propagators() -> List[String] {
+  let list = process.get(key_propagators()) ?? "tracecontext,baggage"
+  if list == "none" {
+    return []
+  }
+  list.split(",")
+}
+
+// A trace in B3: sampled is "1", "0" or "" (left to the receiver).
+type B3 {
+  trace_id: String
+  span_id: String
+  sampled: String
+
+  fn join_b3(self) {
+    Context(self.trace_id, self.span_id, self.sampled == "1").join()
+    // B3 can leave the choice to us: decided as for a new trace.
+    if self.sampled == "" {
+      process.put(key_sampled(), "")
+    }
+  }
+}
+
+/*
+  Reads B3's single header: "<trace>-<span>", then optionally "-<1, 0 or
+  d>" and "-<parent span>". A 16-digit trace id is widened to 32, as the
+  other formats have it. A header with only a sampling choice is ignored.
+*/
+fn parse_b3(text: String) -> B3? {
+  let parts = text.trim().split("-")
+  if parts.len() < 2 or parts.len() > 4 {
+    return none
+  }
+  let sampled = if parts.len() >= 3 { b3_sampled(parts[2]) ?? "x" } else { "" }
+  if sampled == "x" {
+    return none
+  }
+  if parts.len() == 4 and not valid_id(parts[3], 16) {
+    return none
+  }
+  b3_ids(parts[0], parts[1], sampled)
+}
+
+// B3's several headers; X-B3-Flags: 1 (debug) means sampled.
+fn parse_b3_multi(trace: String, span: String, sampled: String, flags: String) -> B3? {
+  let s = sampled.trim().lower()
+  var choice = ""
+  if flags.trim() == "1" or s == "1" or s == "true" {
+    choice = "1"
+  } else if s == "0" or s == "false" {
+    choice = "0"
+  } else if s != "" {
+    return none
+  }
+  b3_ids(trace.trim(), span.trim(), choice)
+}
+
+private fn b3_sampled(s: String) -> String? {
+  if s == "1" or s == "d" {
+    return "1"
+  }
+  if s == "0" {
+    return "0"
+  }
+  none
+}
+
+private fn b3_ids(trace: String, span: String, sampled: String) -> B3? {
+  let t = if trace.len() == 16 { "0000000000000000" + trace } else { trace }
+  if not valid_id(t, 32) or not valid_id(span, 16) {
+    return none
+  }
+  B3(t, span, sampled)
+}

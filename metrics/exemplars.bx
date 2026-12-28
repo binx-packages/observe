@@ -1,0 +1,62 @@
+/*
+  Exemplars: the trace behind a number.
+*/
+
+import process
+import time
+import metrics.protobuf_format.{label_pairs_proto, pb_double, timestamp_proto}
+import metrics.text_format.{value_text}
+import otlp.metric_format.{pb_fixed64_set}
+import otlp.protobuf_wire.{pb_id, pb_message}
+import traces.context.{key_sampled, key_span, key_trace}
+
+/*
+  A value that links a metric to a trace: the trace and span it was
+  counted in, shown in OpenMetrics after the sample, for Grafana to jump
+  from a point on a graph to that request's trace. `labels` is "" when
+  there's none.
+*/
+type Exemplar {
+  trace_id: String
+  span_id: String
+  value: Float
+  at_ms: Int
+
+  // ` # {trace_id="...",span_id="..."} 0.042 1767225600.123` in OpenMetrics;
+  // nothing in the text format, or without an exemplar.
+  fn exemplar_text(self, open: Bool) -> String {
+    if not open or self.trace_id == "" {
+      return ""
+    }
+    let ms = self.at_ms % 1000
+    let pad = if ms < 10 { "00" } else if ms < 100 { "0" } else { "" }
+    " # \{trace_id=\"{self.trace_id}\",span_id=\"{self.span_id}\"} {value_text(self.value, true)} {self.at_ms / 1000}.{pad}{ms}"
+  }
+
+  fn exemplar_proto(self) -> Bytes {
+    label_pairs_proto(["trace_id", self.trace_id, "span_id", self.span_id]) + pb_double(2, self.value) + pb_message(3, timestamp_proto(self.at_ms))
+  }
+
+  fn otlp_exemplar_proto(self) -> Bytes {
+    // The value is a oneof: last.
+    pb_fixed64_set(2, self.at_ms * 1000000) + pb_id(4, self.span_id) + pb_id(5, self.trace_id) + pb_double(3, self.value)
+  }
+}
+
+/*
+  The exemplar for a value counted now: the current trace and span, if the
+  trace is sampled (one that isn't sent would lead nowhere).
+*/
+fn exemplar_now(value: Float) -> Exemplar {
+  let none_yet = no_exemplar()
+  let trace = process.get(key_trace()) ?? ""
+  let span = process.get(key_span()) ?? ""
+  if trace == "" or span == "" or (process.get(key_sampled()) ?? "1") != "1" {
+    return none_yet
+  }
+  Exemplar(trace, span, value, time.now().ns / 1_000_000)
+}
+
+fn no_exemplar() -> Exemplar {
+  Exemplar("", "", 0.0, 0)
+}

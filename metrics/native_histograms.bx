@@ -1,0 +1,298 @@
+/*
+  Native histograms: buckets made as values come.
+*/
+
+import math
+import metrics.exemplars.{Exemplar}
+import metrics.families.{Family, Series}
+import otlp.exporter.{max, min}
+import otlp.protobuf_wire.{float_bits}
+import metrics.{counting}
+
+/*
+  A native histogram has no limits to choose: its buckets grow by a fixed
+  factor (1.1 means each is at most 10% wider than the one below), and
+  only the buckets values fell in exist, so it is precise from microseconds
+  to hours at once. Prometheus reads it in its protobuf format; the text
+  formats show the histogram's classic buckets only. As Go's client.
+
+  Bucket `key` covers (2^((key - 1) / 2^schema), 2^(key / 2^schema)]: the
+  schema, from -4 to 8, is the most precise one whose growth fits the
+  factor. Values within `zero_threshold` of 0 go to the zero bucket.
+*/
+type NativeOpts {
+  on: Bool
+  schema: Int
+  zero_threshold: Float
+  max_buckets: Int
+  min_reset_ms: Int
+  max_zero_threshold: Float
+
+  fn new_native(self, now: Int) -> NativeState {
+    NativeState(self.schema, self.zero_threshold, 0, {}, {}, if self.on { schema_bounds(self.schema) } else { [] }, now)
+  }
+}
+
+type NativeState {
+  schema: Int
+  zero_threshold: Float
+  zero_count: Int
+  positive: Map[Int, Int]
+  negative: Map[Int, Int]
+  // The limits within one power of two, for a schema above 0.
+  bounds: List[Float]
+  // When the histogram last started again.
+  reset_ms: Int
+
+  // Half the precision: buckets 2k-1 and 2k become bucket k.
+  fn halve(self) -> NativeState {
+    var out = self
+    out.schema = self.schema - 1
+    out.bounds = schema_bounds(out.schema)
+    out.positive = merged(self.positive)
+    out.negative = merged(self.negative)
+    out
+  }
+}
+
+type Frexp {
+  frac: Float
+  exp: Int
+}
+
+extend Family {
+  fn native_observe(self, series: Series, v: Float, ex: Exemplar, now: Int) -> Series {
+    var s = series
+    if v.is_nan() {
+      // In the count and sum (which become NaN), in no bucket: as Go.
+      return s
+    }
+    let a = v.abs()
+    if a <= s.nh.zero_threshold {
+      s.nh.zero_count = s.nh.zero_count + 1
+    } else if v > 0.0 {
+      let key = bucket_key(a, s.nh)
+      s.nh.positive[key] = (s.nh.positive[key] ?? 0) + 1
+    } else {
+      let key = bucket_key(a, s.nh)
+      s.nh.negative[key] = (s.nh.negative[key] ?? 0) + 1
+    }
+    if ex.trace_id != "" {
+      s.nh_ex = latest(s.nh_ex, ex, 10)
+    }
+    if self.native.max_buckets > 0 and s.nh.positive.len() + s.nh.negative.len() > self.native.max_buckets {
+      return self.limit_buckets(s, v, ex, now)
+    }
+    s
+  }
+
+  /*
+    Too many buckets: as Go, the histogram starts again (if `min_reset_ms`
+    passed since it last did), or else its zero bucket takes the bucket
+    closest to 0 (if that stays within `max_zero_threshold`), or else every
+    two buckets become one (the schema goes down by one).
+  */
+  fn limit_buckets(self, series: Series, v: Float, ex: Exemplar, now: Int) -> Series {
+    var s = series
+    if self.native.min_reset_ms > 0 and now - s.nh.reset_ms >= self.native.min_reset_ms {
+      var fresh_series = self.new_series()
+      fresh_series.labels = s.labels
+      return self.observe_series(fresh_series, v, ex, now)
+    }
+    // From now, min_reset_ms must pass before starting again (as Go).
+    s.nh.reset_ms = now
+    if self.native.max_zero_threshold > s.nh.zero_threshold {
+      let smallest = min(first_key(s.nh.positive), first_key(s.nh.negative))
+      let wider = upper_bound(smallest, s.nh.schema)
+      if wider <= self.native.max_zero_threshold {
+        let moved = (s.nh.positive[smallest] ?? 0) + (s.nh.negative[smallest] ?? 0)
+        let _ = s.nh.positive.remove(smallest)
+        let _ = s.nh.negative.remove(smallest)
+        s.nh.zero_count = s.nh.zero_count + moved
+        s.nh.zero_threshold = wider
+        return s
+      }
+    }
+    if s.nh.schema > -4 {
+      s.nh = s.nh.halve()
+    }
+    s
+  }
+}
+
+/*
+  Makes `name` a native histogram whose buckets grow by `factor` (above 1:
+  1.1 is a good start). Call it before the first `record` for that name.
+  Unless `buckets` chose limits, it has no classic buckets.
+
+    observe.native("payment_seconds", 1.1)
+*/
+fn native(name: String, factor: Float) {
+  native_with(name, factor, default_zero_threshold(), 0, 0, 0.0)
+}
+
+/*
+  `native`, with Go's other settings: values within `zero_threshold` of 0
+  count as 0; at most `max_buckets` buckets (0: no limit). Past it, the
+  histogram starts again if `min_reset_ms` passed since it last did, or
+  else widens its zero bucket up to `max_zero_threshold`, or else halves
+  its precision.
+
+    observe.native_with("payment_seconds", 1.1, 0.000001, 160, 3_600_000, 0.001)
+*/
+fn native_with(name: String, factor: Float, zero_threshold: Float, max_buckets: Int, min_reset_ms: Int, max_zero_threshold: Float) {
+  let on = factor > 1.0 and factor < 1.0e300
+  let zero = if zero_threshold > 0.0 { zero_threshold } else { 0.0 }
+  let widest = if max_zero_threshold > zero { max_zero_threshold } else { zero }
+  counting.Native(name, NativeOpts(on, if on { pick_schema(factor) } else { 0 }, zero, max(max_buckets, 0), max(min_reset_ms, 0), widest)).send()
+}
+
+// Go's default: 2^-128, small enough that only 0 (and what is too small
+// to matter) goes there.
+private fn default_zero_threshold() -> Float {
+  2.938735877055719e-39
+}
+
+fn no_native() -> NativeOpts {
+  NativeOpts(false, 0, 0.0, 0, 0, 0.0)
+}
+
+// The most precise schema whose buckets grow by at most `factor`.
+private fn pick_schema(factor: Float) -> Int {
+  let f = math.log2(math.log2(factor)).floor()
+  if f <= -8.0 {
+    return 8
+  }
+  if f >= 4.0 {
+    return -4
+  }
+  -(f.to_int() ?? 0)
+}
+
+// 2^(i / 2^schema - 1), for i from 0: the limits within [0.5, 1).
+private fn schema_bounds(schema: Int) -> List[Float] {
+  var out: List[Float] = []
+  if schema <= 0 {
+    return out
+  }
+  let n = 1 << schema
+  var i = 0
+  while i < n {
+    out.push(math.pow(2.0, i.to_float() / n.to_float() - 1.0))
+    i += 1
+  }
+  out
+}
+
+// `x` (above 0, finite) as frac * 2^exp, frac in [0.5, 1): C's frexp.
+private fn frexp(x: Float) -> Frexp {
+  var v = x
+  var shift = 0
+  // Below the smallest normal number, scaled up first (by 2^54).
+  if v < 2.2250738585072014e-308 {
+    v = v * 18014398509481984.0
+    shift = 54
+  }
+  let exp = ((float_bits(v) >> 52) & 2047) - 1022
+  Frexp(v * math.pow(2.0, (-exp).to_float()), exp - shift)
+}
+
+// The bucket of `a` (above the zero threshold), as Go finds it. Infinity
+// goes one bucket above the largest number's.
+private fn bucket_key(a: Float, st: NativeState) -> Int {
+  let largest = 1.7976931348623157e308
+  if a > largest {
+    return bucket_key(largest, st) + 1
+  }
+  let fe = frexp(a)
+  if st.schema > 0 {
+    let b = st.bounds
+    var lo = 0
+    var hi = b.len()
+    while lo < hi {
+      let mid = (lo + hi) / 2
+      if b[mid] < fe.frac {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    return lo + (fe.exp - 1) * b.len()
+  }
+  var key = fe.exp
+  if fe.frac == 0.5 {
+    key -= 1
+  }
+  let shift = -st.schema
+  (key + (1 << shift) - 1) >> shift
+}
+
+// The upper limit of bucket `key`.
+private fn upper_bound(key: Int, schema: Int) -> Float {
+  math.pow(2.0, key.to_float() * math.pow(2.0, (-schema).to_float()))
+}
+
+// The last `n` exemplars, the newest last.
+private fn latest(xs: List[Exemplar], ex: Exemplar, n: Int) -> List[Exemplar] {
+  var out: List[Exemplar] = []
+  var i = if xs.len() >= n { xs.len() - n + 1 } else { 0 }
+  while i < xs.len() {
+    out.push(xs[i])
+    i += 1
+  }
+  out.push(ex)
+  out
+}
+
+// The smallest key (the bucket closest to 0), or the largest Int if none.
+private fn first_key(m: Map[Int, Int]) -> Int {
+  var least = 9223372036854775807
+  for k in m.keys() {
+    if k < least {
+      least = k
+    }
+  }
+  least
+}
+
+private fn merged(m: Map[Int, Int]) -> Map[Int, Int] {
+  var out: Map[Int, Int] = {}
+  for k in m.keys() {
+    let half = if k > 0 { (k + 1) / 2 } else { -((-k) / 2) }
+    out[half] = (out[half] ?? 0) + (m[k] ?? 0)
+  }
+  out
+}
+
+// Sorted, smallest first (merge sort).
+fn sort_ints(xs: List[Int]) -> List[Int] {
+  if xs.len() < 2 {
+    return xs
+  }
+  var half_a: List[Int] = []
+  var half_b: List[Int] = []
+  var i = 0
+  while i < xs.len() {
+    if i < xs.len() / 2 {
+      half_a.push(xs[i])
+    } else {
+      half_b.push(xs[i])
+    }
+    i += 1
+  }
+  let a = sort_ints(half_a)
+  let b = sort_ints(half_b)
+  var out: List[Int] = []
+  var ia = 0
+  var ib = 0
+  while ia < a.len() or ib < b.len() {
+    if ib >= b.len() or (ia < a.len() and a[ia] <= b[ib]) {
+      out.push(a[ia])
+      ia += 1
+    } else {
+      out.push(b[ib])
+      ib += 1
+    }
+  }
+  out
+}

@@ -1,0 +1,135 @@
+/*
+  A metric and its series, one for each set of labels.
+*/
+
+import time
+import metrics.exemplars.{Exemplar, no_exemplar}
+import metrics.names.{label_text, pairs_of_key}
+import metrics.native_histograms.{NativeOpts, NativeState}
+import metrics.summaries.{Goals, Stream, Summary, new_stream}
+import metrics.{otlp_points, protobuf_format}
+
+// One metric with its HELP text and every set of labels it was seen with.
+type Family {
+  kind: String
+  help: String
+  bounds: List[Float]
+  // The limits were chosen with `buckets` (a native histogram then keeps
+  // them too).
+  explicit: Bool
+  goals: Goals
+  native: NativeOpts
+  // The labels, rendered (`{city="montreal"}`), in the order first seen.
+  keys: List[String]
+  series: Map[String, Series]
+
+  fn new_series(self) -> Series {
+    let n = if self.kind == "histogram" { self.bounds.len() } else { 0 }
+    let ex = if self.kind == "histogram" { List.filled(n + 1, no_exemplar()) } else { [] }
+    var streams: List[Stream] = []
+    if self.kind == "summary" and self.goals.quantiles.len() > 0 {
+      var i = 0
+      while i < self.goals.age_buckets {
+        streams.push(new_stream())
+        i += 1
+      }
+    }
+    let now = time.now_ms()
+    let step = self.goals.step_ms()
+    Series(0.0, List.filled(n, 0), 0.0, 0, no_exemplar(), ex, Summary([], now + step, streams, 0, now + step), [], self.native.new_native(now), [], time.now().ns / 1_000_000)
+  }
+
+  // The series for these labels (new and empty the first time), and the
+  // family with it in its order.
+  fn series_of(self, key: String) -> Series {
+    match self.series[key] {
+      some(s) -> s
+      none -> self.new_series()
+    }
+  }
+
+  fn store(self, key: String, series: Series) -> Family {
+    var s = series
+    if s.labels.len() == 0 and key != "" {
+      s.labels = pairs_of_key(key)
+    }
+    var family = self
+    if not family.series.has(key) {
+      family.keys.push(key)
+    }
+    family.series[key] = s
+    family
+  }
+
+  // A counter: adds (a counter only goes up: negative amounts are ignored).
+  fn count_in(self, labels: List[String], by: Float, ex: Exemplar) -> Family {
+    if by < 0.0 or by.is_nan() {
+      return self
+    }
+    let key = label_text(labels, "")
+    var s = self.series_of(key)
+    s.value = s.value + by
+    if ex.trace_id != "" {
+      s.ex = ex
+    }
+    self.store(key, s)
+  }
+
+  // A gauge: replaces, or (`relative`) adds.
+  fn put(self, labels: List[String], value: Float, relative: Bool) -> Family {
+    let key = label_text(labels, "")
+    var s = self.series_of(key)
+    s.value = if relative { s.value + value } else { value }
+    self.store(key, s)
+  }
+
+  // A histogram: counts the value in the first bucket whose limit it doesn't
+  // pass (or in none: the +Inf bucket is the total).
+  fn observe_value(self, labels: List[String], value: Float, ex: Exemplar) -> Family {
+    let key = label_text(labels, "le")
+    self.store(key, self.observe_series(self.series_of(key), value, ex, time.now_ms()))
+  }
+
+  fn observe_series(self, series: Series, value: Float, ex: Exemplar, now: Int) -> Series {
+    var s = series
+    var i = 0
+    while i < self.bounds.len() and value > self.bounds[i] {
+      i += 1
+    }
+    if i < self.bounds.len() {
+      s.counts[i] = s.counts[i] + 1
+    }
+    if ex.trace_id != "" {
+      s.bucket_ex[i] = ex
+    }
+    s.sum = s.sum + value
+    s.count = s.count + 1
+    if self.native.on {
+      s = self.native_observe(s, value, ex, now)
+    }
+    s
+  }
+}
+
+// One set of labels: its value (a counter or a gauge), its histogram, or
+// its summary.
+type Series {
+  value: Float
+  // Histograms: how many values fell in each bucket (not cumulative), and
+  // their sum and count. Summaries: their sum and count.
+  counts: List[Int]
+  sum: Float
+  count: Int
+  // The latest exemplar: a counter's, and a histogram's for each bucket
+  // (+Inf last).
+  ex: Exemplar
+  bucket_ex: List[Exemplar]
+  summary: Summary
+  // The labels as name and value pairs, cleaned (for the protobuf format).
+  labels: List[String]
+  // A native histogram's buckets, and its latest exemplars (up to 10).
+  nh: NativeState
+  nh_ex: List[Exemplar]
+  // When the series was made (or last started again), in ms since 1970.
+  created_ms: Int
+}

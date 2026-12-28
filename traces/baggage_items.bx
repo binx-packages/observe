@@ -1,0 +1,225 @@
+/*
+  Baggage: values that follow a request from service to service.
+*/
+
+import process
+import traces.context.{key_baggage}
+
+// One piece of baggage.
+type Baggage {
+  key: String
+  value: String
+}
+
+/*
+  Puts a value in the baggage: it goes with every call and message this
+  process (and the processes it starts) sends, through observe.headers(),
+  to every service down the line: a tenant, a customer tier, a test flag.
+  Values are text; false if the name isn't a valid token (letters, digits
+  and !#$%&'*+-.^_`|~) or the baggage would pass W3C's limits.
+*/
+fn set_baggage(key: String, value: String) -> Bool {
+  if not is_token(key) {
+    return false
+  }
+  var members: List[String] = []
+  for m in current_baggage() {
+    if member_key(m) != key {
+      members.push(m)
+    }
+  }
+  members.push(key + "=" + percent_encode(value))
+  if not within_limits(members) {
+    return false
+  }
+  process.put(key_baggage(), members.join(","))
+  true
+}
+
+// A value from the baggage (set here, or that came with the request).
+fn baggage(key: String) -> String? {
+  var found: String? = none
+  for m in current_baggage() {
+    if member_key(m) == key {
+      found = member_value(m)
+    }
+  }
+  found
+}
+
+// Every value in the baggage.
+fn all_baggage() -> List[Baggage] {
+  var out: List[Baggage] = []
+  for m in current_baggage() {
+    out.push(Baggage(member_key(m), member_value(m)))
+  }
+  out
+}
+
+// Takes a value out of the baggage.
+fn remove_baggage(key: String) {
+  var members: List[String] = []
+  for m in current_baggage() {
+    if member_key(m) != key {
+      members.push(m)
+    }
+  }
+  if members.len() == 0 {
+    process.remove(key_baggage())
+  } else {
+    process.put(key_baggage(), members.join(","))
+  }
+}
+
+private fn current_baggage() -> List[String] {
+  let b = process.get(key_baggage()) ?? ""
+  if b == "" { [] } else { b.split(",") }
+}
+
+/*
+  Reads a W3C baggage header: "key=value;property,key2=value2". none if
+  it's invalid, or past the limits (as Go's SDK: 180 entries, 8192 bytes,
+  4096 per entry): then it's dropped whole. Entries keep their properties.
+*/
+fn parse_baggage(header: String) -> List[String]? {
+  var out: List[String] = []
+  if header.trim() == "" {
+    return out
+  }
+  for raw in header.split(",") {
+    let m = raw.trim()
+    let parts = m.split(";")
+    let kv = parts[0]
+    match kv.find("=") {
+      some(i) -> {
+        let k = kv.slice(0, i).trim()
+        let v = kv.slice(i + 1, kv.len()).trim()
+        if not is_token(k) or not baggage_value(v) {
+          return none
+        }
+        var member = k + "=" + v
+        var p = 1
+        while p < parts.len() {
+          let prop = parts[p].trim()
+          if prop == "" {
+            return none
+          }
+          member = member + ";" + prop
+          p += 1
+        }
+        out.push(member)
+      }
+      none -> return none
+    }
+  }
+  if not within_limits(out) {
+    return none
+  }
+  out
+}
+
+private fn within_limits(members: List[String]) -> Bool {
+  if members.len() > 180 {
+    return false
+  }
+  for m in members {
+    if m.len() > 4096 {
+      return false
+    }
+  }
+  members.join(",").len() <= 8192
+}
+
+private fn member_key(m: String) -> String {
+  let kv = m.split(";")[0]
+  kv.slice(0, kv.find("=") ?? kv.len())
+}
+
+private fn member_value(m: String) -> String {
+  let kv = m.split(";")[0]
+  let i = kv.find("=") ?? kv.len()
+  percent_decode(kv.slice(i + 1, kv.len()))
+}
+
+// An HTTP token (RFC 9110): what baggage keys may be.
+private fn is_token(s: String) -> Bool {
+  if s == "" {
+    return false
+  }
+  var i = 0
+  while i < s.len() {
+    let b = s.byte(i)
+    let alnum = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+    if not alnum and not "!#$%&'*+-.^_`|~".contains(s.slice(i, i + 1)) {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+// W3C baggage-octets: printable ASCII but space, ", comma, ; and \.
+private fn baggage_value(s: String) -> Bool {
+  var i = 0
+  while i < s.len() {
+    let b = s.byte(i)
+    if b < 33 or b > 126 or b == 34 or b == 44 or b == 59 or b == 92 {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+// Text as baggage (and OTLP header) values carry it: each byte that isn't
+// a plain baggage-octet, and %, as %XX.
+private fn percent_encode(s: String) -> String {
+  let hex = "0123456789ABCDEF"
+  var out = ""
+  var i = 0
+  while i < s.len() {
+    let b = s.byte(i)
+    if b < 33 or b > 126 or b == 34 or b == 44 or b == 59 or b == 92 or b == 37 {
+      out = out + "%" + hex.slice(b / 16, b / 16 + 1) + hex.slice(b % 16, b % 16 + 1)
+    } else {
+      out = out + s.slice(i, i + 1)
+    }
+    i += 1
+  }
+  out
+}
+
+// %XX back to bytes. Text that would not be valid UTF-8 after it, or a
+// broken %, is kept as it came.
+fn percent_decode(s: String) -> String {
+  if not s.contains("%") {
+    return s
+  }
+  var bytes: List[Int] = []
+  var i = 0
+  while i < s.len() {
+    let b = s.byte(i)
+    if b == 37 and i + 2 < s.len() and hex_digit(s.byte(i + 1)) >= 0 and hex_digit(s.byte(i + 2)) >= 0 {
+      bytes.push(hex_digit(s.byte(i + 1)) * 16 + hex_digit(s.byte(i + 2)))
+      i += 3
+    } else {
+      bytes.push(b)
+      i += 1
+    }
+  }
+  String.from_bytes(bytes) ?? s
+}
+
+// A hex digit's value (either case), or -1.
+fn hex_digit(b: Int) -> Int {
+  if b >= 48 and b <= 57 {
+    return b - 48
+  }
+  if b >= 97 and b <= 102 {
+    return b - 87
+  }
+  if b >= 65 and b <= 70 {
+    return b - 55
+  }
+  -1
+}

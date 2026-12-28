@@ -1,0 +1,355 @@
+/*
+  The exporter: a process that keeps what's to send, in batches, and one
+  that sends them, again when it fails.
+*/
+
+import gzip
+import process
+import time
+import inside.processes.{running, start_once}
+import logs.logging.{LogRecord}
+import metrics.counting.{count_with}
+import otlp.options.{Options, with_signal_path}
+import otlp.over_http.{Answer, jitter, rejected_of}
+import otlp.protobuf_wire.{rejected_of_proto}
+import otlp.span_format.{Done}
+import metrics.{sending_metrics}
+import otlp.{log_format, over_grpc}
+
+// What an exporter queues: a span, or a log record.
+enum Item {
+  SpanItem(done: Done)
+  LogItem(record: LogRecord)
+}
+
+// What the exporter process receives.
+enum Export {
+  Add(item: Item)
+  // Answer on `reply` once every span added before this has been sent.
+  Flush(reply: Channel[Bool])
+  // From the sender: it's done with the last batch (`ok`: it arrived).
+  Sent(ok: Bool)
+  // Flush, then stop: later spans aren't sent.
+  Shutdown(reply: Channel[Bool])
+}
+
+// Where telemetry goes: an OTLP endpoint, and how.
+type Target {
+  https: Bool
+  host: String
+  port: Int
+  path: String
+  o: Options
+  // What it carries: "traces", "metrics" or "logs".
+  signal: String
+
+  fn start_exporter(self) {
+    let name = exporter_name(self.signal)
+    if not running(name) {
+      start_once(name, fn() => self.exporter())
+    }
+  }
+
+  /*
+    The exporter: collects spans into a queue and hands them to the sender
+    in batches, when a batch is full or its oldest span has waited
+    delay_ms. It never waits on the network itself (the sender does), so it
+    keeps taking spans while a batch is being sent, and drops the ones past
+    max_queue: a collector that's slow or away costs a bounded amount of
+    memory, never a growing one.
+  */
+  fn exporter(self) {
+    let inbox: Channel[Export] = channel_named(inbox_name(self.signal))
+    let work: Channel[List[Item]] = channel()
+    spawn self.sender(work)
+    var queue: List[Item] = []
+    var oldest = 0
+    var busy = false
+    var full = 0
+    var waiters: List[Waiter] = []
+    var all_ok = true
+    var stopping = false
+    while true {
+      // A batch, when one is due and the sender is free.
+      if not busy and queue.len() > 0 {
+        let now = time.now_ms()
+        if waiters.len() > 0 or queue.len() >= self.o.max_batch or now >= oldest + self.o.delay_ms {
+          let n = if queue.len() < self.o.max_batch { queue.len() } else { self.o.max_batch }
+          var batch: List[Item] = []
+          var rest: List[Item] = []
+          var i = 0
+          for d in queue {
+            if i < n {
+              batch.push(d)
+            } else {
+              rest.push(d)
+            }
+            i += 1
+          }
+          work.send(batch)
+          busy = true
+          queue = rest
+          oldest = now
+        }
+      }
+
+      // Spans dropped because the queue was full: counted once per turn,
+      // not once each, so a flood of them costs the registry little.
+      if full > 0 {
+        count_with(counted(self.signal, "dropped"), ["reason", "queue full"], full)
+        full = 0
+      }
+
+      // Flushes are done once the sender is idle: a flush sends every batch
+      // at once, so the queue is empty by then.
+      if not busy and waiters.len() > 0 {
+        var done_stop = false
+        for w in waiters {
+          done_stop = done_stop or w.stop
+        }
+        // Shutting down: give up the name before answering, so a span that
+        // ends once shutdown() has returned finds no exporter, and isn't sent.
+        if done_stop {
+          process.unregister(exporter_name(self.signal))
+          work.close()
+        }
+        for w in waiters {
+          w.reply.send(all_ok)
+        }
+        if done_stop {
+          return
+        }
+        waiters = []
+        all_ok = true
+      }
+
+      // Wait for spans, the sender, or the next batch's time.
+      let next = if busy or queue.len() == 0 { inbox.receive() } else { inbox.receive_within(max(1, oldest + self.o.delay_ms - time.now_ms())).value() }
+      match next {
+        some(m) -> {
+          match m {
+            Add(d) -> {
+              if stopping {
+                // Shutting down: dropped.
+              } else if queue.len() >= self.o.max_queue {
+                full += 1
+              } else {
+                if queue.len() == 0 {
+                  oldest = time.now_ms()
+                }
+                queue.push(d)
+              }
+            }
+            Flush(reply) -> waiters.push(Waiter(reply, false))
+            Sent(ok) -> {
+              busy = false
+              if not ok {
+                all_ok = false
+              }
+            }
+            Shutdown(reply) -> {
+              stopping = true
+              waiters.push(Waiter(reply, true))
+            }
+          }
+        }
+        none -> {}
+      }
+    }
+  }
+
+  // The sender: sends each batch it's given, then tells the exporter.
+  fn sender(self, work: Channel[List[Item]]) {
+    let inbox: Channel[Export] = channel_named(inbox_name(self.signal))
+    while true {
+      match work.receive() {
+        some(batch) -> inbox.send(Sent(self.deliver(batch)))
+        none -> return
+      }
+    }
+  }
+
+  /*
+    Sends a batch, retrying as OTLP says: a connection that fails or breaks,
+    and HTTP 429, 502, 503 and 504, are tried again, after Retry-After if the
+    collector gives one, else after a growing, jittered wait; any other
+    error drops the batch at once (sending it again would fail the same
+    way). All tries together take at most export_timeout_ms. Counted in
+    observe_spans_exported_total, or observe_spans_dropped_total with the
+    last reason: a program never stops or slows down because its collector
+    is away.
+  */
+  fn deliver(self, batch: List[Item]) -> Bool {
+    self.send_counted(self.encode_batch(batch), batch.len())
+  }
+
+  /*
+    Sends one encoded request of `n` items (spans, log records or metric
+    points) with OTLP's retries, and counts them as exported or dropped.
+  */
+  fn send_counted(self, body: Bytes, n: Int) -> Bool {
+    let started = time.now_ms()
+    var wait = self.o.retry_first_ms
+    while true {
+      let a = self.post(body)
+      if a.why == "" {
+        let rejected = min(n, if a.json { rejected_of(a.body.to_string() ?? "") } else { rejected_of_proto(a.body) })
+        if rejected > 0 {
+          count_with(counted(self.signal, "dropped"), ["reason", "rejected by the collector"], rejected)
+        }
+        count_with(counted(self.signal, "exported"), [], n - rejected)
+        return rejected == 0
+      }
+      let pause = if a.retry_after_ms >= 0 { a.retry_after_ms } else { jitter(wait) }
+      if not a.retryable() or time.now_ms() + pause - started > self.o.export_timeout_ms {
+        count_with(counted(self.signal, "dropped"), ["reason", a.why], n)
+        return false
+      }
+      time.sleep(pause)
+      wait = min(wait + wait / 2, self.o.retry_max_ms)
+    }
+  }
+
+  // The batch as the options say: protobuf or JSON, gzipped or not.
+  fn encode_batch(self, batch: List[Item]) -> Bytes {
+    var spans: List[Done] = []
+    var logs: List[LogRecord] = []
+    for item in batch {
+      match item {
+        SpanItem(d) -> spans.push(d)
+        LogItem(r) -> logs.push(r)
+      }
+    }
+    if self.signal == "logs" {
+      return self.encoded(if self.o.protocol == options.HttpJson { self.logs_json(logs).to_bytes() } else { self.logs_proto(logs) })
+    }
+    self.encoded(if self.o.protocol == options.HttpJson { self.otlp_json(spans).to_bytes() } else { self.otlp_proto(spans) })
+  }
+
+  // A request's body, gzipped when the options say (gRPC compresses its
+  // message itself, in its framing).
+  fn encoded(self, raw: Bytes) -> Bytes {
+    if self.o.compression == options.Gzip and self.o.protocol != options.Grpc { gzip.compress(raw) } else { raw }
+  }
+
+  // One POST to the collector, within timeout_ms.
+  fn post(self, body: Bytes) -> Answer {
+    if self.o.protocol == options.Grpc {
+      return self.grpc_post(body)
+    }
+    let kind = if self.o.protocol == options.HttpJson { "application/json" } else { "application/x-protobuf" }
+    var extra: List[String] = []
+    if self.o.compression == options.Gzip {
+      extra = ["Content-Encoding", "gzip"]
+    }
+    self.exchange("POST", kind, extra, body)
+  }
+}
+
+// "http://collector:4318/v1/traces" -> where to connect, and what to ask.
+fn target_of(endpoint: String, o: Options) -> Target? {
+  signal_target(endpoint, o, "traces")
+}
+
+// The same, for one signal: "traces", "metrics" or "logs".
+fn signal_target(endpoint: String, o: Options, signal: String) -> Target? {
+  match url_target(with_signal_path(endpoint, signal), o) {
+    some(t) -> {
+      // A batch can't be larger than the queue.
+      var fixed = t
+      fixed.signal = signal
+      if fixed.o.max_batch > fixed.o.max_queue {
+        fixed.o.max_batch = fixed.o.max_queue
+      }
+      fixed
+    }
+    none -> none
+  }
+}
+
+// The names one signal's exporter goes by: its process, its mailbox, and
+// what its counters count.
+fn exporter_name(signal: String) -> String {
+  match signal {
+    "logs" -> "observe.log_exporter"
+    "metrics" -> "observe.metric_exporter"
+    _ -> "observe.exporter"
+  }
+}
+
+fn inbox_name(signal: String) -> String {
+  if signal == "logs" { "observe.logs" } else { "observe.spans" }
+}
+
+// observe_spans_exported_total, observe_log_records_dropped_total...
+private fn counted(signal: String, what: String) -> String {
+  let unit = match signal {
+    "logs" -> "log_records"
+    "metrics" -> "metric_points"
+    _ -> "spans"
+  }
+  "observe_{unit}_{what}_total"
+}
+
+// "https://host:port/path" -> where to connect, and the path to ask for.
+fn url_target(url: String, o: Options) -> Target? {
+  var https = false
+  var rest = ""
+  if url.starts_with("https://") {
+    https = true
+    rest = url.slice(8, url.len())
+  } else if url.starts_with("http://") {
+    rest = url.slice(7, url.len())
+  } else {
+    return none
+  }
+  let slash = rest.find("/") ?? rest.len()
+  let hostport = rest.slice(0, slash)
+  let path = rest.slice(slash, rest.len())
+  var host = hostport
+  var port = if https { 443 } else { 80 }
+  match hostport.find(":") {
+    some(c) -> {
+      host = hostport.slice(0, c)
+      port = hostport.slice(c + 1, hostport.len()).to_int() ?? -1
+    }
+    none -> {}
+  }
+  if host == "" or port <= 0 or port > 65535 {
+    return none
+  }
+  Target(https, host, port, if path == "" { "/" } else { path }, o, "traces")
+}
+
+fn ask_exporter(ms: Int, stop: Bool) -> Bool {
+  ask_signal(ms, stop, "traces")
+}
+
+fn ask_signal(ms: Int, stop: Bool, signal: String) -> Bool {
+  if not running(exporter_name(signal)) {
+    return true
+  }
+  let reply: Channel[Bool] = channel(1)
+  let inbox: Channel[Export] = channel_named(inbox_name(signal))
+  inbox.send(if stop { Shutdown(reply) } else { Flush(reply) })
+  reply.receive_within(ms).value() ?? false
+}
+
+// Someone waiting for a flush (or a shutdown, `stop`).
+type Waiter {
+  reply: Channel[Bool]
+  stop: Bool
+}
+
+// How many ms are left until `deadline`: at least one, so a last try is made.
+fn left(deadline: Int) -> Int {
+  max(deadline - time.now_ms(), 1)
+}
+
+fn max(a: Int, b: Int) -> Int {
+  if a > b { a } else { b }
+}
+
+fn min(a: Int, b: Int) -> Int {
+  if a < b { a } else { b }
+}

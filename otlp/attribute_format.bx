@@ -1,0 +1,126 @@
+/*
+  Attributes as OTLP writes them, within their limits.
+*/
+
+import json
+import otlp.protobuf_wire.{float_bits, pb_empty, pb_key, pb_le, pb_message, pb_string, pb_varint}
+import traces.attributes.{Attribute}
+
+fn dropped_json(name: String, n: Int) -> String {
+  if n > 0 { ',"' + name + '":' + "{n}" } else { "" }
+}
+
+// Attributes as OTLP JSON, and how many were dropped.
+type Encoded {
+  json: String
+  dropped: Int
+}
+
+/*
+  Attributes as OTLP JSON, within OpenTelemetry's limits: a name set again
+  keeps its last value, in its first place; past `count` names (-1: no
+  limit) the rest are dropped and counted; text longer than `length`
+  characters (-1: no limit) is cut.
+*/
+fn attributes_json(attrs: List[Attribute], count: Int, length: Int) -> Encoded {
+  let l = limit_attrs(attrs, count)
+  var out = ""
+  for a in l.kept {
+    if out != "" {
+      out = out + ","
+    }
+    out = out + '{"key":' + json.encode(a.key) + ',"value":' + a.value_json(length) + "}"
+  }
+  Encoded(out, l.dropped)
+}
+
+// Attributes within the count limit, and how many were dropped.
+type Limited {
+  kept: List[Attribute]
+  dropped: Int
+}
+
+// A name set again keeps its last value, in its first place; past `count`
+// names (-1: no limit) the rest are dropped.
+fn limit_attrs(attrs: List[Attribute], count: Int) -> Limited {
+  var kept: List[Attribute] = []
+  var dropped = 0
+  for a in attrs {
+    var at = -1
+    var i = 0
+    while i < kept.len() {
+      if kept[i].key == a.key {
+        at = i
+      }
+      i += 1
+    }
+    if at >= 0 {
+      kept[at] = a
+    } else if count < 0 or kept.len() < count {
+      kept.push(a)
+    } else {
+      dropped += 1
+    }
+  }
+  Limited(kept, dropped)
+}
+
+fn scalar_json(kind: String, v: String, length: Int) -> String {
+  if kind == "i" {
+    return '{"intValue":"' + v + '"}'
+  }
+  if kind == "f" {
+    // JSON has no infinity or NaN: OTLP writes them as text.
+    let n = if v == "inf" { '"Infinity"' } else if v == "-inf" { '"-Infinity"' } else if v == "NaN" { '"NaN"' } else { v }
+    return '{"doubleValue":' + n + "}"
+  }
+  if kind == "b" {
+    return '{"boolValue":' + v + "}"
+  }
+  '{"stringValue":' + json.encode(cut(v, length)) + "}"
+}
+
+// The first `length` characters of `v` (-1: all of it), never cutting one
+// in the middle.
+fn cut(v: String, length: Int) -> String {
+  if length < 0 or v.len() <= length {
+    return v
+  }
+  var chars = 0
+  var i = 0
+  while i < v.len() {
+    let b = v.byte(i)
+    // A character starts at every byte that doesn't continue one.
+    if b < 128 or b >= 192 {
+      if chars == length {
+        return v.slice(0, i)
+      }
+      chars += 1
+    }
+    i += 1
+  }
+  v
+}
+
+// Repeated KeyValue in field `field`.
+fn pb_attrs(field: Int, attrs: List[Attribute], length: Int) -> Bytes {
+  var out = pb_empty()
+  for a in attrs {
+    out = out + pb_message(field, pb_string(1, a.key) + pb_message(2, a.any_value(length)))
+  }
+  out
+}
+
+fn scalar_proto(kind: String, v: String, length: Int) -> Bytes {
+  if kind == "i" {
+    return pb_key(3, 0) + pb_varint(v.to_int() ?? 0)
+  }
+  if kind == "f" {
+    return pb_key(4, 1) + pb_le(float_bits(v.to_float() ?? 0.0), 8)
+  }
+  if kind == "b" {
+    return pb_key(2, 0) + pb_varint(if v == "true" { 1 } else { 0 })
+  }
+  let text = cut(v, length).to_bytes()
+  pb_key(1, 2) + pb_varint(text.len()) + text
+}

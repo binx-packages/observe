@@ -1,0 +1,95 @@
+/*
+  The page Prometheus reads: as a handler, as a server, as a text.
+*/
+
+import gzip
+import http
+import otlp.protobuf_wire.{pb_empty}
+import metrics.{counting}
+
+// Every metric, in Prometheus's text format, with the program's own
+// (processes, memory, uptime) first.
+fn metrics_text() -> String {
+  scrape(false)
+}
+
+// Every metric in the OpenMetrics format: as `metrics_text`, with
+// exemplars, and `# EOF` at the end.
+fn openmetrics_text() -> String {
+  scrape(true)
+}
+
+// Every metric in Prometheus's protobuf format, the one that carries
+// native histograms.
+fn metrics_proto() -> Bytes {
+  let reply: Channel[Bytes] = channel(1)
+  counting.ScrapeProto(reply).send()
+  reply.receive() ?? pb_empty()
+}
+
+private fn scrape(open: Bool) -> String {
+  let reply: Channel[String] = channel(1)
+  counting.Scrape(reply, open).send()
+  reply.receive() ?? ""
+}
+
+/*
+  Answers a request for /metrics: use it in your own router.
+
+    "/metrics" -> observe.metrics(req)
+
+  Prometheus's protobuf format (with native histograms) or OpenMetrics
+  (with exemplars) when the scraper asks for it, as Prometheus does; the
+  text format otherwise. Compressed with gzip when the scraper accepts it.
+*/
+fn metrics(req: http.Request) -> http.Response {
+  let accept = req.header("accept") ?? ""
+  let proto = accept.contains("application/vnd.google.protobuf") and accept.contains("io.prometheus.client.MetricFamily")
+  let open = accept.contains("application/openmetrics-text")
+  let kind = if proto { "application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited" } else if open { "application/openmetrics-text; version=1.0.0; charset=utf-8" } else { "text/plain; version=0.0.4; charset=utf-8" }
+  let body = if proto { metrics_proto() } else { scrape(open).to_bytes() }
+  if accepts_gzip(req.header("accept-encoding") ?? "") {
+    return http.bytes(gzip.compress(body), kind).with_header("Content-Encoding", "gzip")
+  }
+  http.bytes(body, kind)
+}
+
+// "gzip", "deflate, gzip;q=1.0" accept it; "gzip;q=0" refuses it.
+private fn accepts_gzip(header: String) -> Bool {
+  for part in header.split(",") {
+    let fields = part.split(";")
+    if fields[0].trim().lower() != "gzip" {
+      continue
+    }
+    var q = 1.0
+    var i = 1
+    while i < fields.len() {
+      let f = fields[i].trim()
+      if f.starts_with("q=") {
+        q = f.slice(2, f.len()).to_float() ?? 0.0
+      }
+      i += 1
+    }
+    return q > 0.0
+  }
+  false
+}
+
+/*
+  Serves the metrics at http://...:port/metrics, for Prometheus to scrape,
+  from a process of its own: keep it on a port the internet can't reach,
+  apart from the application's.
+*/
+fn serve_metrics(port: Int) {
+  spawn serve_metrics_on(port)
+}
+
+// A port already in use ends this process, which says so in the log.
+fn serve_metrics_on(port: Int) -> ! {
+  http.serve(port, fn(req: http.Request) -> http.Response {
+    if req.path == "/metrics" {
+      return metrics(req)
+    }
+    http.text("not found: the metrics are at /metrics").status(404)
+  })
+}

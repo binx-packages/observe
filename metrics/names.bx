@@ -1,0 +1,143 @@
+/*
+  Names, labels and numbers as Prometheus writes them.
+*/
+
+// A valid metric name: letters, digits, `_` and `:`, not starting with a
+// digit. Anything else becomes `_` (`http.requests` -> `http_requests`).
+fn metric_name(name: String) -> String {
+  clean(name, true)
+}
+
+/*
+  A valid label name: the same, without `:`. Names starting with `__` are
+  Prometheus's own, so one `_` goes; `reserved` (`le` on a histogram,
+  `quantile` on a summary) gets a `_` in front, so it can't clash.
+*/
+fn label_name(name: String, reserved: String) -> String {
+  var n = clean(name, false)
+  while n.starts_with("__") {
+    n = n.slice(1, n.len())
+  }
+  if reserved != "" and n == reserved {
+    return "_" + n
+  }
+  n
+}
+
+private fn clean(name: String, colon: Bool) -> String {
+  if name == "" {
+    return "_"
+  }
+  var out = ""
+  var i = 0
+  while i < name.len() {
+    let b = name.byte(i)
+    let letter = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 95
+    let ok = letter or (colon and b == 58) or (i > 0 and b >= 48 and b <= 57)
+    out = out + if ok { name.slice(i, i + 1) } else { "_" }
+    i += 1
+  }
+  out
+}
+
+// `["city", "montreal"]` -> `{city="montreal"}`; no labels -> "".
+fn label_text(labels: List[String], reserved: String) -> String {
+  let pairs = label_pairs(labels, reserved)
+  if pairs.len() == 0 {
+    return ""
+  }
+  var out = "\{"
+  var i = 0
+  while i + 1 < pairs.len() {
+    if i > 0 {
+      out = out + ","
+    }
+    out = out + "{pairs[i]}=\"{escape_value(pairs[i + 1])}\""
+    i += 2
+  }
+  out + "}"
+}
+
+/*
+  The labels, cleaned: valid names, a name without a value (an odd count)
+  left out, and so is a name given a second time (Prometheus refuses a
+  series with a label twice).
+*/
+private fn label_pairs(labels: List[String], reserved: String) -> List[String] {
+  var out: List[String] = []
+  var seen: Map[String, Bool] = {}
+  var i = 0
+  while i + 1 < labels.len() {
+    let n = label_name(labels[i], reserved)
+    if not seen.has(n) {
+      seen[n] = true
+      out.push(n)
+      out.push(labels[i + 1])
+    }
+    i += 2
+  }
+  out
+}
+
+// Rendered labels back to pairs: `{a="1",b="x\"y"}` -> ["a", "1", "b", "x\"y"].
+fn pairs_of_key(key: String) -> List[String] {
+  var out: List[String] = []
+  var i = 1
+  while i < key.len() - 1 {
+    let eq = (key.slice(i, key.len()).find("=\"") ?? 0) + i
+    out.push(key.slice(i, eq))
+    var j = eq + 2
+    var value = ""
+    while j < key.len() and key.byte(j) != 34 {
+      if key.byte(j) == 92 {
+        let next = key.slice(j + 1, j + 2)
+        value = value + if next == "n" { "\n" } else { next }
+        j += 2
+      } else {
+        value = value + key.slice(j, j + 1)
+        j += 1
+      }
+    }
+    out.push(value)
+    // Past the closing quote and the comma.
+    i = j + 2
+  }
+  out
+}
+
+// Adds one label to rendered labels (a histogram bucket's `le`).
+fn with_label(key: String, name: String, value: String) -> String {
+  if key == "" {
+    return "\{{name}=\"{value}\"}"
+  }
+  "{key.slice(0, key.len() - 1)},{name}=\"{value}\"}"
+}
+
+// A label value: `\`, `"` and line breaks escaped.
+private fn escape_value(v: String) -> String {
+  v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+}
+
+// HELP text: `\` and line breaks escaped.
+fn escape_help(v: String) -> String {
+  v.replace("\\", "\\\\").replace("\n", "\\n")
+}
+
+// A number as Prometheus writes it: whole numbers without ".0", +Inf, -Inf
+// and NaN by name.
+fn number(x: Float) -> String {
+  if x.is_nan() {
+    return "NaN"
+  }
+  // Past the largest Float is only infinity.
+  if x > 1.7976931348623157e308 {
+    return "+Inf"
+  }
+  if x < -1.7976931348623157e308 {
+    return "-Inf"
+  }
+  match x.to_int() {
+    some(n) -> if n.to_float() == x and x.abs() < 1.0e15 { "{n}" } else { "{x}" }
+    none -> "{x}"
+  }
+}

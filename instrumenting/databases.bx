@@ -1,0 +1,121 @@
+/*
+  Database clients: a span and metrics for every statement.
+*/
+
+import json
+import time
+import metrics.counting.{record_with}
+import otlp.options.{value_of}
+import traces.attributes.{Attribute, int, text}
+import traces.spans.{Span, client_span}
+
+/*
+  The pair of functions a database client calls around each statement:
+  observe.db_start before it, observe.db_end after. The postgres package
+  takes them, as Go's pgx takes a tracer:
+
+    let db = postgres.pool(url, 10)?.traced(observe.db_start, observe.db_end)
+
+  Each statement becomes a client span (in the current trace) and a value
+  of db_client_operation_duration_seconds, as OpenTelemetry's database
+  conventions name them. Any client can use them: `attrs` are
+  OpenTelemetry's attribute names and values, in pairs (db.system.name,
+  db.namespace, db.operation.name, db.query.text, server.address,
+  server.port...).
+*/
+fn db_start(attrs: List[String]) -> String {
+  let op = value_of(attrs, "db.operation.name") ?? ""
+  let target = value_of(attrs, "db.namespace") ?? ""
+  let system = value_of(attrs, "db.system.name") ?? "database"
+
+  // OpenTelemetry's name: "SELECT shop", "SELECT", "shop", or the system.
+  var name = system
+  if op != "" and target != "" {
+    name = "{op} {target}"
+  } else if op != "" {
+    name = op
+  } else if target != "" {
+    name = target
+  }
+
+  let s = client_span(name)
+  json.encode(DbToken(s.name, s.trace_id, s.span_id, s.parent_id, s.remote_parent, s.start_ns, s.state, s.sampled, s.root, attrs))
+}
+
+/*
+  Ends the statement db_start began. `outcome` is in pairs:
+  db.response.returned_rows, and for a failure error.type,
+  db.response.status_code and error.message.
+*/
+fn db_end(token: String, outcome: List[String]) {
+  let t: DbToken? = json.decode(token)
+  match t {
+    none -> {}
+    some(d) -> d.db_finish(outcome)
+  }
+}
+
+// A span between db_start and db_end, as text: the client keeps it.
+type DbToken {
+  name: String
+  trace_id: String
+  span_id: String
+  parent_id: String
+  remote: Bool
+  start_ns: Int
+  state: String
+  sampled: Bool
+  root: Bool
+  attrs: List[String]
+
+  fn db_finish(self, outcome: List[String]) {
+    var s = Span(self.name, self.trace_id, self.span_id, self.parent_id, self.remote, 3, self.start_ns, [], [], [], self.state, self.sampled, self.root)
+    var all = self.attrs
+    for x in outcome {
+      all.push(x)
+    }
+    var i = 0
+    while i + 1 < all.len() {
+      if all[i] != "error.message" {
+        s.attrs.push(db_attribute(all[i], all[i + 1]))
+      }
+      i += 2
+    }
+
+    let failure = value_of(outcome, "error.type")
+
+    // The duration, by the conventions' attributes (an exemplar links it to
+    // this span: it is still the current one).
+    var labels: List[String] = []
+    for key in ["db.system.name", "db.namespace", "db.operation.name", "server.address", "server.port", "db.response.status_code", "error.type"] {
+      match value_of(all, key) {
+        some(v) -> {
+          labels.push(key.replace(".", "_"))
+          labels.push(v)
+        }
+        none -> {}
+      }
+    }
+    let seconds = (time.now().ns - self.start_ns).to_float() / 1000000000.0
+    record_with("db_client_operation_duration_seconds", labels, seconds)
+
+    match failure {
+      none -> s.end()
+      some(kind) -> {
+        let message = value_of(outcome, "error.message") ?? kind
+        s.event_with("exception", [text("exception.type", kind), text("exception.message", message)]).fail(message)
+      }
+    }
+  }
+}
+
+// The attribute, with the type the conventions give it.
+private fn db_attribute(key: String, value: String) -> Attribute {
+  if key == "server.port" or key == "db.response.returned_rows" {
+    match value.to_int() {
+      some(n) -> return int(key, n)
+      none -> {}
+    }
+  }
+  text(key, value)
+}

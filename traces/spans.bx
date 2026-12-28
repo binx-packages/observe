@@ -1,0 +1,291 @@
+/*
+  Spans: started, given attributes, events and links, ended.
+*/
+
+import process
+import time
+import inside.processes.{running}
+import otlp.exporter.{Export}
+import otlp.span_format.{Done}
+import traces.attributes.{Attribute, bool, float, int, text}
+import traces.context.{from_hex, key_ratio, key_remote, key_sampled, key_span, key_state, key_trace, new_id, parse_traceparent}
+import traces.sampling.{decide}
+
+// Something that happened at a moment during a span: a retry, a cache miss.
+type Event {
+  name: String
+  time_ns: Int
+  attrs: List[Attribute]
+}
+
+// A span of another trace this work relates to: the message that started
+// it, the requests a batch job handles.
+type Link {
+  trace_id: String
+  span_id: String
+  sampled: Bool
+  // It came from another service (a traceparent), not from this program.
+  remote: Bool
+  attrs: List[Attribute]
+}
+
+/*
+  A span: one piece of work in a trace (handling a request, a query, a
+  payment), with its own id, its parent's, and when it started. Start one
+  with `observe.span`, end it with `s.end()`, `s.ok()` or `s.fail(message)`.
+
+    var s = observe.span("charge card").attr("order", order.id)
+    s = s.event("card checked")
+    charge(order)?
+    s.end()
+
+  A span is a value: attr, event and link give the span with it added.
+*/
+type Span {
+  name: String
+  trace_id: String
+  span_id: String
+  // "" for a span with no parent.
+  parent_id: String
+  // Its parent came from another service (a traceparent header).
+  remote_parent: Bool
+  // OpenTelemetry's kinds: 1 internal, 2 server, 3 client, 4 producer,
+  // 5 consumer.
+  kind: Int
+  start_ns: Int
+  attrs: List[Attribute]
+  events: List[Event]
+  links: List[Link]
+  // The W3C tracestate that came with the trace ("" for none).
+  state: String
+  sampled: Bool
+  // It started its trace in this process: ending it ends the trace here.
+  root: Bool
+
+  // Adds a text attribute (OpenTelemetry's names, like "http.route", or your
+  // own, like "order.id"). Setting a name again replaces its value.
+  fn attr(self, key: String, value: String) -> Span {
+    self.with_attr(text(key, value))
+  }
+
+  // Adds a whole-number attribute.
+  fn attr_int(self, key: String, value: Int) -> Span {
+    self.with_attr(int(key, value))
+  }
+
+  // Adds a decimal attribute.
+  fn attr_float(self, key: String, value: Float) -> Span {
+    self.with_attr(float(key, value))
+  }
+
+  // Adds a true-or-false attribute.
+  fn attr_bool(self, key: String, value: Bool) -> Span {
+    self.with_attr(bool(key, value))
+  }
+
+  // Adds an attribute of any type (observe.int, observe.texts...).
+  fn with_attr(self, a: Attribute) -> Span {
+    var out = self
+    out.attrs.push(a)
+    out
+  }
+
+  // Adds several attributes.
+  fn with_attrs(self, attrs: List[Attribute]) -> Span {
+    var out = self
+    for a in attrs {
+      out.attrs.push(a)
+    }
+    out
+  }
+
+  // Gives the span another name (once the route is known, say).
+  fn rename(self, name: String) -> Span {
+    var out = self
+    out.name = name
+    out
+  }
+
+  // Notes something that happened now, during the span.
+  fn event(self, name: String) -> Span {
+    self.event_with(name, [])
+  }
+
+  // Notes something that happened now, with attributes.
+  fn event_with(self, name: String, attrs: List[Attribute]) -> Span {
+    var out = self
+    out.events.push(Event(name, time.now().ns, attrs))
+    out
+  }
+
+  /*
+    Notes a failure on the span, as OpenTelemetry's "exception" event (its
+    kind and message), without failing the span: for a failure that was
+    handled, like a retry that then worked.
+  */
+  fn record_error(self, e: Error) -> Span {
+    self.event_with("exception", [text("exception.type", kind_name(e.kind)), text("exception.message", e.message)])
+  }
+
+  // Notes the failure (record_error), then ends the span as failed with its
+  // message.
+  fn fail_with(self, e: Error) {
+    self.record_error(e).fail(e.message)
+  }
+
+  // Links the span to another trace's span, given by its traceparent (from
+  // a message, say). An invalid traceparent is ignored.
+  fn link(self, traceparent: String) -> Span {
+    self.link_with(traceparent, [])
+  }
+
+  // The same, with attributes for the link.
+  fn link_with(self, traceparent: String, attrs: List[Attribute]) -> Span {
+    match parse_traceparent(traceparent) {
+      some(c) -> {
+        var out = self
+        out.links.push(Link(c.trace_id, c.span_id, c.sampled, true, attrs))
+        out
+      }
+      none -> self
+    }
+  }
+
+  // Links the span to another span of this program.
+  fn link_span(self, other: Span) -> Span {
+    var out = self
+    out.links.push(Link(other.trace_id, other.span_id, other.sampled, false, []))
+    out
+  }
+
+  // Ends the span: its parent becomes the current span again.
+  fn end(self) {
+    self.finish(0, "")
+  }
+
+  // Ends the span, marked as a success (OpenTelemetry's status ok): for work
+  // whose success you want to be explicit about.
+  fn ok(self) {
+    self.finish(1, "")
+  }
+
+  // Ends the span as failed, with why: the trace shows it in red.
+  fn fail(self, message: String) {
+    self.finish(2, message)
+  }
+
+  fn finish(self, status: Int, message: String) {
+    if self.parent_id == "" {
+      process.remove(key_span())
+    } else {
+      process.put(key_span(), self.parent_id)
+    }
+    if self.root {
+      forget()
+    }
+    if self.sampled and running("observe.exporter") {
+      let inbox: Channel[Export] = channel_named("observe.spans")
+      inbox.send(exporter.Add(exporter.SpanItem(Done(self, time.now().ns, status, message))))
+    }
+  }
+}
+
+// Starts a span inside the current one (or a new trace when there's none).
+// It becomes the current span until it ends.
+fn span(name: String) -> Span {
+  start_span(name, 1)
+}
+
+// A span for handling a request from another service (observe.wrap makes
+// these for HTTP).
+fn server_span(name: String) -> Span {
+  start_span(name, 2)
+}
+
+// A span for a call to another service (an HTTP request, a database):
+// send `observe.headers()` with the call, so that service's spans join the
+// same trace.
+fn client_span(name: String) -> Span {
+  start_span(name, 3)
+}
+
+// A span for putting a message in a queue that another service handles
+// later (send `observe.headers()` with the message).
+fn producer_span(name: String) -> Span {
+  start_span(name, 4)
+}
+
+// A span for handling a message from a queue (call
+// observe.continue_from(its headers) first, to join its trace).
+fn consumer_span(name: String) -> Span {
+  start_span(name, 5)
+}
+
+fn start_span(name: String, kind: Int) -> Span {
+  var root = false
+  var sampled = true
+  let trace = match process.get(key_trace()) {
+    some(t) -> {
+      let flag = process.get(key_sampled()) ?? "1"
+      let parent: Bool? = if flag == "1" { true } else if flag == "0" { false } else { none }
+      sampled = decide(t, parent)
+      t
+    }
+    none -> {
+      root = true
+      let id = new_id(16)
+      sampled = decide(id, none)
+      process.put(key_trace(), id)
+      id
+    }
+  }
+  // Spans inside this one, and calls made from it, follow its choice.
+  process.put(key_sampled(), if sampled { "1" } else { "0" })
+  let parent = process.get(key_span()) ?? ""
+  let remote = parent != "" and (process.get(key_remote()) ?? "") == parent
+  let id = new_id(8)
+  process.put(key_span(), id)
+  let state = process.get(key_state()) ?? ""
+  Span(name, trace, id, parent, remote, kind, time.now().ns, [], [], [], state, sampled, root)
+}
+
+// ---------------------------------------------------------------- events and links
+
+// A failure's kind, by its name in BinX.
+fn kind_name(k: Failure) -> String {
+  match k {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+// ---------------------------------------------------------------- ending
+
+// Forgets the current trace in this process (the next span starts a new
+// one). Baggage stays: it isn't tied to a span.
+fn forget() {
+  process.remove(key_trace())
+  process.remove(key_span())
+  process.remove(key_sampled())
+  process.remove(key_state())
+  process.remove(key_remote())
+}
+
+// Is a trace in the sampled share (traceidratio)? Decided from its id, so
+// every service that sees the trace decides the same way.
+fn keep(trace_id: String) -> Bool {
+  let ratio = (process.get(key_ratio()) ?? "1.0").to_float() ?? 1.0
+  if ratio >= 1.0 {
+    return true
+  }
+  if ratio <= 0.0 {
+    return false
+  }
+  let n = from_hex(trace_id.slice(18, 32))
+  n.to_float() < ratio * 72057594037927936.0
+}

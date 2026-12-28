@@ -1,0 +1,99 @@
+/*
+  The Pushgateway: for programs that end before anyone reads them.
+*/
+
+import base64
+import metrics.exposing.{metrics_text}
+import metrics.names.{label_name}
+import otlp.exporter.{url_target}
+import otlp.options.{options}
+import otlp.protobuf_wire.{pb_empty}
+
+/*
+  Sends every metric to a Prometheus Pushgateway, for a job that ends
+  before Prometheus could scrape it (a nightly backup, a batch import).
+  `grouping` names the group, in pairs: ["instance", "montreal-1"]. The
+  group's metrics are replaced by these, as Go's Push does.
+
+    observe.push("http://pushgateway:9091", "nightly_backup", ["city", "montreal"])?
+*/
+fn push(gateway: String, job: String, grouping: List[String]) -> ! {
+  push_as("PUT", gateway, job, grouping)
+}
+
+// As `push`, but only the metrics with these names are replaced; the
+// group's others stay (Go's Add).
+fn push_add(gateway: String, job: String, grouping: List[String]) -> ! {
+  push_as("POST", gateway, job, grouping)
+}
+
+// Removes the group from the Pushgateway, when the job is gone for good.
+fn push_delete(gateway: String, job: String, grouping: List[String]) -> ! {
+  push_as("DELETE", gateway, job, grouping)
+}
+
+private fn push_as(method: String, gateway: String, job: String, grouping: List[String]) -> ! {
+  if job == "" {
+    return Invalid("the Pushgateway needs a job name")
+  }
+  if grouping.len() % 2 == 1 {
+    return Invalid("the grouping is name and value pairs: \"{grouping[grouping.len() - 1]}\" has no value")
+  }
+  let base = if gateway.ends_with("/") { gateway.slice(0, gateway.len() - 1) } else { gateway }
+  var url = base + "/metrics/job" + group_part(job)
+  var i = 0
+  while i + 1 < grouping.len() {
+    let name = label_name(grouping[i], "")
+    if name == "job" {
+      return Invalid("\"job\" can't be in the grouping: it is the job name")
+    }
+    url = url + "/" + name + group_part(grouping[i + 1])
+    i += 2
+  }
+  var o = options("pushgateway")
+  o.timeout_ms = 10_000
+  match url_target(url, o) {
+    some(target) -> {
+      let body = if method == "DELETE" { pb_empty() } else { metrics_text().to_bytes() }
+      let kind = if method == "DELETE" { "" } else { "text/plain; version=0.0.4; charset=utf-8" }
+      let a = target.exchange(method, kind, [], body)
+      if a.code == 0 {
+        return Unavailable("no answer from the Pushgateway at {gateway}")
+      }
+      if a.code != 200 and a.code != 202 {
+        let said = (a.body.to_string() ?? "").trim()
+        let more = if said == "" { "" } else { ": {said}" }
+        return Invalid("the Pushgateway answered HTTP {a.code}{more}")
+      }
+    }
+    none -> return Invalid("not an http:// or https:// address: \"{gateway}\"")
+  }
+}
+
+/*
+  One value in a Pushgateway address: `/value`, escaped; a value with a
+  `/` (or empty) goes in base64, as `@base64/...`, as Go's client does.
+*/
+private fn group_part(value: String) -> String {
+  if value == "" {
+    return "@base64/="
+  }
+  if value.contains("/") {
+    return "@base64/" + base64.encode(value.to_bytes()).replace("+", "-").replace("/", "_").replace("=", "")
+  }
+  "/" + path_escape(value)
+}
+
+// Percent-escapes everything but letters, digits and `-._~`.
+private fn path_escape(v: String) -> String {
+  let hex = "0123456789ABCDEF"
+  var out = ""
+  var i = 0
+  while i < v.len() {
+    let b = v.byte(i)
+    let plain = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 45 or b == 46 or b == 95 or b == 126
+    out = out + if plain { v.slice(i, i + 1) } else { "%" + hex.slice(b / 16, b / 16 + 1) + hex.slice(b % 16, b % 16 + 1) }
+    i += 1
+  }
+  out
+}

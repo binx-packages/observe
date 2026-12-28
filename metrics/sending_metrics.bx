@@ -1,0 +1,123 @@
+/*
+  Sending metrics to a collector.
+*/
+
+import env
+import process
+import time
+import inside.processes.{running, start_once}
+import metrics.otlp_points.{OtlpPage}
+import otlp.exporter.{Export, Target, exporter_name, max, signal_target}
+import otlp.options.{Options, env_count, env_ms, options, signal_endpoint, signal_options_from_env}
+import otlp.protobuf_wire.{pb_empty}
+import metrics.{counting}
+
+// What counters and histograms are sent as, with OpenTelemetry's names
+// (OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE).
+enum Temporality {
+  // Totals since the start: the default.
+  Cumulative = "cumulative"
+  // The change since the last send.
+  Delta = "delta"
+  // Delta for the ones you update, cumulative for the ones read when sent.
+  LowMemory = "lowmemory"
+}
+
+extend Target {
+  // The metric exporter: every `interval_ms`, or when asked, sends them all.
+  fn metric_exporter(self, interval_ms: Int, temporality: Temporality) {
+    let inbox: Channel[Export] = channel_named("observe.metric_asks")
+    var next = time.now_ms() + interval_ms
+    while true {
+      let ask = inbox.receive_within(max(1, next - time.now_ms())).value()
+      let ok = self.send_metrics(temporality)
+      next = time.now_ms() + interval_ms
+      match ask {
+        some(m) -> {
+          match m {
+            Flush(reply) -> reply.send(ok)
+            Shutdown(reply) -> {
+              process.unregister(exporter_name("metrics"))
+              reply.send(ok)
+              return
+            }
+            _ -> {}
+          }
+        }
+        none -> {}
+      }
+    }
+  }
+
+  fn send_metrics(self, temporality: Temporality) -> Bool {
+    let reply: Channel[OtlpPage] = channel(1)
+    counting.ScrapeOtlp(reply, self.o, self.o.protocol == options.HttpJson, temporality).send()
+    let page = reply.receive() ?? OtlpPage(pb_empty(), 0)
+    self.send_counted(self.encoded(page.body), page.points)
+  }
+}
+
+/*
+  Sends every metric to an OpenTelemetry collector, at its /v1/metrics,
+  every `interval_ms` (OpenTelemetry's periodic reader: once a minute by
+  default), as `service`. For a backend that takes OTLP and doesn't scrape
+  (Grafana Cloud, Honeycomb, Datadog, the Collector's own pipelines). The
+  same metrics stay on the Prometheus page too.
+*/
+fn metrics_to(endpoint: String, service: String) -> Bool {
+  metrics_with(endpoint, options(service), 60000, Cumulative)
+}
+
+// The same, with your options, how often, and the temporality.
+fn metrics_with(endpoint: String, o: Options, interval_ms: Int, temporality: Temporality) -> Bool {
+  match signal_target(endpoint, o, "metrics") {
+    some(t) -> {
+      let name = exporter_name("metrics")
+      if not running(name) {
+        start_once(name, fn() => t.metric_exporter(max(interval_ms, 1), temporality))
+      }
+      true
+    }
+    none -> false
+  }
+}
+
+/*
+  The same, from OpenTelemetry's environment variables:
+  OTEL_EXPORTER_OTLP_METRICS_ENDPOINT (or OTEL_EXPORTER_OTLP_ENDPOINT's
+  /v1/metrics), the _METRICS_ forms of the headers, certificate, timeout,
+  protocol and compression, OTEL_METRIC_EXPORT_INTERVAL and _TIMEOUT, and
+  OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE. false when no
+  endpoint is set, OTEL_METRICS_EXPORTER is "none", OTEL_SDK_DISABLED is
+  true, or the temporality isn't one of `Temporality`.
+*/
+@ignorable
+fn metrics_from_env() -> Bool {
+  match signal_endpoint("metrics") {
+    some(endpoint) -> {
+      var o = signal_options_from_env("METRICS")
+      o.export_timeout_ms = env_ms("OTEL_METRIC_EXPORT_TIMEOUT", 30000)
+      let temporality = (env.get("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE") ?? "").trim().lower()
+      let which = Temporality.from(temporality ?: "cumulative") catch {
+        return false
+      }
+      metrics_with(endpoint, o, env_count("OTEL_METRIC_EXPORT_INTERVAL", 60000), which)
+    }
+    none -> false
+  }
+}
+
+// Sends the metrics now, and waits for the answer.
+fn flush_metrics() -> Bool {
+  ask_metrics(false)
+}
+
+fn ask_metrics(stop: Bool) -> Bool {
+  if not running(exporter_name("metrics")) {
+    return true
+  }
+  let reply: Channel[Bool] = channel(1)
+  let inbox: Channel[Export] = channel_named("observe.metric_asks")
+  inbox.send(if stop { exporter.Shutdown(reply) } else { exporter.Flush(reply) })
+  reply.receive_within(60000).value() ?? false
+}

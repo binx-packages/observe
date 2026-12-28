@@ -1,0 +1,191 @@
+/*
+  Prometheus's protobuf format, the one with native histograms.
+*/
+
+import time
+import metrics.exemplars.{Exemplar}
+import metrics.families.{Family, Series}
+import metrics.native_histograms.{sort_ints}
+import metrics.registry.{Registry}
+import metrics.runtime.{Plain, runtime_list}
+import otlp.protobuf_wire.{float_bits, pb_empty, pb_fixed64, pb_key, pb_message, pb_string, pb_uint, pb_varint}
+
+extend Family {
+  fn histogram_proto(self, s: Series) -> Bytes {
+    var out = pb_uint(1, s.count) + pb_double(2, s.sum)
+    // Classic buckets, cumulative; the +Inf one is the count.
+    var total = 0
+    var i = 0
+    while i < self.bounds.len() {
+      total += s.counts[i]
+      out = out + pb_message(3, pb_uint(1, total) + pb_double(2, self.bounds[i]) + exemplar_field(3, s.bucket_ex[i]))
+      i += 1
+    }
+    if self.native.on {
+      let st = s.nh
+      out = out + pb_sint(5, st.schema) + pb_double(6, st.zero_threshold) + pb_uint(7, st.zero_count)
+      let negative = spans_proto(st.negative, 9, 10)
+      var positive = spans_proto(st.positive, 12, 13)
+      // Nothing yet, and no zero bucket: one empty span says "native".
+      if st.zero_threshold == 0.0 and st.zero_count == 0 and positive.len() == 0 and negative.len() == 0 {
+        positive = pb_message(12, pb_sint(1, 0) + pb_uint(2, 0))
+      }
+      out = out + negative + positive
+      for ex in s.nh_ex {
+        out = out + pb_message(16, ex.exemplar_proto())
+      }
+    }
+    out + pb_message(15, timestamp_proto(s.created_ms))
+  }
+}
+
+extend Registry {
+  /*
+    Prometheus's protobuf format (io.prometheus.client.MetricFamily, each
+    message after its length): the only one that carries native histograms.
+    Prometheus asks for it first when native histograms are on.
+  */
+  fn render_proto(self) -> Bytes {
+    var out = pb_empty()
+    for p in runtime_list() {
+      out = out + delimited(p.plain_proto())
+    }
+    for name in self.order {
+      match self.families[name] {
+        some(f) -> out = out + delimited(family_proto(name, f, time.now_ms()))
+        none -> {}
+      }
+      match self.watchers[name] {
+        some(w) -> {
+          let read = w.read
+          out = out + delimited(Plain(name, w.help, w.kind, [], read()).plain_proto())
+        }
+        none -> {}
+      }
+    }
+    out
+  }
+}
+
+private fn delimited(message: Bytes) -> Bytes {
+  pb_varint(message.len()) + message
+}
+
+// MetricFamily's type: COUNTER 0, GAUGE 1, SUMMARY 2, UNTYPED 3, HISTOGRAM 4.
+private fn type_number(kind: String) -> Int {
+  match kind {
+    "counter" -> 0
+    "gauge" -> 1
+    "summary" -> 2
+    "histogram" -> 4
+    _ -> 3
+  }
+}
+
+fn family_head(name: String, help: String, kind: String) -> Bytes {
+  var out = pb_string(1, name)
+  if help != "" {
+    out = out + pb_string(2, help)
+  }
+  out + pb_uint(3, type_number(kind))
+}
+
+// A counter's or gauge's value, in its field (an untyped metric never
+// has one: its first use gives it a kind).
+fn simple_value(kind: String, v: Float) -> Bytes {
+  pb_message(if kind == "counter" { 3 } else { 2 }, pb_double(1, v))
+}
+
+private fn family_proto(name: String, f: Family, now: Int) -> Bytes {
+  var out = family_head(name, f.help, f.kind)
+  for key in f.series.keys() {
+    let s = f.series[key] ?? f.new_series()
+    let labels = label_pairs_proto(s.labels)
+    let metric = match f.kind {
+      "counter" -> labels + pb_message(3, pb_double(1, s.value) + exemplar_field(2, s.ex) + pb_message(3, timestamp_proto(s.created_ms)))
+      "histogram" -> labels + pb_message(7, f.histogram_proto(s))
+      "summary" -> labels + pb_message(4, f.goals.summary_proto(s, now))
+      _ -> labels + simple_value(f.kind, s.value)
+    }
+    out = out + pb_message(4, metric)
+  }
+  out
+}
+
+fn label_pairs_proto(pairs: List[String]) -> Bytes {
+  var out = pb_empty()
+  var i = 0
+  while i + 1 < pairs.len() {
+    out = out + pb_message(1, pb_string(1, pairs[i]) + pb_string(2, pairs[i + 1]))
+    i += 2
+  }
+  out
+}
+
+fn timestamp_proto(ms: Int) -> Bytes {
+  pb_uint(1, ms / 1000) + pb_uint(2, (ms % 1000) * 1_000_000)
+}
+
+// An exemplar in `field` (nothing without one).
+private fn exemplar_field(field: Int, ex: Exemplar) -> Bytes {
+  if ex.trace_id == "" {
+    return pb_empty()
+  }
+  pb_message(field, ex.exemplar_proto())
+}
+
+/*
+  A native histogram's buckets as Go writes them: spans of keys next to
+  each other (a gap of up to 2 is filled with empty buckets), and each
+  count as its difference from the previous one.
+*/
+private fn spans_proto(m: Map[Int, Int], span_field: Int, delta_field: Int) -> Bytes {
+  let keys = sort_ints(m.keys())
+  if keys.len() == 0 {
+    return pb_empty()
+  }
+  var offsets: List[Int] = []
+  var lengths: List[Int] = []
+  var deltas = pb_empty()
+  var previous = 0
+  var next = 0
+  var n = 0
+  for k in keys {
+    let gap = k - next
+    if n == 0 or gap > 2 {
+      offsets.push(gap)
+      lengths.push(0)
+    } else {
+      var j = 0
+      while j < gap {
+        lengths[lengths.len() - 1] = lengths[lengths.len() - 1] + 1
+        deltas = deltas + pb_sint(delta_field, -previous)
+        previous = 0
+        j += 1
+      }
+    }
+    let count = m[k] ?? 0
+    lengths[lengths.len() - 1] = lengths[lengths.len() - 1] + 1
+    deltas = deltas + pb_sint(delta_field, count - previous)
+    previous = count
+    next = k + 1
+    n += 1
+  }
+  var spans = pb_empty()
+  var i = 0
+  while i < offsets.len() {
+    spans = spans + pb_message(span_field, pb_sint(1, offsets[i]) + pb_uint(2, lengths[i]))
+    i += 1
+  }
+  spans + deltas
+}
+
+// A double (wire type 1).
+fn pb_double(field: Int, x: Float) -> Bytes {
+  pb_fixed64(field, float_bits(x))
+}
+
+// A signed number, zigzag-encoded (sint32, sint64).
+fn pb_sint(field: Int, n: Int) -> Bytes {
+  pb_key(field, 0) + pb_varint((n << 1) ^ (n >> 63))
+}

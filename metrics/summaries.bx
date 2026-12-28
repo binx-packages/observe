@@ -1,0 +1,321 @@
+/*
+  Summaries: quantiles of the last minutes, without keeping every value
+  (the CKMS algorithm, as Prometheus's client for Go).
+*/
+
+import time
+import metrics.families.{Family, Series}
+import metrics.names.{label_text, with_label}
+import metrics.protobuf_format.{pb_double, timestamp_proto}
+import metrics.text_format.{value_text}
+import otlp.exporter.{max}
+import otlp.protobuf_wire.{pb_empty, pb_message, pb_uint}
+
+/*
+  A summary's quantiles: each with the error it may have (0.5 within 0.05
+  means between the 45th and 55th percentile), computed over the values of
+  the last `max_age_ms`, in `age_buckets` steps. As in Go.
+*/
+type Goals {
+  quantiles: List[Float]
+  errors: List[Float]
+  max_age_ms: Int
+  age_buckets: Int
+
+  fn step_ms(self) -> Int {
+    max(self.max_age_ms / max(self.age_buckets, 1), 1)
+  }
+
+  fn summary_observe(self, series: Series, value: Float, now: Int) -> Series {
+    var s = series
+    if now > s.summary.hot_expires {
+      s = self.flush_hot(s, now)
+    }
+    s.summary.hot.push(value)
+    if s.summary.hot.len() >= buffer_size() {
+      s = self.flush_hot(s, now)
+    }
+    s
+  }
+
+  // The waiting values go into every stream, counted in the sum and count;
+  // the streams move on if their time is up.
+  fn flush_hot(self, series: Series, now: Int) -> Series {
+    var s = series
+    let step = self.step_ms()
+    while now > s.summary.hot_expires {
+      s.summary.hot_expires = s.summary.hot_expires + step
+    }
+    for v in s.summary.hot {
+      var i = 0
+      while i < s.summary.streams.len() {
+        s.summary.streams[i] = self.stream_insert(s.summary.streams[i], v)
+        i += 1
+      }
+      s.sum = s.sum + v
+      s.count = s.count + 1
+    }
+    s.summary.hot = []
+    // The head stream has covered its time: emptied, it starts again as
+    // the newest, and the next one answers.
+    while now >= s.summary.head_expires {
+      s.summary.streams[s.summary.head] = new_stream()
+      s.summary.head = (s.summary.head + 1) % s.summary.streams.len()
+      s.summary.head_expires = s.summary.head_expires + step
+    }
+    s
+  }
+
+  fn stream_insert(self, st: Stream, v: Float) -> Stream {
+    var s = st
+    s.buffer.push(v)
+    s.sorted = false
+    if s.buffer.len() >= buffer_size() {
+      s = self.stream_flush(s)
+    }
+    s
+  }
+
+  fn stream_flush(self, st: Stream) -> Stream {
+    var s = st
+    s.samples = self.merge(s.n, s.samples, sort_floats(s.buffer))
+    s.n = s.n + s.buffer.len().to_float()
+    s.buffer = []
+    s.sorted = true
+    s.samples = self.compress(s.n, s.samples)
+    s
+  }
+
+  // How far a sample at rank `r` may be off, out of `n` values: the least
+  // any target allows.
+  fn allowed(self, n: Float, r: Float) -> Float {
+    var least = 1.7976931348623157e308
+    var i = 0
+    while i < self.quantiles.len() {
+      let q = self.quantiles[i]
+      let e = self.errors[i]
+      let f = if q * n <= r { 2.0 * e * r / q } else { 2.0 * e * (n - r) / (1.0 - q) }
+      if f < least {
+        least = f
+      }
+      i += 1
+    }
+    least
+  }
+
+  // Adds sorted new values to the samples (which stand for `n` values).
+  fn merge(self, n: Float, samples: List[Sample], values: List[Float]) -> List[Sample] {
+    var out: List[Sample] = []
+    var count = n
+    var r = 0.0
+    var i = 0
+    for v in values {
+      while i < samples.len() and samples[i].value <= v {
+        out.push(samples[i])
+        r += samples[i].width
+        i += 1
+      }
+      if i < samples.len() {
+        let d = (self.allowed(count, r)).floor() - 1.0
+        out.push(Sample(v, 1.0, if d > 0.0 { d } else { 0.0 }))
+      } else {
+        out.push(Sample(v, 1.0, 0.0))
+      }
+      count += 1.0
+      r += 1.0
+    }
+    while i < samples.len() {
+      out.push(samples[i])
+      i += 1
+    }
+    out
+  }
+
+  // Joins neighbouring samples while the error allows it, from the largest.
+  fn compress(self, n: Float, samples: List[Sample]) -> List[Sample] {
+    if samples.len() < 2 {
+      return samples
+    }
+    var x = samples[samples.len() - 1]
+    var r = n - 1.0 - x.width
+    var kept: List[Sample] = []
+    var i = samples.len() - 2
+    while i >= 0 {
+      let c = samples[i]
+      if c.width + x.width + x.delta <= self.allowed(n, r) {
+        x.width = x.width + c.width
+      } else {
+        kept.push(x)
+        x = c
+      }
+      r -= c.width
+      i -= 1
+    }
+    kept.push(x)
+    var out: List[Sample] = []
+    var j = kept.len() - 1
+    while j >= 0 {
+      out.push(kept[j])
+      j -= 1
+    }
+    out
+  }
+
+  // The value at quantile `q` of a stream; NaN when it holds nothing.
+  fn stream_query(self, st: Stream, q: Float) -> Float {
+    if st.samples.len() == 0 {
+      // Too few values yet for a merge: exact, from the buffer.
+      let l = st.buffer.len()
+      if l == 0 {
+        return 0.0 / 0.0
+      }
+      let sorted = sort_floats(st.buffer)
+      var i = (l.to_float() * q).ceil().to_int() ?? 0
+      if i > 0 {
+        i -= 1
+      }
+      return sorted[i]
+    }
+    let s = self.stream_flush(st)
+    var t = (q * s.n).ceil()
+    t += (self.allowed(s.n, t) / 2.0).ceil()
+    var p = s.samples[0]
+    var r = 0.0
+    var i = 1
+    while i < s.samples.len() {
+      let c = s.samples[i]
+      r += p.width
+      if r + c.width + c.delta > t {
+        return p.value
+      }
+      p = c
+      i += 1
+    }
+    p.value
+  }
+
+  // The summary's quantiles now, in order: waiting values first go in.
+  fn quantiles_now(self, series: Series, now: Int) -> Series {
+    self.flush_hot(series, now)
+  }
+
+  fn summary_proto(self, series: Series, now: Int) -> Bytes {
+    var s = series
+    var quantiles = pb_empty()
+    if self.quantiles.len() > 0 {
+      s = self.quantiles_now(series, now)
+      let head = s.summary.streams[s.summary.head]
+      for q in self.quantiles {
+        quantiles = quantiles + pb_message(3, pb_double(1, q) + pb_double(2, self.stream_query(head, q)))
+      }
+    }
+    pb_uint(1, s.count) + pb_double(2, s.sum) + quantiles + pb_message(4, timestamp_proto(s.created_ms))
+  }
+}
+
+/*
+  A summary's quantiles come from Cormode, Korn, Muthukrishnan and
+  Srivastava's "Effective Computation of Biased Quantiles over Data
+  Streams" (2005), as in Go's client (github.com/beorn7/perks): a stream
+  keeps a few hundred samples, each standing for a range of values, and
+  answers any quantile within its error, whatever the number of values.
+
+  Values wait in `hot` (up to 500) and then go to every stream. The
+  streams cover the last max_age_ms in age_buckets steps: the oldest one,
+  the head, answers, and every step it is emptied and the next becomes the
+  head. So a quantile describes about the last max_age_ms.
+*/
+type Summary {
+  hot: List[Float]
+  hot_expires: Int
+  streams: List[Stream]
+  head: Int
+  head_expires: Int
+}
+
+type Stream {
+  // How many values the samples stand for.
+  n: Float
+  samples: List[Sample]
+  // Values not yet merged (up to 500), and whether they're in order.
+  buffer: List[Float]
+  sorted: Bool
+}
+
+// One value, how many values it stands for (`width`), and how far its
+// rank may be off (`delta`).
+type Sample {
+  value: Float
+  width: Float
+  delta: Float
+}
+
+extend Family {
+  // A summary: the value goes to its buffer, then to its streams.
+  fn summary_value(self, labels: List[String], value: Float) -> Family {
+    let key = label_text(labels, "quantile")
+    var s = self.series_of(key)
+    if self.goals.quantiles.len() == 0 {
+      s.sum = s.sum + value
+      s.count = s.count + 1
+      return self.store(key, s)
+    }
+    s = self.goals.summary_observe(s, value, time.now_ms())
+    self.store(key, s)
+  }
+}
+
+fn new_stream() -> Stream {
+  Stream(0.0, [], [], true)
+}
+
+private fn buffer_size() -> Int {
+  500
+}
+
+// Sorted, smallest first (merge sort).
+private fn sort_floats(xs: List[Float]) -> List[Float] {
+  if xs.len() < 2 {
+    return xs
+  }
+  var half_a: List[Float] = []
+  var half_b: List[Float] = []
+  var i = 0
+  while i < xs.len() {
+    if i < xs.len() / 2 {
+      half_a.push(xs[i])
+    } else {
+      half_b.push(xs[i])
+    }
+    i += 1
+  }
+  let a = sort_floats(half_a)
+  let b = sort_floats(half_b)
+  var out: List[Float] = []
+  var ia = 0
+  var ib = 0
+  while ia < a.len() or ib < b.len() {
+    if ib >= b.len() or (ia < a.len() and a[ia] <= b[ib]) {
+      out.push(a[ia])
+      ia += 1
+    } else {
+      out.push(b[ib])
+      ib += 1
+    }
+  }
+  out
+}
+
+fn render_summary(name: String, key: String, g: Goals, series: Series, open: Bool, now: Int) -> String {
+  var out = ""
+  var s = series
+  if g.quantiles.len() > 0 {
+    s = g.quantiles_now(series, now)
+    let head = s.summary.streams[s.summary.head]
+    for q in g.quantiles {
+      out = out + "{name}{with_label(key, "quantile", value_text(q, open))} {value_text(g.stream_query(head, q), open)}\n"
+    }
+  }
+  out = out + "{name}_sum{key} {value_text(s.sum, open)}\n"
+  out + "{name}_count{key} {s.count}\n"
+}

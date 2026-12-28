@@ -3,6 +3,9 @@
 
 import http
 import observe
+import instrumenting.{http_servers}
+import otlp.{exporter, options, over_http, span_format}
+import traces.{context, spans}
 import process
 
 // ---------------------------------------------------------------- spans
@@ -63,10 +66,10 @@ fn test_attributes_keep_their_type_and_order() {
 
 fn test_ids_are_lower_case_hex_and_never_zero() {
   for _ in 0..50 {
-    let id = observe.new_id(8)
+    let id = context.new_id(8)
     assert_eq(id.len(), 16)
-    assert(observe.is_hex(id))
-    assert(not observe.all_zeros(id))
+    assert(context.is_hex(id))
+    assert(not context.all_zeros(id))
   }
 }
 
@@ -104,7 +107,7 @@ fn test_a_process_keeps_the_trace_it_started_with() {
 // ---------------------------------------------------------------- W3C trace context
 
 fn test_a_valid_traceparent_is_read() {
-  match observe.parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") {
+  match context.parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") {
     some(c) -> {
       assert_eq(c.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736")
       assert_eq(c.span_id, "00f067aa0ba902b7")
@@ -112,18 +115,18 @@ fn test_a_valid_traceparent_is_read() {
     }
     none -> panic("should be read")
   }
-  match observe.parse_traceparent("  00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00 ") {
+  match context.parse_traceparent("  00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00 ") {
     some(c) -> assert(not c.sampled)
     none -> panic("should be read")
   }
 }
 
 fn test_a_later_version_is_read_by_its_first_fields() {
-  match observe.parse_traceparent("cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-what-comes-next") {
+  match context.parse_traceparent("cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-what-comes-next") {
     some(c) -> assert(c.sampled)
     none -> panic("a later version should be read")
   }
-  match observe.parse_traceparent("cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") {
+  match context.parse_traceparent("cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") {
     some(c) -> assert(c.sampled)
     none -> panic("a later version without more fields should be read")
   }
@@ -148,7 +151,7 @@ fn test_invalid_traceparents_are_refused() {
     "cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01x",
   ]
   for text in bad {
-    match observe.parse_traceparent(text) {
+    match context.parse_traceparent(text) {
       some(_) -> panic("should be refused: {text}")
       none -> {}
     }
@@ -216,41 +219,41 @@ fn test_sampling_none_marks_new_traces_unsampled() {
 
 fn test_the_ratio_is_decided_from_the_trace_id() {
   observe.sample(0.5)
-  assert(observe.keep("4bf92f3577b34da6a300000000000000"))
-  assert(not observe.keep("4bf92f3577b34da6a3ffffffffffffff"))
+  assert(spans.keep("4bf92f3577b34da6a300000000000000"))
+  assert(not spans.keep("4bf92f3577b34da6a3ffffffffffffff"))
   observe.sample(0.0)
-  assert(not observe.keep("4bf92f3577b34da6a300000000000000"))
+  assert(not spans.keep("4bf92f3577b34da6a300000000000000"))
   observe.sample(2.0)
-  assert(observe.keep("4bf92f3577b34da6a3ffffffffffffff"))
+  assert(spans.keep("4bf92f3577b34da6a3ffffffffffffff"))
 }
 
 fn test_hex_is_read() {
-  assert_eq(observe.from_hex("ff"), 255)
-  assert_eq(observe.from_hex("0a"), 10)
-  assert_eq(observe.from_hex("00000000000001"), 1)
-  assert(not observe.is_hex(""))
-  assert(not observe.is_hex("abcg"))
+  assert_eq(context.from_hex("ff"), 255)
+  assert_eq(context.from_hex("0a"), 10)
+  assert_eq(context.from_hex("00000000000001"), 1)
+  assert(not context.is_hex(""))
+  assert(not context.is_hex("abcg"))
 }
 
 // ---------------------------------------------------------------- routes
 
 fn test_ids_in_paths_become_one_route() {
-  assert_eq(observe.route_of("/orders/1001"), "/orders/\{id}")
-  assert_eq(observe.route_of("/orders/1001/items/7"), "/orders/\{id}/items/\{id}")
-  assert_eq(observe.route_of("/users/550e8400-e29b-41d4-a716-446655440000"), "/users/\{id}")
-  assert_eq(observe.route_of("/files/4BF92F3577B34DA6"), "/files/\{id}")
-  assert_eq(observe.route_of("/cities/montreal"), "/cities/montreal")
-  assert_eq(observe.route_of("/cities/montreal-and-laval-region"), "/cities/montreal-and-laval-region")
-  assert_eq(observe.route_of("/"), "/")
-  assert_eq(observe.route_of(""), "/")
-  assert_eq(observe.route_of("//orders//"), "/orders")
-  assert_eq(observe.route_of("/api/v2"), "/api/v2")
+  assert_eq(http_servers.route_of("/orders/1001"), "/orders/\{id}")
+  assert_eq(http_servers.route_of("/orders/1001/items/7"), "/orders/\{id}/items/\{id}")
+  assert_eq(http_servers.route_of("/users/550e8400-e29b-41d4-a716-446655440000"), "/users/\{id}")
+  assert_eq(http_servers.route_of("/files/4BF92F3577B34DA6"), "/files/\{id}")
+  assert_eq(http_servers.route_of("/cities/montreal"), "/cities/montreal")
+  assert_eq(http_servers.route_of("/cities/montreal-and-laval-region"), "/cities/montreal-and-laval-region")
+  assert_eq(http_servers.route_of("/"), "/")
+  assert_eq(http_servers.route_of(""), "/")
+  assert_eq(http_servers.route_of("//orders//"), "/orders")
+  assert_eq(http_servers.route_of("/api/v2"), "/api/v2")
 }
 
 // ---------------------------------------------------------------- the collector's address
 
 fn test_an_endpoint_is_read() {
-  match observe.target_of("http://localhost:4318", observe.options("orders")) {
+  match exporter.target_of("http://localhost:4318", observe.options("orders")) {
     some(t) -> {
       assert(not t.https)
       assert_eq(t.host, "localhost")
@@ -260,7 +263,7 @@ fn test_an_endpoint_is_read() {
     }
     none -> panic("should be read")
   }
-  match observe.target_of("https://otlp.example.com/", observe.options("orders")) {
+  match exporter.target_of("https://otlp.example.com/", observe.options("orders")) {
     some(t) -> {
       assert(t.https)
       assert_eq(t.port, 443)
@@ -268,7 +271,7 @@ fn test_an_endpoint_is_read() {
     }
     none -> panic("should be read")
   }
-  match observe.target_of("http://collector/custom/v1/traces", observe.options("orders")) {
+  match exporter.target_of("http://collector/custom/v1/traces", observe.options("orders")) {
     some(t) -> {
       assert_eq(t.port, 80)
       assert_eq(t.path, "/custom/v1/traces")
@@ -279,7 +282,7 @@ fn test_an_endpoint_is_read() {
 
 fn test_bad_endpoints_are_refused() {
   for url in ["localhost:4318", "ftp://x", "http://:4318", "http://host:0", "http://host:99999", "http://host:port"] {
-    match observe.target_of(url, observe.options("orders")) {
+    match exporter.target_of(url, observe.options("orders")) {
       some(_) -> panic("should be refused: {url}")
       none -> {}
     }
@@ -288,21 +291,21 @@ fn test_bad_endpoints_are_refused() {
 }
 
 fn test_pairs_are_read_from_the_environment_format() {
-  let p = observe.pairs(" api-key = secret ,team=payments,broken,=x, region=qc")
+  let p = options.pairs(" api-key = secret ,team=payments,broken,=x, region=qc")
   assert_eq(p.len(), 6)
   assert_eq(p[0], "api-key")
   assert_eq(p[1], "secret")
   assert_eq(p[3], "payments")
   assert_eq(p[5], "qc")
-  assert_eq(observe.pairs("").len(), 0)
+  assert_eq(options.pairs("").len(), 0)
 }
 
 fn test_a_status_line_is_read() {
-  assert_eq(observe.status_code("HTTP/1.1 200 OK\r\n\r\n"), 200)
-  assert_eq(observe.status_code("HTTP/1.1 503 Service Unavailable"), 503)
-  assert_eq(observe.status_code("HTTP/1.1 20"), 0)
-  assert_eq(observe.status_code("HTTP/1.1"), 0)
-  assert_eq(observe.status_code("SSH-2.0"), 0)
+  assert_eq(over_http.status_code("HTTP/1.1 200 OK\r\n\r\n"), 200)
+  assert_eq(over_http.status_code("HTTP/1.1 503 Service Unavailable"), 503)
+  assert_eq(over_http.status_code("HTTP/1.1 20"), 0)
+  assert_eq(over_http.status_code("HTTP/1.1"), 0)
+  assert_eq(over_http.status_code("SSH-2.0"), 0)
 }
 
 fn test_no_tracing_means_flush_has_nothing_to_wait_for() {
@@ -318,10 +321,10 @@ fn test_spans_are_written_as_otlp_json() {
   var o = observe.options("orders")
   o.resource = ["deployment.environment", "prod", "service.name", "ignored"]
   o.detect = false
-  let t = observe.Target(false, "localhost", 4318, "/v1/traces", o, "traces")
+  let t = exporter.Target(false, "localhost", 4318, "/v1/traces", o, "traces")
   let root = observe.Span("GET /orders/\{id}", "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", "", false, 2, 1000, [observe.text("http.route", "/orders/\{id}"), observe.int("http.response.status_code", 200)], [], [], "", true, true)
   let inner = observe.Span("say \"hi\"", "4bf92f3577b34da6a3ce929d0e0e4736", "1111111111111111", "00f067aa0ba902b7", false, 1, 1500, [], [], [], "", true, false)
-  let text = t.otlp_json([observe.Done(root, 2000, 0, ""), observe.Done(inner, 1800, 2, "card declined")])
+  let text = t.otlp_json([span_format.Done(root, 2000, 0, ""), span_format.Done(inner, 1800, 2, "card declined")])
   assert(text.starts_with('{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"orders"}}'))
   assert(text.contains('{"key":"deployment.environment","value":{"stringValue":"prod"}}'))
   assert(not text.contains("ignored"))

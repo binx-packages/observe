@@ -1,0 +1,285 @@
+/*
+  The registry's metrics as OpenTelemetry sees them: points, whole or
+  since the last time.
+*/
+
+import os
+import metrics.exemplars.{Exemplar}
+import metrics.families.{Family, Series}
+import metrics.registry.{Registry, new_family}
+import metrics.runtime.{Plain, runtime_list}
+import metrics.sending_metrics.{Temporality}
+import otlp.metric_format.{dense}
+
+// One OTLP request's body, and how many points it holds.
+type OtlpPage {
+  body: Bytes
+  points: Int
+}
+
+// One metric as OTLP has it.
+type OtlpMetric {
+  name: String
+  description: String
+  unit: String
+  // "sum", "gauge", "histogram", "exponential_histogram" or "summary".
+  data: String
+  monotonic: Bool
+  // AggregationTemporality: 1 delta, 2 cumulative (0 for gauges and
+  // summaries, which have none).
+  temporality: Int
+  points: List[OtlpPoint]
+}
+
+type OtlpPoint {
+  labels: List[String]
+  start_ns: Int
+  time_ns: Int
+  // Sums and gauges.
+  value: Float
+  // Histograms and summaries.
+  count: Int
+  sum: Float
+  bounds: List[Float]
+  counts: List[Int]
+  // Exponential histograms: the scale, the zero bucket, and the dense
+  // bucket counts from each offset.
+  scale: Int
+  zero_count: Int
+  zero_threshold: Float
+  positive_offset: Int
+  positive: List[Int]
+  negative_offset: Int
+  negative: List[Int]
+  // Summaries.
+  quantiles: List[Float]
+  values: List[Float]
+  exemplars: List[Exemplar]
+}
+
+extend Family {
+  /*
+    A histogram's point: its classic buckets (OTLP counts each bucket on its
+    own, +Inf last), or its native buckets as an exponential histogram
+    (Prometheus's key k is OpenTelemetry's index k - 1). With `before`, the
+    change since then; a native histogram that changed its schema or zero
+    bucket since starts again.
+  */
+  fn histogram_point(self, s: Series, before: Series?, p: OtlpPoint) -> OtlpPoint {
+    var out = p
+    var b = self.new_series()
+    var has_before = false
+    match before {
+      some(x) -> {
+        b = x
+        has_before = not self.native.on or (x.nh.schema == s.nh.schema and x.nh.zero_threshold == s.nh.zero_threshold)
+      }
+      none -> {}
+    }
+    if not has_before {
+      out.start_ns = s.created_ms * 1000000
+    }
+    out.count = s.count - if has_before { b.count } else { 0 }
+    out.sum = s.sum - if has_before { b.sum } else { 0.0 }
+    if self.native.on {
+      out.scale = s.nh.schema
+      out.zero_threshold = s.nh.zero_threshold
+      out.zero_count = s.nh.zero_count - if has_before { b.nh.zero_count } else { 0 }
+      let pos = dense(s.nh.positive, if has_before { b.nh.positive } else { {} })
+      let neg = dense(s.nh.negative, if has_before { b.nh.negative } else { {} })
+      out.positive_offset = pos.offset
+      out.positive = pos.counts
+      out.negative_offset = neg.offset
+      out.negative = neg.counts
+      out.exemplars = s.nh_ex
+      return out
+    }
+    out.bounds = self.bounds
+    // The registry keeps one count per limit; the +Inf bucket is the rest.
+    var i = 0
+    var below = 0
+    while i < s.counts.len() {
+      below += s.counts[i] - if has_before and i < b.counts.len() { b.counts[i] } else { 0 }
+      out.counts.push(s.counts[i] - if has_before and i < b.counts.len() { b.counts[i] } else { 0 })
+      i += 1
+    }
+    out.counts.push(out.count - below)
+    for ex in s.bucket_ex {
+      if ex.trace_id != "" {
+        out.exemplars.push(ex)
+      }
+    }
+    out
+  }
+}
+
+extend Registry {
+  /*
+    The registry as OTLP metrics. Prometheus's names stay, without a
+    counter's _total (OpenMetrics' family name, as OpenTelemetry's
+    Prometheus rules say); _seconds and _bytes give the unit.
+  */
+  fn otlp_metrics(self, temporality: Temporality, now: Int) -> List[OtlpMetric] {
+    var out: List[OtlpMetric] = []
+    let started = os.usage().started_ms
+    for p in runtime_list() {
+      out.push(self.plain_otlp(p, temporality, started, now))
+    }
+    for name in self.order {
+      match self.families[name] {
+        some(f) -> out.push(self.family_otlp(name, f, temporality, now))
+        none -> {}
+      }
+      match self.watchers[name] {
+        some(w) -> {
+          let read = w.read
+          out.push(self.plain_otlp(Plain(name, w.help, w.kind, [], read()), temporality, started, now))
+        }
+        none -> {}
+      }
+    }
+    out
+  }
+
+  fn plain_otlp(self, p: Plain, temporality: Temporality, started: Int, now: Int) -> OtlpMetric {
+    if p.kind != "counter" {
+      return OtlpMetric(p.name, p.help, unit_of(p.name), "gauge", false, 0, [point(p.labels, started, now, p.value)])
+    }
+    let delta = delta_for(temporality, true)
+    var value = p.value
+    var start = started
+    if delta {
+      match self.sent["{p.name}\n"] {
+        some(before) -> {
+          value = if p.value >= before.value { p.value - before.value } else { p.value }
+          start = self.sent_ms
+        }
+        none -> {}
+      }
+    }
+    OtlpMetric(otlp_name(p.name, "counter"), p.help, unit_of(p.name), "sum", true, if delta { 1 } else { 2 }, [point(p.labels, start, now, value)])
+  }
+
+  fn family_otlp(self, name: String, f: Family, temporality: Temporality, now: Int) -> OtlpMetric {
+    let delta = delta_for(temporality, false) and (f.kind == "counter" or f.kind == "histogram")
+    var points: List[OtlpPoint] = []
+    for key in f.series.keys() {
+      let s = f.series[key] ?? f.new_series()
+      let before: Series? = if delta { self.sent["{name}\n{key}"] } else { none }
+      var start = s.created_ms
+      match before {
+        some(_) -> start = self.sent_ms
+        none -> {}
+      }
+      var p = point(s.labels, start, now, s.value)
+      match f.kind {
+        "counter" -> {
+          match before {
+            some(b) -> p.value = if s.value >= b.value { s.value - b.value } else { s.value }
+            none -> {}
+          }
+          if s.ex.trace_id != "" {
+            p.exemplars = [s.ex]
+          }
+        }
+        "histogram" -> p = f.histogram_point(s, before, p)
+        "summary" -> {
+          let fresh = if f.goals.quantiles.len() > 0 { f.goals.quantiles_now(s, now) } else { s }
+          p.count = fresh.count
+          p.sum = fresh.sum
+          if f.goals.quantiles.len() > 0 {
+            let head = fresh.summary.streams[fresh.summary.head]
+            for q in f.goals.quantiles {
+              p.quantiles.push(q)
+              p.values.push(f.goals.stream_query(head, q))
+            }
+          }
+        }
+        _ -> {}
+      }
+      points.push(p)
+    }
+    let data = match f.kind {
+      "counter" -> "sum"
+      "histogram" -> if f.native.on { "exponential_histogram" } else { "histogram" }
+      "summary" -> "summary"
+      _ -> "gauge"
+    }
+    let t = if data == "gauge" or data == "summary" { 0 } else if delta { 1 } else { 2 }
+    OtlpMetric(otlp_name(name, f.kind), f.help, unit_of(name), data, f.kind == "counter", t, points)
+  }
+
+  // After a delta send: every series as it was sent, for the next one.
+  fn remember_sent(self, now: Int) -> Registry {
+    var r = self
+    var sent: Map[String, Series] = {}
+    for name in r.order {
+      match r.families[name] {
+        some(f) -> {
+          for key in f.series.keys() {
+            match f.series[key] {
+              some(s) -> sent["{name}\n{key}"] = s
+              none -> {}
+            }
+          }
+        }
+        none -> {}
+      }
+      match r.watchers[name] {
+        some(w) -> {
+          let read = w.read
+          sent["{name}\n"] = value_series(read())
+        }
+        none -> {}
+      }
+    }
+    for p in runtime_list() {
+      sent["{p.name}\n"] = value_series(p.value)
+    }
+    r.sent = sent
+    r.sent_ms = now
+    r
+  }
+}
+
+private fn point(labels: List[String], start_ms: Int, now: Int, value: Float) -> OtlpPoint {
+  OtlpPoint(labels, start_ms * 1000000, now * 1000000, value, 0, 0.0, [], [], 0, 0, 0.0, 0, [], 0, [], [], [], [])
+}
+
+fn points_in(metrics: List[OtlpMetric]) -> Int {
+  var n = 0
+  for m in metrics {
+    n += m.points.len()
+  }
+  n
+}
+
+// Counters and histograms you update are sent as deltas under Delta and
+// LowMemory; the ones read when sent (watched, the program's own) only
+// under Delta.
+private fn delta_for(temporality: Temporality, read_when_sent: Bool) -> Bool {
+  temporality == sending_metrics.Delta or (temporality == sending_metrics.LowMemory and not read_when_sent)
+}
+
+private fn otlp_name(name: String, kind: String) -> String {
+  if kind == "counter" and name.ends_with("_total") { name.slice(0, name.len() - 6) } else { name }
+}
+
+private fn unit_of(name: String) -> String {
+  let base = name.replace("_total", "")
+  if base.ends_with("_seconds") {
+    return "s"
+  }
+  if base.ends_with("_bytes") {
+    return "By"
+  }
+  ""
+}
+
+// A series holding only a value: a watched or the program's own counter,
+// as last sent.
+private fn value_series(v: Float) -> Series {
+  var out = new_family("gauge").new_series()
+  out.value = v
+  out
+}

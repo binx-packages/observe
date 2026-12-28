@@ -1,0 +1,304 @@
+/*
+  The registry: the process that holds every metric.
+*/
+
+import time
+import metrics.counting.{Metric, default_buckets, exponential_buckets}
+import metrics.exemplars.{no_exemplar}
+import metrics.families.{Family, Series}
+import metrics.names.{label_text, metric_name}
+import metrics.native_histograms.{no_native}
+import metrics.otlp_points.{OtlpPage, points_in}
+import metrics.runtime.{runtime_metrics}
+import metrics.summaries.{Goals}
+import metrics.text_format.{render_family, render_watcher}
+import metrics.{protobuf_format, sending_metrics}
+
+// Everything the registry holds.
+type Registry {
+  families: Map[String, Family]
+  // Names in the order first seen.
+  order: List[String]
+  watchers: Map[String, Watcher]
+  // For OTLP's delta temporality: each series as last sent, by family and
+  // labels, and when.
+  sent: Map[String, Series]
+  sent_ms: Int
+
+  fn apply(self, m: Metric) -> Registry {
+    var r = self
+    match m {
+      Count(name, labels, by, ex) -> r = r.update(metric_name(name), "counter", fn(f: Family) => f.count_in(labels, by, ex))
+      Set(name, labels, value) -> r = r.update(metric_name(name), "gauge", fn(f: Family) => f.put(labels, value, false))
+      Change(name, labels, by) -> r = r.update(metric_name(name), "gauge", fn(f: Family) => f.put(labels, by, true))
+      Record(name, labels, value, ex) -> r = r.update(metric_name(name), "histogram", fn(f: Family) => f.observe_value(labels, value, ex))
+      Summarize(name, labels, value) -> r = r.update(metric_name(name), "summary", fn(f: Family) => f.summary_value(labels, value))
+      Describe(name, help) -> {
+        let n = metric_name(name)
+        match r.watchers[n] {
+          some(w) -> {
+            var watched = w
+            watched.help = help
+            r.watchers[n] = watched
+          }
+          none -> {
+            r = r.known(n, "untyped")
+            var f = r.families[n] ?? new_family("untyped")
+            f.help = help
+            r.families[n] = f
+          }
+        }
+      }
+      Buckets(name, bounds) -> {
+        let n = metric_name(name)
+        match valid_bounds(bounds) {
+          some(b) -> r = r.update(n, "histogram", fn(f: Family) -> Family {
+            var g = f
+            g.bounds = b
+            g.explicit = true
+            g.series = {}
+            g.keys = []
+            g
+          })
+          none -> r = r.misuse(n, "its bucket limits aren't in increasing order")
+        }
+      }
+      Objectives(name, goals) -> r = r.update(metric_name(name), "summary", fn(f: Family) -> Family {
+        var g = f
+        g.goals = goals
+        g.series = {}
+        g.keys = []
+        g
+      })
+      Native(name, opts) -> {
+        let n = metric_name(name)
+        if opts.on {
+          r = r.update(n, "histogram", fn(f: Family) -> Family {
+            var g = f
+            g.native = opts
+            // Only native buckets, unless limits were chosen (as in Go).
+            if not g.explicit {
+              g.bounds = []
+            }
+            g.series = {}
+            g.keys = []
+            g
+          })
+        } else {
+          r = r.misuse(n, "its bucket factor must be above 1")
+        }
+      }
+      Watch(name, kind, help, read) -> {
+        let n = metric_name(name)
+        if r.families.has(n) {
+          r = r.misuse(n, "it is already a {(r.families[n] ?? new_family("")).kind}")
+        } else {
+          if not r.watchers.has(n) {
+            r.order.push(n)
+          }
+          r.watchers[n] = Watcher(kind, help, read)
+        }
+      }
+      Forget(name, labels) -> {
+        let n = metric_name(name)
+        match r.families[n] {
+          some(f) -> {
+            var g = f
+            let key = label_text(labels, reserved(f.kind))
+            g.series.remove(key)
+            var keys: List[String] = []
+            for k in g.keys {
+              if k != key {
+                keys.push(k)
+              }
+            }
+            g.keys = keys
+            r.families[n] = g
+          }
+          none -> {}
+        }
+      }
+      Reset(name) -> {
+        let n = metric_name(name)
+        match r.families[n] {
+          some(f) -> {
+            var g = f
+            g.series = {}
+            g.keys = []
+            r.families[n] = g
+          }
+          none -> {}
+        }
+      }
+      Unregister(name) -> {
+        let n = metric_name(name)
+        r.families.remove(n)
+        r.watchers.remove(n)
+        var order: List[String] = []
+        for o in r.order {
+          if o != n {
+            order.push(o)
+          }
+        }
+        r.order = order
+      }
+      Scrape(reply, open) -> reply.send(r.render(open))
+      ScrapeProto(reply) -> reply.send(r.render_proto())
+      ScrapeOtlp(reply, o, as_json, temporality) -> {
+        let now = time.now_ms()
+        let metrics = r.otlp_metrics(temporality, now)
+        reply.send(OtlpPage(if as_json { o.metrics_json(metrics).to_bytes() } else { o.metrics_proto_otlp(metrics) }, points_in(metrics)))
+        if temporality != sending_metrics.Cumulative {
+          r = r.remember_sent(now)
+        }
+      }
+    }
+    r
+  }
+
+  // Puts `name` in the order the first time it's seen, of `kind`.
+  fn known(self, name: String, kind: String) -> Registry {
+    var r = self
+    if not r.families.has(name) {
+      r.order.push(name)
+      r.families[name] = fresh(name, kind)
+    }
+    r
+  }
+
+  /*
+    Applies `change` to the family `name`, made of `kind` the first time. A
+    family is of one kind: using a counter as a gauge changes nothing, and
+    observe_metric_errors_total{metric, reason} counts it (Go would panic).
+  */
+  fn update(self, name: String, kind: String, change: fn(Family) -> Family) -> Registry {
+    if self.watchers.has(name) {
+      return self.misuse(name, "it is watched")
+    }
+    var r = self.known(name, kind)
+    var f = r.families[name] ?? fresh(name, kind)
+    if f.kind == "untyped" {
+      f.kind = kind
+    }
+    if f.kind != kind {
+      return r.misuse(name, "it is a {f.kind}, used as a {kind}")
+    }
+    r.families[name] = change(f)
+    r
+  }
+
+  fn misuse(self, name: String, why: String) -> Registry {
+    let errors = "observe_metric_errors_total"
+    if name == errors {
+      return self
+    }
+    self.update(errors, "counter", fn(f: Family) => f.count_in(["metric", name, "reason", why], 1.0, no_exemplar()))
+  }
+
+  /*
+    Every family, in the order first seen, after the program's own metrics:
+    in Prometheus's text format, or (`open`) in OpenMetrics, which also
+    carries exemplars and ends with `# EOF`.
+  */
+  fn render(self, open: Bool) -> String {
+    var out = runtime_metrics(open)
+    let now = time.now_ms()
+    for name in self.order {
+      match self.families[name] {
+        some(f) -> out = out + render_family(name, f, open, now)
+        none -> {}
+      }
+      match self.watchers[name] {
+        some(w) -> out = out + render_watcher(name, w, open)
+        none -> {}
+      }
+    }
+    if open {
+      out = out + "# EOF\n"
+    }
+    out
+  }
+}
+
+// A metric read at each scrape.
+type Watcher {
+  kind: String
+  help: String
+  read: fn() -> Float
+}
+
+// The registry: the one process that holds every metric.
+fn registry() {
+  let inbox: Channel[Metric] = channel_named("observe.metrics")
+  var r = Registry({}, [], {}, {}, time.now_ms())
+  for m in inbox {
+    r = r.apply(m)
+  }
+}
+
+// Increasing limits, without a last +Inf (the +Inf bucket is always
+// there); none if they don't increase.
+private fn valid_bounds(bounds: List[Float]) -> List[Float]? {
+  var out: List[Float] = []
+  var i = 0
+  while i < bounds.len() {
+    let b = bounds[i]
+    if b > 1.7976931348623157e308 and i == bounds.len() - 1 {
+      break
+    }
+    if b.is_nan() or (i > 0 and b <= bounds[i - 1]) {
+      return none
+    }
+    out.push(b)
+    i += 1
+  }
+  out
+}
+
+fn new_family(kind: String) -> Family {
+  Family(kind, "", default_buckets(), false, Goals([], [], 600_000, 5), no_native(), [], {})
+}
+
+// A new family; the package's own metrics come with their HELP text, and
+// body sizes with buckets from 100 bytes to 100 MB.
+private fn fresh(name: String, kind: String) -> Family {
+  var f = new_family(kind)
+  f.help = known_help(name)
+  if name.ends_with("_body_size_bytes") and name.starts_with("http_server_") {
+    f.bounds = exponential_buckets(100.0, 10.0, 7)
+  }
+  // OpenTelemetry's advice for database calls: 1 ms to 10 s.
+  if name == "db_client_operation_duration_seconds" {
+    f.bounds = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0]
+  }
+  f
+}
+
+// The HELP text of the metrics this package makes itself.
+private fn known_help(name: String) -> String {
+  match name {
+    "http_server_requests_total" -> "HTTP requests answered, by method, route and status."
+    "http_server_request_duration_seconds" -> "Time to answer an HTTP request, in seconds."
+    "http_server_active_requests" -> "HTTP requests being answered now."
+    "http_server_request_body_size_bytes" -> "Size of HTTP request bodies, in bytes."
+    "http_server_response_body_size_bytes" -> "Size of HTTP response bodies, in bytes."
+    "observe_spans_exported_total" -> "Spans the collector received."
+    "observe_spans_dropped_total" -> "Spans not sent, by why."
+    "observe_log_records_exported_total" -> "Log records the collector received."
+    "observe_log_records_dropped_total" -> "Log records not sent, by why."
+    "observe_metric_points_exported_total" -> "Metric points the collector received."
+    "observe_metric_points_dropped_total" -> "Metric points not sent, by why."
+    "observe_metric_errors_total" -> "Metric calls refused, by metric and reason."
+    "db_client_operation_duration_seconds" -> "Time a database statement took, in seconds."
+    _ -> ""
+  }
+}
+
+// The label name that would clash with the kind's own (`le`, `quantile`).
+private fn reserved(kind: String) -> String {
+  match kind {
+    "histogram" -> "le"
+    "summary" -> "quantile"
+    _ -> ""
+  }
+}

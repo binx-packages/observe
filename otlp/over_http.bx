@@ -1,0 +1,231 @@
+/*
+  OTLP over HTTP: a request, and what the collector answers.
+*/
+
+import json
+import math
+import net
+import time
+import tls
+import otlp.exporter.{Target, min}
+import otlp.over_grpc.{grpc_retryable}
+import otlp.protobuf_wire.{pb_empty}
+
+// The collector's answer to one request.
+type Answer {
+  // The HTTP status; 0 when there was no HTTP answer.
+  code: Int
+  // Why it failed, for observe_spans_dropped_total ("" when it didn't).
+  why: String
+  // Retry-After, in ms (-1: none given).
+  retry_after_ms: Int
+  body: Bytes
+  // The body is JSON (by its Content-Type); protobuf otherwise.
+  json: Bool
+
+  // Worth sending again: no answer, or an HTTP status OTLP calls temporary.
+  fn retryable(self) -> Bool {
+    self.code == 0 or self.code == 429 or self.code == 502 or self.code == 503 or self.code == 504 or grpc_retryable(self.code, self.retry_after_ms)
+  }
+}
+
+// The collector's partial success: how many spans, metric points or log
+// records it refused (0 when it took them all, or didn't say).
+type Partial {
+  partialSuccess: Rejected?
+}
+
+type Rejected {
+  rejectedSpans: String?
+  rejectedDataPoints: String?
+  rejectedLogRecords: String?
+}
+
+type PartialNumber {
+  partialSuccess: RejectedNumber
+}
+
+type RejectedNumber {
+  rejectedSpans: Int?
+  rejectedDataPoints: Int?
+  rejectedLogRecords: Int?
+}
+
+extend Target {
+  // Connects over TLS, the handshake included in the time limit.
+  fn connect_tls(self, protocols: List[String]) -> tls.Conn! {
+    var how = tls.client()
+    how.ca_file = self.o.ca_file
+    how.protocols = protocols
+    tls.connect_using(self.host, self.port, how, self.o.timeout_ms)
+  }
+
+  /*
+    One HTTP request and its answer, on a new connection: `extra` headers
+    (name and value pairs) and then the target's own. No Content-Type
+    when `kind` is "".
+  */
+  fn exchange(self, method: String, kind: String, extra: List[String], body: Bytes) -> Answer {
+    var head = "{method} {self.path} HTTP/1.1\r\nHost: {self.host}:{self.port}\r\n"
+    if kind != "" {
+      head = head + "Content-Type: {kind}\r\n"
+    }
+    head = head + "Content-Length: {body.len()}\r\nConnection: close\r\nUser-Agent: binx-observe/0.1.0\r\n"
+    let all = chunks_of(extra, self.o.headers)
+    var i = 0
+    while i + 1 < all.len() {
+      head = head + "{all[i]}: {all[i + 1]}\r\n"
+      i += 2
+    }
+    let request = (head + "\r\n").to_bytes() + body
+    let deadline = time.now_ms() + self.o.timeout_ms
+    if self.https {
+      let c = self.connect_tls([]) catch e {
+        return Answer(0, "can't connect with TLS", -1, pb_empty(), false)
+      }
+      // A write that fails shows up as no answer.
+      let _ = c.write_bytes_within(request, exporter.left(deadline)) ?? false
+      let a = answer_of(fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
+      c.close()
+      return a
+    }
+    let c = net.connect_within(self.host, self.port, self.o.timeout_ms) catch e {
+      return Answer(0, "can't connect", -1, pb_empty(), false)
+    }
+    let _ = c.write_bytes_within(request, exporter.left(deadline)) ?? false
+    let a = answer_of(fn(ms: Int) => c.read_bytes_within(ms) ?? none, deadline)
+    c.close()
+    a
+  }
+}
+
+// `ms`, 50% more or less at random (as OpenTelemetry's exporters wait).
+fn jitter(ms: Int) -> Int {
+  let half = ms / 2
+  ms - half + math.random_int(0, 2 * half)
+}
+
+fn rejected_of(body: String) -> Int {
+  // OTLP's JSON writes 64-bit counts as text ("3"), some servers as numbers.
+  let as_text: Partial? = json.decode(body)
+  match as_text {
+    some(p) -> {
+      match p.partialSuccess {
+        // One of them is set: the one for the signal sent.
+        some(r) -> return count_text(r.rejectedSpans) + count_text(r.rejectedDataPoints) + count_text(r.rejectedLogRecords)
+        none -> return 0
+      }
+    }
+    none -> {}
+  }
+  let as_number: PartialNumber? = json.decode(body)
+  match as_number {
+    some(p) -> (p.partialSuccess.rejectedSpans ?? 0) + (p.partialSuccess.rejectedDataPoints ?? 0) + (p.partialSuccess.rejectedLogRecords ?? 0)
+    none -> 0
+  }
+}
+
+private fn count_text(n: String?) -> Int {
+  (n ?? "0").to_int() ?? 0
+}
+
+/*
+  Reads an HTTP answer with `read` (which waits at most the ms it's given),
+  until its body is complete or the connection closes. An answer still
+  incomplete at `deadline` is no answer (as in Go's exporter): the batch
+  is tried again.
+*/
+private fn answer_of(read: fn(Int) -> Bytes?, deadline: Int) -> Answer {
+  var data = pb_empty()
+  var whole = false
+  var late = false
+  while not whole and not late {
+    let left = deadline - time.now_ms()
+    if left <= 0 {
+      // Data kept coming, but not all of it in time.
+      late = true
+    } else {
+      match read(left) {
+        some(part) -> {
+          data = data + part
+          whole = answer_complete(data)
+        }
+        none -> {
+          // Closed (the end of an answer without Content-Length), or no
+          // more data in time.
+          late = time.now_ms() >= deadline
+          break
+        }
+      }
+    }
+  }
+  let split = data.find("\r\n\r\n".to_bytes()) ?? -1
+  let head = if split >= 0 { data.slice(0, split).to_string() ?? "" } else { data.slice(0, min(data.len(), 16)).to_string() ?? "" }
+  let code = status_code(head)
+  // Whole: every byte Content-Length announced came, or, without one, the
+  // collector closed the connection after its head (the end of such an
+  // answer). Anything less was cut short.
+  let ended = whole or not late and split >= 0 and header_of(head, "content-length") == ""
+  if code == 0 or not ended {
+    return Answer(0, "no answer", -1, pb_empty(), false)
+  }
+  let body = data.slice(split + 4, data.len())
+  let why = if code >= 200 and code < 300 { "" } else { "HTTP {code}" }
+  Answer(code, why, retry_after(head), body, header_of(head, "content-type").contains("json"))
+}
+
+// The head and the whole body (by Content-Length) have arrived.
+private fn answer_complete(data: Bytes) -> Bool {
+  match data.find("\r\n\r\n".to_bytes()) {
+    some(split) -> {
+      let head = data.slice(0, split).to_string() ?? ""
+      let size = header_of(head, "content-length").to_int() ?? -1
+      size >= 0 and data.len() - split - 4 >= size
+    }
+    none -> false
+  }
+}
+
+// A header's value in an HTTP head ("" when it's not there), by its name
+// in lower case.
+private fn chunks_of(a: List[String], b: List[String]) -> List[String] {
+  var out = a
+  for x in b {
+    out.push(x)
+  }
+  out
+}
+
+private fn header_of(head: String, name: String) -> String {
+  for line in head.split("\r\n") {
+    match line.find(":") {
+      some(i) -> {
+        if line.slice(0, i).trim().lower() == name {
+          return line.slice(i + 1, line.len()).trim()
+        }
+      }
+      none -> {}
+    }
+  }
+  ""
+}
+
+// Retry-After in ms: its number of seconds (-1 when there's none, or it's
+// a date, which collectors don't send).
+private fn retry_after(head: String) -> Int {
+  match header_of(head, "retry-after").to_int() {
+    some(s) -> if s >= 0 { s * 1000 } else { -1 }
+    none -> -1
+  }
+}
+
+// "HTTP/1.1 200 OK..." -> 200; 0 if it isn't an HTTP answer.
+private fn status_code(answer: String) -> Int {
+  if not answer.starts_with("HTTP/") {
+    return 0
+  }
+  match answer.find(" ") {
+    some(i) -> if answer.len() >= i + 4 { answer.slice(i + 1, i + 4).to_int() ?? 0 } else { 0 }
+    none -> 0
+  }
+}

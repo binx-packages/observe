@@ -1,0 +1,98 @@
+/*
+  Attributes: a name, and a value of any kind OpenTelemetry has.
+*/
+
+import otlp.attribute_format.{scalar_json, scalar_proto}
+import otlp.protobuf_wire.{pb_empty, pb_message}
+
+/*
+  An attribute: a name and a value of one of OpenTelemetry's types. Make
+  one with observe.text, observe.int, observe.float or observe.bool (or
+  texts, ints, floats, bools for a list).
+
+    s = s.with_attrs([observe.int("items", 3), observe.bool("gift", true)])
+*/
+type Attribute {
+  key: String
+  // "s" text, "i" whole number, "f" decimal, "b" true or false; upper
+  // case for a list of them.
+  kind: String
+  values: List[String]
+
+  fn value_json(self, length: Int) -> String {
+    let one = self.kind.lower()
+    if self.kind == one {
+      return scalar_json(one, self.values[0], length)
+    }
+    var items = ""
+    for v in self.values {
+      items = items + (if items == "" { "" } else { "," }) + scalar_json(one, v, length)
+    }
+    '{"arrayValue":{"values":[' + items + "]}}"
+  }
+
+  // An AnyValue: its one field is always written, even when it's 0 or "".
+  fn any_value(self, length: Int) -> Bytes {
+    let one = self.kind.lower()
+    if self.kind == one {
+      return scalar_proto(one, self.values[0], length)
+    }
+    var items = pb_empty()
+    for v in self.values {
+      items = items + pb_message(1, scalar_proto(one, v, length))
+    }
+    pb_message(5, items)
+  }
+}
+
+// A text attribute.
+fn text(key: String, value: String) -> Attribute {
+  Attribute(key, "s", [value])
+}
+
+// A whole-number attribute.
+fn int(key: String, value: Int) -> Attribute {
+  Attribute(key, "i", ["{value}"])
+}
+
+// A decimal attribute.
+fn float(key: String, value: Float) -> Attribute {
+  Attribute(key, "f", ["{value}"])
+}
+
+// A true-or-false attribute.
+fn bool(key: String, value: Bool) -> Attribute {
+  Attribute(key, "b", [if value { "true" } else { "false" }])
+}
+
+// A list of texts.
+fn texts(key: String, values: List[String]) -> Attribute {
+  Attribute(key, "S", values)
+}
+
+// A list of whole numbers.
+fn ints(key: String, values: List[Int]) -> Attribute {
+  var out: List[String] = []
+  for v in values {
+    out.push("{v}")
+  }
+  Attribute(key, "I", out)
+}
+
+// A list of decimals.
+fn floats(key: String, values: List[Float]) -> Attribute {
+  var out: List[String] = []
+  for v in values {
+    out.push("{v}")
+  }
+  Attribute(key, "F", out)
+}
+
+// A list of true-or-false values.
+fn bools(key: String, values: List[Bool]) -> Attribute {
+  var out: List[String] = []
+  for v in values {
+    out.push(if v { "true" } else { "false" })
+  }
+  Attribute(key, "B", out)
+}

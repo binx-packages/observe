@@ -1,0 +1,53 @@
+/*
+  Spans, logs and metrics at once: started from the environment, sent
+  now, shut down.
+*/
+
+import logs.sending_logs.{logs_from_env}
+import metrics.sending_metrics.{ask_metrics, metrics_from_env}
+import otlp.exporter.{ask_exporter, ask_signal}
+import traces.sending_spans.{trace_from_env}
+
+/*
+  Sends every span ended so far, every log record written and the
+  metrics, to the collector now, and waits for its answers: call it
+  before a program ends, or what its last seconds made is lost. true if
+  it all arrived (or nothing is sent anywhere). Waits at most a minute for
+  each; observe.flush_within(ms) chooses.
+*/
+fn flush() -> Bool {
+  flush_within(60000)
+}
+
+fn flush_within(ms: Int) -> Bool {
+  let spans = ask_exporter(ms, false)
+  let logs = ask_signal(ms, false, "logs")
+  let metrics = ask_metrics(false)
+  spans and logs and metrics
+}
+
+/*
+  Flushes, then stops sending: spans that end and records written
+  afterwards are dropped, and metrics are no longer sent. For the end of a
+  program, or before trace_to with another collector.
+*/
+fn shutdown() -> Bool {
+  let spans = ask_exporter(60000, true)
+  let logs = ask_signal(60000, true, "logs")
+  let metrics = ask_metrics(true)
+  spans and logs and metrics
+}
+
+/*
+  Traces, metrics and logs, each from OpenTelemetry's environment
+  variables (trace_from_env, metrics_from_env, logs_from_env): one call
+  in `main` sends whatever the environment asks for, as Go's autoexport
+  does. true if any of them started.
+*/
+@ignorable
+fn from_env() -> Bool {
+  let traces = trace_from_env()
+  let metrics = metrics_from_env()
+  let logs = logs_from_env()
+  traces or metrics or logs
+}

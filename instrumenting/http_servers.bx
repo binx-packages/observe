@@ -1,0 +1,89 @@
+/*
+  HTTP servers: a span and metrics for every request.
+*/
+
+import http
+import process
+import time
+import metrics.counting.{change_with, count_with, record_with}
+import traces.context.{extract, key_baggage}
+import traces.spans.{forget, start_span}
+
+/*
+  Wraps an HTTP handler: each request gets a server span (joined to the
+  caller's trace when it sends a traceparent) and is counted in
+  http_server_requests_total and http_server_request_duration_seconds, by
+  method, route and status.
+
+    http.serve(8080, observe.wrap(app))?
+*/
+fn wrap(app: fn(http.Request) -> http.Response) -> fn(http.Request) -> http.Response {
+  fn(req: http.Request) -> http.Response {
+    handle(app, req)
+  }
+}
+
+private fn handle(app: fn(http.Request) -> http.Response, req: http.Request) -> http.Response {
+  let started = time.now().ns
+  let route = route_of(req.path)
+  change_with("http_server_active_requests", ["method", req.method], 1.0)
+  // A connection serves its requests one after the other in one process:
+  // each starts clean, with what its own headers bring.
+  forget()
+  process.remove(key_baggage())
+  let _ = extract(fn(name: String) => req.header(name))
+  let s = start_span("{req.method} {route}", 2).attr("http.request.method", req.method).attr("url.path", req.path).attr("http.route", route)
+  let res = app(req)
+  let done = s.attr_int("http.response.status_code", res.code)
+  if res.code >= 500 {
+    done.fail("HTTP {res.code}")
+  } else {
+    done.end()
+  }
+  forget()
+  process.remove(key_baggage())
+  let seconds = (time.now().ns - started).to_float() / 1_000_000_000.0
+  count_with("http_server_requests_total", ["method", req.method, "route", route, "code", "{res.code}"], 1)
+  record_with("http_server_request_duration_seconds", ["method", req.method, "route", route], seconds)
+  record_with("http_server_request_body_size_bytes", ["method", req.method, "route", route], req.body.len().to_float())
+  record_with("http_server_response_body_size_bytes", ["method", req.method, "route", route], res.body.len().to_float())
+  change_with("http_server_active_requests", ["method", req.method], -1.0)
+  res
+}
+
+/*
+  The route a path belongs to, for metrics and span names: each part that
+  is a number or a long id becomes {id}, so /orders/1001 and /orders/1002
+  are counted together as /orders/{id} (a metric per order would make
+  Prometheus run out of memory).
+*/
+private fn route_of(path: String) -> String {
+  var out = ""
+  for part in path.split("/") {
+    if part == "" {
+      continue
+    }
+    out = out + "/" + if looks_like_id(part) { "\{id}" } else { part }
+  }
+  if out == "" { "/" } else { out }
+}
+
+private fn looks_like_id(part: String) -> Bool {
+  match part.to_int() {
+    some(_) -> return true
+    none -> {}
+  }
+  if part.len() < 16 {
+    return false
+  }
+  var i = 0
+  while i < part.len() {
+    let b = part.byte(i)
+    let ok = (b >= 48 and b <= 57) or (b >= 97 and b <= 102) or (b >= 65 and b <= 70) or b == 45
+    if not ok {
+      return false
+    }
+    i += 1
+  }
+  true
+}

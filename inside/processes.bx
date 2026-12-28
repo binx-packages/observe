@@ -1,0 +1,31 @@
+/*
+  Processes with a name, started once however many ask.
+*/
+
+import process
+
+// Is a process registered under this name running?
+fn running(name: String) -> Bool {
+  match process.named(name) {
+    some(_) -> true
+    none -> false
+  }
+}
+
+/*
+  Starts `body` in a process registered as `name`, unless another process
+  got the name first (two processes may try at the same moment): then the
+  new one leaves before doing anything. The name is given by the caller,
+  right after `spawn`, so no second one can start meanwhile.
+*/
+fn start_once(name: String, body: fn()) {
+  let go: Channel[Bool] = channel(1)
+  let p = spawn run_if(go, body)
+  go.send(process.register(p, name))
+}
+
+private fn run_if(go: Channel[Bool], body: fn()) {
+  if go.receive() ?? false {
+    body()
+  }
+}

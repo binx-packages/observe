@@ -10,6 +10,7 @@ import gzip
 import http
 import net
 import observe
+import metrics.{exemplars, exposing, names, summaries, text_format}
 import time
 
 // The lines of the text format (or OpenMetrics) that start with `prefix`.
@@ -92,7 +93,7 @@ fn test_bucket_helpers_make_go_s_limits() {
 fn numbers(xs: List[Float]) -> List[String] {
   var out: List[String] = []
   for x in xs {
-    out.push(observe.number(x))
+    out.push(names.number(x))
   }
   out
 }
@@ -186,7 +187,7 @@ fn shuffled(n: Int) -> List[Float] {
 }
 
 fn sort_ints(xs: List[Float]) -> List[Float] {
-  observe.sort_floats(xs)
+  summaries.sort_floats(xs)
 }
 
 /*
@@ -214,7 +215,7 @@ fn test_quantiles_stay_within_their_error() {
     i += 1
   }
   same(lines("p_sum_many_count"), ["p_sum_many_count 10000"])
-  assert_eq(observe.sort_floats([2.0, 1.0]).len(), 2)
+  assert_eq(summaries.sort_floats([2.0, 1.0]).len(), 2)
 }
 
 fn max(a: Int, b: Int) -> Int {
@@ -226,8 +227,8 @@ fn min(a: Int, b: Int) -> Int {
 }
 
 fn test_one_sample_needs_no_compressing() {
-  let g = observe.Goals([0.5], [0.05], 1000, 1)
-  assert_eq(g.compress(1.0, [observe.Sample(4.0, 1.0, 0.0)]).len(), 1)
+  let g = summaries.Goals([0.5], [0.05], 1000, 1)
+  assert_eq(g.compress(1.0, [summaries.Sample(4.0, 1.0, 0.0)]).len(), 1)
   assert_eq(g.compress(0.0, []).len(), 0)
 }
 
@@ -325,7 +326,7 @@ fn test_openmetrics_names_counters_and_ends_with_eof() {
 }
 
 fn test_openmetrics_numbers() {
-  same([observe.value_text(1.0, true), observe.value_text(0.25, true), observe.value_text(1.0 / 0.0, true), observe.value_text(0.0 / 0.0, true), observe.value_text(-1.0 / 0.0, true), observe.value_text(1.0e300, true), observe.value_text(3.0, false)], ["1.0", "0.25", "+Inf", "NaN", "-Inf", observe.number(1.0e300), "3"])
+  same([text_format.value_text(1.0, true), text_format.value_text(0.25, true), text_format.value_text(1.0 / 0.0, true), text_format.value_text(0.0 / 0.0, true), text_format.value_text(-1.0 / 0.0, true), text_format.value_text(1.0e300, true), text_format.value_text(3.0, false)], ["1.0", "0.25", "+Inf", "NaN", "-Inf", names.number(1.0e300), "3"])
 }
 
 // ---------------------------------------------------------------- exemplars
@@ -368,10 +369,10 @@ fn test_unsampled_or_traceless_counts_have_no_exemplar() {
 }
 
 fn test_exemplar_times_are_padded() {
-  let ex = observe.Exemplar("t1", "s1", 2.0, 1767225600005)
+  let ex = exemplars.Exemplar("t1", "s1", 2.0, 1767225600005)
   assert_eq(ex.exemplar_text(true), " # \{trace_id=\"t1\",span_id=\"s1\"} 2.0 1767225600.005")
-  assert_eq(observe.Exemplar("t", "s", 2.0, 1767225600050).exemplar_text(true), " # \{trace_id=\"t\",span_id=\"s\"} 2.0 1767225600.050")
-  assert_eq(observe.Exemplar("t", "s", 2.0, 1767225600500).exemplar_text(true), " # \{trace_id=\"t\",span_id=\"s\"} 2.0 1767225600.500")
+  assert_eq(exemplars.Exemplar("t", "s", 2.0, 1767225600050).exemplar_text(true), " # \{trace_id=\"t\",span_id=\"s\"} 2.0 1767225600.050")
+  assert_eq(exemplars.Exemplar("t", "s", 2.0, 1767225600500).exemplar_text(true), " # \{trace_id=\"t\",span_id=\"s\"} 2.0 1767225600.500")
   assert_eq(ex.exemplar_text(false), "")
 }
 
@@ -404,13 +405,13 @@ fn test_the_page_speaks_openmetrics_when_asked_and_gzip_when_accepted() {
 }
 
 fn test_gzip_is_read_from_accept_encoding() {
-  assert(observe.accepts_gzip("gzip"))
-  assert(observe.accepts_gzip("deflate, GZIP;q=0.5"))
-  assert(observe.accepts_gzip("br, gzip ; q=1"))
-  assert(not observe.accepts_gzip("gzip;q=0"))
-  assert(not observe.accepts_gzip("gzip; q=0.0"))
-  assert(not observe.accepts_gzip("br, deflate"))
-  assert(not observe.accepts_gzip(""))
+  assert(exposing.accepts_gzip("gzip"))
+  assert(exposing.accepts_gzip("deflate, GZIP;q=0.5"))
+  assert(exposing.accepts_gzip("br, gzip ; q=1"))
+  assert(not exposing.accepts_gzip("gzip;q=0"))
+  assert(not exposing.accepts_gzip("gzip; q=0.0"))
+  assert(not exposing.accepts_gzip("br, deflate"))
+  assert(not exposing.accepts_gzip(""))
 }
 
 fn test_the_program_reports_what_go_s_client_reports() {

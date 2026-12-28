@@ -8,6 +8,7 @@ import gzip
 import math
 import net
 import observe
+import otlp.{exporter, protobuf_wire, span_format}
 
 // ---------------------------------------------------------------- the wire format
 
@@ -16,51 +17,51 @@ fn hex(b: Bytes) -> String {
 }
 
 fn test_varints_are_protobufs() {
-  assert_eq(hex(observe.pb_varint(0)), "00")
-  assert_eq(hex(observe.pb_varint(1)), "01")
-  assert_eq(hex(observe.pb_varint(127)), "7f")
-  assert_eq(hex(observe.pb_varint(128)), "8001")
-  assert_eq(hex(observe.pb_varint(300)), "ac02")
+  assert_eq(hex(protobuf_wire.pb_varint(0)), "00")
+  assert_eq(hex(protobuf_wire.pb_varint(1)), "01")
+  assert_eq(hex(protobuf_wire.pb_varint(127)), "7f")
+  assert_eq(hex(protobuf_wire.pb_varint(128)), "8001")
+  assert_eq(hex(protobuf_wire.pb_varint(300)), "ac02")
   // A negative int64 takes ten bytes.
-  assert_eq(hex(observe.pb_varint(-1)), "ffffffffffffffffff01")
-  assert_eq(hex(observe.pb_varint(1 << 63)), "80808080808080808001")
+  assert_eq(hex(protobuf_wire.pb_varint(-1)), "ffffffffffffffffff01")
+  assert_eq(hex(protobuf_wire.pb_varint(1 << 63)), "80808080808080808001")
 }
 
 fn test_fields_are_keyed_and_empty_ones_left_out() {
-  assert_eq(hex(observe.pb_key(1, 2)), "0a")
-  assert_eq(hex(observe.pb_key(16, 5)), "8501")
-  assert_eq(hex(observe.pb_string(5, "GET")), "2a03474554")
-  assert_eq(hex(observe.pb_string(5, "")), "")
-  assert_eq(hex(observe.pb_uint(6, 2)), "3002")
-  assert_eq(hex(observe.pb_uint(6, 0)), "")
-  assert_eq(hex(observe.pb_fixed32(16, 257)), "8501" + "01010000")
-  assert_eq(hex(observe.pb_fixed64(7, 1)), "39" + "0100000000000000")
-  assert_eq(hex(observe.pb_id(2, "00f067aa0ba902b7")), "1208" + "00f067aa0ba902b7")
+  assert_eq(hex(protobuf_wire.pb_key(1, 2)), "0a")
+  assert_eq(hex(protobuf_wire.pb_key(16, 5)), "8501")
+  assert_eq(hex(protobuf_wire.pb_string(5, "GET")), "2a03474554")
+  assert_eq(hex(protobuf_wire.pb_string(5, "")), "")
+  assert_eq(hex(protobuf_wire.pb_uint(6, 2)), "3002")
+  assert_eq(hex(protobuf_wire.pb_uint(6, 0)), "")
+  assert_eq(hex(protobuf_wire.pb_fixed32(16, 257)), "8501" + "01010000")
+  assert_eq(hex(protobuf_wire.pb_fixed64(7, 1)), "39" + "0100000000000000")
+  assert_eq(hex(protobuf_wire.pb_id(2, "00f067aa0ba902b7")), "1208" + "00f067aa0ba902b7")
 }
 
 fn test_doubles_are_sent_bit_for_bit() {
-  assert_eq(observe.float_bits(1.0), 4607182418800017408)
-  assert_eq(observe.float_bits(-2.5), -4610560118520545280)
-  assert_eq(observe.float_bits(0.1), 4591870180066957722)
-  assert_eq(observe.float_bits(12.5), 4623226492472524800)
-  assert_eq(observe.float_bits(0.0), 0)
-  assert_eq(observe.float_bits(-0.0), 1 << 63)
+  assert_eq(protobuf_wire.float_bits(1.0), 4607182418800017408)
+  assert_eq(protobuf_wire.float_bits(-2.5), -4610560118520545280)
+  assert_eq(protobuf_wire.float_bits(0.1), 4591870180066957722)
+  assert_eq(protobuf_wire.float_bits(12.5), 4623226492472524800)
+  assert_eq(protobuf_wire.float_bits(0.0), 0)
+  assert_eq(protobuf_wire.float_bits(-0.0), 1 << 63)
   // The smallest and largest doubles, and one in between that has no
   // hidden 1 (subnormal).
-  assert_eq(observe.float_bits("5e-324".to_float() ?? 0.0), 1)
-  assert_eq(observe.float_bits("2.2250738585072014e-308".to_float() ?? 0.0), 4503599627370496)
-  assert_eq(observe.float_bits("1e-310".to_float() ?? 0.0), 20240225330731)
-  assert_eq(observe.float_bits("1.7976931348623157e308".to_float() ?? 0.0), 9218868437227405311)
+  assert_eq(protobuf_wire.float_bits("5e-324".to_float() ?? 0.0), 1)
+  assert_eq(protobuf_wire.float_bits("2.2250738585072014e-308".to_float() ?? 0.0), 4503599627370496)
+  assert_eq(protobuf_wire.float_bits("1e-310".to_float() ?? 0.0), 20240225330731)
+  assert_eq(protobuf_wire.float_bits("1.7976931348623157e308".to_float() ?? 0.0), 9218868437227405311)
   let inf = math.pow(10.0, 400.0)
-  assert_eq(observe.float_bits(inf), 9218868437227405312)
-  assert_eq(observe.float_bits(-inf), -4503599627370496)
-  assert_eq(observe.float_bits((-1.0).sqrt()), 9221120237041090560)
+  assert_eq(protobuf_wire.float_bits(inf), 9218868437227405312)
+  assert_eq(protobuf_wire.float_bits(-inf), -4503599627370496)
+  assert_eq(protobuf_wire.float_bits((-1.0).sqrt()), 9221120237041090560)
 }
 
 // ---------------------------------------------------------------- a batch, read back
 
 fn field(msg: Bytes, n: Int) -> Bytes {
-  observe.pb_field(msg, n) ?? panic("field {n} is missing")
+  protobuf_wire.pb_field(msg, n) ?? panic("field {n} is missing")
 }
 
 fn all_fields(msg: Bytes, n: Int) -> List[Bytes] {
@@ -68,18 +69,18 @@ fn all_fields(msg: Bytes, n: Int) -> List[Bytes] {
   var out: List[Bytes] = []
   var at = 0
   while at < msg.len() {
-    let key = observe.pb_read_varint(msg, at)
+    let key = protobuf_wire.pb_read_varint(msg, at)
     let wire = key.value & 7
     var start = key.next
     var end = key.next
     if wire == 0 {
-      end = observe.pb_read_varint(msg, start).next
+      end = protobuf_wire.pb_read_varint(msg, start).next
     } else if wire == 1 {
       end = start + 8
     } else if wire == 5 {
       end = start + 4
     } else {
-      let len = observe.pb_read_varint(msg, start)
+      let len = protobuf_wire.pb_read_varint(msg, start)
       start = len.next
       end = len.next + len.value
     }
@@ -93,7 +94,7 @@ fn all_fields(msg: Bytes, n: Int) -> List[Bytes] {
 
 // The message has no field n.
 fn absent(msg: Bytes, n: Int) -> Bool {
-  match observe.pb_field(msg, n) {
+  match protobuf_wire.pb_field(msg, n) {
     some(_) -> false
     none -> true
   }
@@ -104,17 +105,17 @@ fn text_of(msg: Bytes, n: Int) -> String {
 }
 
 fn number_of(msg: Bytes, n: Int) -> Int {
-  observe.pb_read_varint(field(msg, n), 0).value
+  protobuf_wire.pb_read_varint(field(msg, n), 0).value
 }
 
-fn done(status: Int) -> observe.Done {
+fn done(status: Int) -> span_format.Done {
   var s = observe.Span("GET /orders/\{id}", "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", "b7ad6b7169203331", true, 2, 1000,
     [], [], [], "congo=t61rcWkgMzE", true, true)
   s = s.with_attr(observe.text("city", "Montréal")).with_attr(observe.int("items", 3)).with_attr(observe.float("weight", 12.5))
   s = s.with_attr(observe.bool("gift", true)).with_attr(observe.texts("tags", ["fragile", "express"])).with_attr(observe.int("items", -4))
   s = s.event_with("cache miss", [observe.text("cache", "orders")])
   s = s.link_with("00-11111111111111111111111111111111-2222222222222222-01", [observe.bool("retry", false)])
-  observe.Done(s, 5000, status, "card declined")
+  span_format.Done(s, 5000, status, "card declined")
 }
 
 fn spans_of(batch: Bytes) -> List[Bytes] {
@@ -123,7 +124,7 @@ fn spans_of(batch: Bytes) -> List[Bytes] {
 }
 
 fn test_a_batch_reads_back_field_by_field() {
-  let t = observe.target_of("http://127.0.0.1:4318", observe.options("orders")) ?? panic("target")
+  let t = exporter.target_of("http://127.0.0.1:4318", observe.options("orders")) ?? panic("target")
   let batch = t.otlp_proto([done(2)])
   let rs = field(batch, 1)
   // The resource names the service.
@@ -158,8 +159,8 @@ fn test_a_batch_reads_back_field_by_field() {
   assert_eq(text_of(attrs[0], 1), "city")
   assert_eq(text_of(field(attrs[0], 2), 1), "Montréal")
   assert_eq(text_of(attrs[1], 1), "items")
-  assert_eq(observe.pb_read_varint(field(field(attrs[1], 2), 3), 0).value, -4)
-  assert_eq(field(field(attrs[2], 2), 4).int64_le(0), observe.float_bits(12.5))
+  assert_eq(protobuf_wire.pb_read_varint(field(field(attrs[1], 2), 3), 0).value, -4)
+  assert_eq(field(field(attrs[2], 2), 4).int64_le(0), protobuf_wire.float_bits(12.5))
   assert_eq(number_of(field(attrs[3], 2), 2), 1)
   let list = all_fields(field(field(attrs[4], 2), 5), 1)
   assert_eq(list.len(), 2)
@@ -181,7 +182,7 @@ fn test_a_batch_reads_back_field_by_field() {
 }
 
 fn test_an_ok_status_has_no_message_and_unset_none() {
-  let t = observe.target_of("http://127.0.0.1:4318", observe.options("orders")) ?? panic("target")
+  let t = exporter.target_of("http://127.0.0.1:4318", observe.options("orders")) ?? panic("target")
   let ok = spans_of(t.otlp_proto([done(1)]))[0]
   let status = field(ok, 15)
   assert(absent(status, 2))
@@ -196,7 +197,7 @@ fn test_limits_drop_and_count_as_in_json() {
   o.attr_length = 3
   o.event_count = 0
   o.link_count = 0
-  let t = observe.target_of("http://127.0.0.1:4318", o) ?? panic("target")
+  let t = exporter.target_of("http://127.0.0.1:4318", o) ?? panic("target")
   let s = spans_of(t.otlp_proto([done(0)]))[0]
   let attrs = all_fields(s, 9)
   assert_eq(attrs.len(), 2)
@@ -224,18 +225,18 @@ fn bytes(h: String) -> Bytes {
 
 fn test_a_protobuf_partial_success_is_read() {
   // partial_success { rejected_spans: 7, error_message: "x" }
-  assert_eq(observe.rejected_of_proto(bytes("0a05" + "0807" + "1201" + "78")), 7)
-  assert_eq(observe.rejected_of_proto(bytes("0a00")), 0)
-  assert_eq(observe.rejected_of_proto(bytes("")), 0)
+  assert_eq(protobuf_wire.rejected_of_proto(bytes("0a05" + "0807" + "1201" + "78")), 7)
+  assert_eq(protobuf_wire.rejected_of_proto(bytes("0a00")), 0)
+  assert_eq(protobuf_wire.rejected_of_proto(bytes("")), 0)
   // Unknown fields of every wire type are skipped.
-  assert_eq(observe.rejected_of_proto(bytes("0801" + "11" + "0000000000000000" + "1d" + "00000000" + "0a02" + "0803")), 3)
+  assert_eq(protobuf_wire.rejected_of_proto(bytes("0801" + "11" + "0000000000000000" + "1d" + "00000000" + "0a02" + "0803")), 3)
   // Broken: cut short, a length past the end, a varint that never ends,
   // a wire type that doesn't exist.
-  assert_eq(observe.rejected_of_proto(bytes("0a05" + "08")), 0)
-  assert_eq(observe.rejected_of_proto(bytes("11" + "0000")), 0)
-  assert_eq(observe.rejected_of_proto(bytes("ffffffffffffffffffffff")), 0)
-  assert_eq(observe.rejected_of_proto(bytes("0f")), 0)
-  assert_eq(observe.rejected_of_proto(bytes("0a02" + "08")), 0)
+  assert_eq(protobuf_wire.rejected_of_proto(bytes("0a05" + "08")), 0)
+  assert_eq(protobuf_wire.rejected_of_proto(bytes("11" + "0000")), 0)
+  assert_eq(protobuf_wire.rejected_of_proto(bytes("ffffffffffffffffffffff")), 0)
+  assert_eq(protobuf_wire.rejected_of_proto(bytes("0f")), 0)
+  assert_eq(protobuf_wire.rejected_of_proto(bytes("0a02" + "08")), 0)
 }
 
 // ---------------------------------------------------------------- sent to a collector
