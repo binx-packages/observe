@@ -202,7 +202,19 @@ extend Target {
         }
       }
     }
-    grpc_answer(status, grpc, message_text, details, data)
+    grpc_answer(status, grpc, self.without_keys(message_text), details, data)
+  }
+
+  // What the collector says, without the values of our own headers: it can repeat
+  // what it was sent, and an API key is one of them.
+  private fn without_keys(self, text: String) -> String {
+    var out = text
+    for i, value in self.o.headers {
+      if i % 2 == 1 and value.len() > 3 {
+        out = out.replace(value, "[hidden]")
+      }
+    }
+    out
   }
 }
 

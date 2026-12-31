@@ -347,6 +347,17 @@ fn test_grpc_errors_are_named_and_sorted_for_retries() {
   assert_eq(over_grpc.grpc_code_name(-1), "-1")
 }
 
+// A collector that repeats the API key it was sent: `why` goes into a metric.
+fn test_a_key_that_the_collector_repeats_is_hidden() {
+  var t = target(observe.NoCompression)
+  t.o.headers = ["x-api-key", "maple-syrup", "x-team", "ab"]
+  let answer = headers([":status", "200", "grpc-status", "16", "grpc-message", "no key maple-syrup, ab"], true)
+  let next: Channel[Bytes] = channel(1)
+  next.send(answer)
+  let a = t.grpc_call("x".to_bytes(), fn(_b: Bytes) => true, fn(_ms: Int) => next.receive_within(1).value(), time.now_ms() + 5000)
+  assert_eq(a.why, "gRPC UNAUTHENTICATED: no key [hidden], ab")
+}
+
 // google.rpc.Status { details: [Any { type_url, value: RetryInfo }] },
 // base64 without padding, as grpc-status-details-bin is sent.
 fn retry_details(seconds: Int, nanos: Int) -> String {
