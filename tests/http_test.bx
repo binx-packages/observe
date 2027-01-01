@@ -90,11 +90,109 @@ fn test_requests_are_counted_by_method_route_and_status() {
   let _ = handler(request("/missing", ""))
   assert(metric("http_server_requests_total\{method=\"GET\",route=\"/orders/\{id}\",code=\"200\"} 2"))
   assert(metric("http_server_requests_total\{method=\"GET\",route=\"/boom\",code=\"503\"} 1"))
-  assert(metric("http_server_requests_total\{method=\"GET\",route=\"/missing\",code=\"404\"} 1"))
+  assert(metric("http_server_requests_total\{method=\"GET\",route=\"\{other}\",code=\"404\"} 1"))
   assert(metric("http_server_request_duration_seconds_count\{method=\"GET\",route=\"/orders/\{id}\"} 2"))
   assert(metric("http_server_request_duration_seconds_bucket\{method=\"GET\",route=\"/orders/\{id}\",le=\"+Inf\"} 2"))
   assert(metric("# HELP http_server_requests_total HTTP requests answered, by method, route and status."))
   assert(metric("# HELP http_server_request_duration_seconds Time to answer an HTTP request, in seconds."))
+}
+
+// ---------------------------------------------------------------- strangers
+
+fn series(name: String) -> Int {
+  var n = 0
+  for l in observe.metrics_text().split("\n") {
+    if l.starts_with("{name}\{") {
+      n++
+    }
+  }
+  n
+}
+
+// Every server on the internet is asked for addresses that it doesn't have. Each one was kept
+// for ever: a few thousand took more than 100 MB.
+fn test_unknown_addresses_do_not_fill_the_memory() {
+  let handler = observe.wrap(http.routes().get("/orders", fn(_req) => http.text("yours")).answer)
+  for i in 0..300 {
+    let _ = handler(request("/wp-admin/page-{i}", ""))
+  }
+  let _ = handler(request("/orders", ""))
+  assert_eq(series("http_server_requests_total"), 2)
+  assert(metric("http_server_requests_total\{method=\"GET\",route=\"\{other}\",code=\"404\"} 300"))
+  assert(metric("http_server_requests_total\{method=\"GET\",route=\"/orders\",code=\"200\"} 1"))
+  // Not there for this one, and a route all the same.
+  let one = observe.wrap(fn(req) => req.query_string == "" ? http.text("yes") : http.text("no").status(404))
+  let _ = one(request("/boats", ""))
+  let _ = one(http.Request("GET", "/boats", "id=2", "HTTP/1.1", "", ""))
+  assert(metric("http_server_requests_total\{method=\"GET\",route=\"/boats\",code=\"404\"} 1"))
+}
+
+// A server that answers every address: 200 routes, and the rest together.
+fn test_a_guessed_route_is_one_of_200() {
+  let handler = observe.wrap(fn(_req) => http.text("here"))
+  for i in 0..250 {
+    let _ = handler(request("/city-{i}", ""))
+  }
+  assert_eq(series("http_server_requests_total"), 201)
+  assert(metric("http_server_requests_total\{method=\"GET\",route=\"\{other}\",code=\"200\"} 50"))
+}
+
+fn test_a_made_up_method_is_one_of_the_others() {
+  let handler = observe.wrap(fn(_req) => http.text("here"))
+  for i in 0..20 {
+    let _ = handler(http.Request("FETCH{i}", "/", "", "HTTP/1.1", "", ""))
+  }
+  assert(metric("http_server_requests_total\{method=\"_OTHER\",route=\"/\",code=\"200\"} 20"))
+  assert(metric("http_server_active_requests\{method=\"_OTHER\"} 0"))
+}
+
+// With the routes themselves, each is counted as it's written.
+fn test_routes_are_counted_as_they_are_written() {
+  let inner = http.routes().get("/", fn(_req) => http.text("all")).before(fn(req) -> ! {
+    if (req.header("X-Key") ?? "") != "montreal" {
+      return Forbidden("no")
+    }
+  })
+  let app = http.routes()
+    .get('/cities/{name}', fn(req) => http.text(req.param("name").text() ?? ""))
+    .post('/cities/{name}', fn(_req) => http.text("down").status(503))
+    .group("/admin", inner)
+    .around(fn(req, next) -> http.Response! { next(req)?.with_header("X-Served-By", "shop") })
+  let handler = observe.wrap_routes(app)
+  for i in 0..250 {
+    assert_eq(handler(request("/cities/city-{i}", "")).body, "city-{i}")
+    let gone = handler(request("/nowhere-{i}", ""))
+    assert_eq(gone.code, 404)
+    assert_eq(gone.header_of("X-Served-By"), "shop")
+  }
+  let _ = handler(http.Request("POST", "/cities/laval", "", "HTTP/1.1", "", ""))
+  assert_eq(handler(request("/admin", "")).code, 403)
+  assert(metric("http_server_requests_total\{method=\"GET\",route=\"/cities/\{name}\",code=\"200\"} 250"))
+  assert(metric("http_server_requests_total\{method=\"POST\",route=\"/cities/\{name}\",code=\"503\"} 1"))
+  assert(metric("http_server_requests_total\{method=\"GET\",route=\"/admin\",code=\"403\"} 1"))
+  assert(metric("http_server_requests_total\{method=\"GET\",route=\"\{other}\",code=\"404\"} 250"))
+  assert_eq(series("http_server_requests_total"), 4)
+}
+
+// The program's own metrics too: a label that comes from visitors has its end.
+fn test_a_metric_keeps_so_many_sets_of_labels() {
+  observe.most_series(3)
+  observe.most_series(0)
+  for i in 0..10 {
+    observe.count_with("searches_total", ["word", "word-{i}"], 1)
+    observe.set_with("last_search", ["word", "word-{i}"], 1.0)
+    observe.change_with("searching", ["word", "word-{i}"], 1.0)
+    observe.record_with("search_seconds", ["word", "word-{i}"], 0.1)
+    observe.summarize_with("search_size", ["word", "word-{i}"], 1.0)
+  }
+  // One that is there goes on.
+  observe.count_with("searches_total", ["word", "word-1"], 1)
+  assert(metric("searches_total\{word=\"word-1\"} 2"))
+  assert(metric("searches_total\{otel_metric_overflow=\"true\"} 7"))
+  assert(metric("search_seconds_count\{otel_metric_overflow=\"true\"} 7"))
+  for name in ["searches_total", "last_search", "searching", "search_seconds_count", "search_size_count"] {
+    assert_eq(series(name), 4)
+  }
 }
 
 // ---------------------------------------------------------------- server spans, exported

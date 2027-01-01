@@ -28,6 +28,7 @@ enum Metric {
   Forget(name: String, labels: List[String])
   Reset(name: String)
   Unregister(name: String)
+  Most(n: Int)
   Scrape(reply: Channel[String], open: Bool)
   ScrapeProto(reply: Channel[Bytes])
   // Every metric as one OTLP request, for the metric exporter.
@@ -250,4 +251,17 @@ fn reset(name: String) {
 // another kind.
 fn unregister(name: String) {
   Unregister(name).send()
+}
+
+/*
+  The most sets of labels that one metric keeps, 2,000 at first: what comes after them is
+  counted together, under `otel_metric_overflow="true"`. Labels can come from visitors, and
+  each new set of them takes memory for as long as the program runs. Below 1 changes nothing.
+
+    observe.most_series(10_000)
+*/
+fn most_series(n: Int) {
+  if n > 0 {
+    Most(n).send()
+  }
 }

@@ -84,6 +84,7 @@ Every function has a `_with` form that takes labels: `count_with`, `add_with`, `
 | `observe.default_buckets()`, `linear_buckets(start, width, count)`, `exponential_buckets(start, factor, count)` | Bucket limits, as Go's client makes them: `linear_buckets(0.1, 0.1, 5)` is 0.1, 0.2, ... 0.5; `exponential_buckets(100.0, 10.0, 4)` is 100 to 100,000. |
 | `observe.native(name, factor)` | Makes a histogram a native one: see [native histograms](#native-histograms). |
 | `observe.describe(name, help)` | The HELP text Prometheus shows. |
+| `observe.most_series(n)` | The most sets of labels that one metric keeps, 2,000 at first. Each new set takes memory until the program ends, and labels may come from visitors (a name, a word they searched for). What comes after the limit is counted together, under `otel_metric_overflow="true"`, so the totals stay right. Raise it when you have more than that on purpose: `observe.most_series(10_000)`. |
 | `observe.watch_gauge(name, help, read)` / `watch_counter(...)` | A value read at each scrape: see [values read when Prometheus asks](#values-read-when-prometheus-asks). |
 | `observe.forget_series(name, labels)` | Removes one set of labels: a city no longer served, a worker gone. |
 | `observe.reset(name)` | Removes every set of labels of a metric, keeping the metric. |
@@ -219,7 +220,16 @@ binx_processes_ready > 100 * binx_workers
 3. is counted in `http_server_requests_total{method, route, code}` and timed in `http_server_request_duration_seconds{method, route}`;
 4. is counted in `http_server_active_requests{method}` while it runs, and its body sizes recorded in `http_server_request_body_size_bytes` and `http_server_response_body_size_bytes{method, route}`.
 
-**Routes:** a path part that is a number or a long id (a UUID, a hash) becomes `{id}`, so `/orders/1001` and `/orders/1002` are counted together as `/orders/{id}`. A metric per order would make Prometheus run out of memory.
+**Routes:** with `http.routes`, use `observe.wrap_routes(app)`: each request is counted under its route as you wrote it, so every `/cities/laval` and `/cities/gatineau` is `/cities/{name}`.
+
+```binx
+let app = http.routes().get('/cities/{name}', cities.show)
+http.serve(8080, observe.wrap_routes(app))?
+```
+
+`observe.wrap(app)` takes any handler and guesses the route from the address: a path part that is a number or a long id (a UUID, a hash) becomes `{id}`, so `/orders/1001` and `/orders/1002` are counted together as `/orders/{id}`. It keeps up to 200 routes.
+
+**What strangers ask for is counted together.** Each route in a metric stays in memory as long as the program runs, and every server on the internet is asked for thousands of addresses that it doesn't have. So an address that no route takes (a 404 or a 405), and what comes after `wrap`'s 200 routes, counts as `{other}`, and a made-up method as `_OTHER`. The span of such a request has the method as its name, and its address in `url.path`.
 
 A handler that crashes ends its connection's process, so its request has no span or count. The crash shows in `binx_processes_crashed_total`.
 

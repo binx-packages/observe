@@ -24,10 +24,13 @@ type Registry {
   // labels, and when.
   sent: Map[String, Series]
   sent_ms: Int
+  // The most sets of labels one metric keeps: `most_series`.
+  most: Int = 2_000
 
   fn apply(self, m: Metric) -> Registry {
     var r = self
-    match m {
+    match self.within(m) {
+      Most(n) -> r.most = n
       Count(name, labels, by, ex) -> r = r.update(metric_name(name), "counter", fn(f: Family) => f.count_in(labels, by, ex))
       Set(name, labels, value) -> r = r.update(metric_name(name), "gauge", fn(f: Family) => f.put(labels, value, false))
       Change(name, labels, by) -> r = r.update(metric_name(name), "gauge", fn(f: Family) => f.put(labels, by, true))
@@ -156,6 +159,29 @@ type Registry {
     r
   }
 
+  /*
+    What a call to count says, with the labels of a metric that has enough of them
+    already replaced by one that says so: labels may come from strangers (an address, a
+    name), and each set of them stays in memory.
+  */
+  private fn within(self, m: Metric) -> Metric {
+    match m {
+      Count(name, labels, by, ex) -> counting.Count(name, self.room(name, labels), by, ex)
+      Set(name, labels, value) -> counting.Set(name, self.room(name, labels), value)
+      Change(name, labels, by) -> counting.Change(name, self.room(name, labels), by)
+      Record(name, labels, value, ex) -> counting.Record(name, self.room(name, labels), value, ex)
+      Summarize(name, labels, value) -> counting.Summarize(name, self.room(name, labels), value)
+      _ -> m
+    }
+  }
+
+  private fn room(self, name: String, labels: List[String]) -> List[String] {
+    match self.families[metric_name(name)] {
+      some(f) -> f.series.len() < self.most or f.series.has(label_text(labels, reserved(f.kind))) ? labels : OVERFLOW
+      none -> labels
+    }
+  }
+
   // Puts `name` in the order the first time it's seen, of `kind`.
   fn known(self, name: String, kind: String) -> Registry {
     var r = self
@@ -219,6 +245,9 @@ type Registry {
     out
   }
 }
+
+// OpenTelemetry's label for what came after the limit.
+let OVERFLOW = ["otel_metric_overflow", "true"]
 
 // A metric read at each scrape.
 type Watcher {

@@ -32,7 +32,7 @@
     inside/          processes with a name
 */
 
-export metrics.counting.{count, count_with, add, add_with, set, set_with, change, change_with, set_to_now, set_to_now_with, record, record_with, summarize, summarize_with, objectives, objectives_with, describe, buckets, default_buckets, linear_buckets, exponential_buckets, watch_gauge, watch_counter, forget_series, reset, unregister}
+export metrics.counting.{count, count_with, add, add_with, set, set_with, change, change_with, set_to_now, set_to_now_with, record, record_with, summarize, summarize_with, objectives, objectives_with, describe, buckets, default_buckets, linear_buckets, exponential_buckets, watch_gauge, watch_counter, most_series, forget_series, reset, unregister}
 export metrics.native_histograms.{native, native_with}
 export metrics.exposing.{metrics_text, openmetrics_text, metrics_proto, metrics, serve_metrics, serve_metrics_on}
 export metrics.pushgateway.{push, push_add, push_delete}
@@ -46,7 +46,7 @@ export traces.sampling.{Sampler, sample, sampler}
 export otlp.all_signals.{flush, flush_within, shutdown, from_env}
 export traces.propagating.{Propagator, B3, propagators}
 export traces.baggage_items.{Baggage, set_baggage, baggage, all_baggage, remove_baggage}
-export instrumenting.http_servers.{wrap}
+export instrumenting.http_servers.{wrap, wrap_routes}
 export instrumenting.databases.{db_start, db_end}
 export logs.logging.{Level, log_with, info, warn, debug, log_failure, log_level}
 export logs.sending_logs.{logs_to, logs_from_env, flush_logs}
