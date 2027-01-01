@@ -705,3 +705,13 @@ fn test_an_accent_in_the_name_of_a_baggage_item() {
     assert_eq(app(http.incoming("GET", "/").with_header("baggage", sent)).code, 200)
   }
 }
+
+// A visitor writes this header: accents where its fields are cut are no trace, and no crash.
+fn test_a_traceparent_with_accents_is_none() {
+  let good = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+  for at in [1, 2, 34, 35, 51, 52, 53] {
+    assert_eq(observe.continue_from([http.Header("traceparent", good.slice(0, at) + "é" + good.slice(at + 2, 55))]), false)
+  }
+  assert_eq(observe.continue_from([http.Header("traceparent", good + "é")]), false)
+  assert_eq(observe.continue_from([http.Header("traceparent", "01" + good.slice(2, 55) + "é")]), false)
+}

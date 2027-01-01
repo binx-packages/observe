@@ -246,6 +246,12 @@ fn parse_traceparent(text: String) -> Context? {
   if h.len() < 55 {
     return none
   }
+  // Only plain letters: one of several bytes may stand where a field is cut.
+  for i in 0..55 {
+    if h.byte(i) > 127 {
+      return none
+    }
+  }
   let version = h.slice(0, 2)
   if not is_hex(version) or version == "ff" {
     return none
@@ -253,7 +259,7 @@ fn parse_traceparent(text: String) -> Context? {
   if version == "00" and h.len() != 55 {
     return none
   }
-  if h.len() > 55 and h.slice(55, 56) != "-" {
+  if h.len() > 55 and h.byte(55) != 45 {
     return none
   }
   if h.slice(2, 3) != "-" or h.slice(35, 36) != "-" or h.slice(52, 53) != "-" {
