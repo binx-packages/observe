@@ -150,7 +150,7 @@ private fn is_token(s: String) -> Bool {
   while i < s.len() {
     let b = s.byte(i)
     let alnum = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
-    if not alnum and not "!#$%&'*+-.^_`|~".contains(s.slice(i, i + 1)) {
+    if b >= 128 or not alnum and not "!#$%&'*+-.^_`|~".contains(s.slice(i, i + 1)) {
       return false
     }
     i += 1

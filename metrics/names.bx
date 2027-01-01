@@ -94,8 +94,12 @@ fn pairs_of_key(key: String) -> List[String] {
         value = value + if next == "n" { "\n" } else { next }
         j += 2
       } else {
-        value = value + key.slice(j, j + 1)
-        j += 1
+        // As far as the next sign, so that a letter of several bytes stays whole.
+        let from = j
+        while j < key.len() and key.byte(j) != 34 and key.byte(j) != 92 {
+          j += 1
+        }
+        value = value + key.slice(from, j)
       }
     }
     out.push(value)

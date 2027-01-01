@@ -698,3 +698,10 @@ fn test_the_value_of_a_name_in_pairs() {
   assert_eq(options.value_of(["a", "1", "b", "2"], "b") ?? "", "2")
   assert(missing(options.value_of(["a"], "a")))
 }
+
+fn test_an_accent_in_the_name_of_a_baggage_item() {
+  let app = observe.wrap(fn(_r) => http.text("bonjour"))
+  for sent in ["clé=1", "é=1", "=é", "ville=é"] {
+    assert_eq(app(http.incoming("GET", "/").with_header("baggage", sent)).code, 200)
+  }
+}

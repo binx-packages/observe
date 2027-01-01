@@ -2,6 +2,7 @@
 // Prometheus reads. Each test uses its own metric names: the registry is
 // one for the whole program, as it is in an application.
 
+import metrics.names
 import observe
 import process
 
@@ -200,4 +201,9 @@ fn test_the_registry_is_started_once() {
   observe.count("once_d_total")
   let _ = observe.metrics_text()
   assert_eq(process.stats().started, after)
+}
+
+// A label with an accent: what was counted before is still there.
+fn test_labels_with_accents() {
+  assert_eq(names.pairs_of_key('{city="Trois-Rivières",x="\\"é\\né"}'), ["city", "Trois-Rivières", "x", "\"é\né"])
 }
